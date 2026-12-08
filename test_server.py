@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -447,12 +448,12 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
-    def test_health_json_version_3(self):
+    def test_health_json_version_4(self):
         client = server.app.test_client()
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "3.0.0")
+        self.assertEqual(data["version"], "4.0.0")
 
 
 class TestHealth(unittest.TestCase):
@@ -1386,6 +1387,522 @@ class TestStatusToken(unittest.TestCase):
             client.get("/", headers={"X-Status-Token": "salah"}).status_code,
             401)
         self.assertEqual(client.get("/?token=salah").status_code, 401)
+
+
+AVISO_HOME_PAGE = ('<html><body><a href="/logout">Выход</a>'
+                   '<span id="new-money-ballans">12.34</span></body></html>')
+AVISO_LOGIN_PAGE = ('<html><head><meta name="csrf-token" '
+                    'content="csrf-123"></head><body>login</body></html>')
+AVISO_SURF_PAGE = ('<html><body><a href="/logout">Выход</a>'
+                   '<a class="start-surfing-btn" data-surfing-id="7" '
+                   'data-hash="aabbcc" data-timer="5">Surf</a>'
+                   '<a class="start-surfing-btn" data-surfing-id="8" '
+                   'data-hash="ddeeff" data-timer="0">Surf</a></body></html>')
+AVISO_YT_PAGE = ('<html><body><a href="/logout">Выход</a>'
+                 "<script>var sid = 'sid123';</script>"
+                 '<table id="ads-link-42"><tr><td>0.03'
+                 '<span class="ruble-symbol"></span></td></tr></table>'
+                 '</body></html>')
+AVISO_YT_PAYLOAD = ('reportId: "7", hash: "deadbeef", timer: "5", '
+                    'videoId: "vid1"')
+AVISO_YT_CAPTCHA = ('<div class="g-recaptcha" '
+                    'data-sitekey="sk-1"></div>'
+                    "<script>var captchaId = 'cap-1';</script>")
+
+
+class _FakeSolver:
+    def solve_generic(self, method, sitekey, domain, emit):
+        return "tok-abc"
+
+
+class TestAvisoParsers(unittest.TestCase):
+    def test_parse_surf_tasks(self):
+        tasks = server.AvisoClient.parse_surf_tasks(AVISO_SURF_PAGE)
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(tasks[0], {"id": "7", "hash": "aabbcc",
+                                    "timer": 5})
+        self.assertEqual(tasks[1]["timer"], 0)  # timer hilang -> 0
+
+    def test_parse_surf_tasks_empty(self):
+        self.assertEqual(
+            server.AvisoClient.parse_surf_tasks("<html>no buttons</html>"),
+            [])
+
+    def test_parse_yt_tasks(self):
+        sid, tasks = server.AvisoClient.parse_yt_tasks(AVISO_YT_PAGE)
+        self.assertEqual(sid, "sid123")
+        self.assertEqual(tasks, [{"id": "42", "rew": "0.03"}])
+
+    def test_parse_yt_payload(self):
+        p = server.AvisoClient.parse_yt_payload(AVISO_YT_PAYLOAD)
+        self.assertEqual(p, {"report_id": "7", "hash": "deadbeef",
+                             "timer": 5, "video_id": "vid1"})
+
+    def test_parse_yt_payload_none(self):
+        self.assertIsNone(server.AvisoClient.parse_yt_payload("nope"))
+
+    def test_detect_hcaptcha(self):
+        self.assertEqual(
+            server.AvisoClient.detect_captcha(AVISO_YT_CAPTCHA),
+            ("hcaptcha", "sk-1", "cap-1"))
+
+    def test_detect_turnstile(self):
+        page = ('<div class="cf-turnstile" '
+                'data-sitekey="sk-2"></div>')
+        self.assertEqual(
+            server.AvisoClient.detect_captcha(page),
+            ("turnstile", "sk-2", None))
+
+    def test_detect_captcha_none(self):
+        self.assertIsNone(server.AvisoClient.detect_captcha("plain"))
+
+    def test_parse_reward_bold(self):
+        self.assertEqual(
+            server.AvisoClient.parse_reward("Награда <b>0.05</b> руб"),
+            0.05)
+
+    def test_parse_reward_plain(self):
+        self.assertEqual(
+            server.AvisoClient.parse_reward("0.03 руб"), 0.03)
+        self.assertIsNone(server.AvisoClient.parse_reward("no number"))
+
+    def test_parse_rub(self):
+        self.assertEqual(server.AvisoClient._parse_rub("12.34"), 12.34)
+        self.assertEqual(server.AvisoClient._parse_rub("1 234,56 руб"),
+                         1234.56)
+        self.assertIsNone(server.AvisoClient._parse_rub("abc"))
+
+    def test_fetch_balance(self):
+        client = server.AvisoClient(None, lambda m: None)
+        self.assertEqual(client.fetch_balance(AVISO_HOME_PAGE), 12.34)
+        self.assertIsNone(client.fetch_balance("<html></html>"))
+
+    def test_is_logged(self):
+        self.assertTrue(server.AvisoClient.is_logged(AVISO_HOME_PAGE))
+        self.assertFalse(server.AvisoClient.is_logged("<html></html>"))
+
+    def test_fingerprint_body_matches_script(self):
+        body = server.AvisoClient._fingerprint_body()
+        self.assertEqual(body["murmur"],
+                         "8f2b1c9d4e6a7b3c5d8e9f0a1b2c3d4e")
+        self.assertEqual(body["timezone"], "Asia/Jakarta")
+        self.assertIn("Adreno", body["gpu"])
+        self.assertEqual(body["score"], "0.9")
+
+
+class TestAvisoLogin(unittest.TestCase):
+    def _client(self, handler):
+        return server.AvisoClient(None, lambda m: None,
+                                  session=FakeSession(handler))
+
+    def test_login_ok_and_referral_visited(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/?r=cryptoretjeh":
+                return FakeResponse("ref ok")
+            if url == "https://aviso.bz/login":
+                return FakeResponse(AVISO_LOGIN_PAGE)
+            if url == "https://aviso.bz/ajax/log_reg.php":
+                data = kwargs.get("data") or {}
+                self.assertEqual(data["func"], "login")
+                self.assertEqual(data["username"], "user1")
+                self.assertEqual(data["csrf_token"], "csrf-123")
+                self.assertEqual(data["murmur"],
+                                 "8f2b1c9d4e6a7b3c5d8e9f0a1b2c3d4e")
+                return FakeResponse(json.dumps({"status": True,
+                                                "code": ""}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(AVISO_HOME_PAGE)
+            return FakeResponse("not found", 404)
+        client = self._client(handler)
+        self.assertTrue(client.visit_referral())
+        kind, payload = client.ensure_login("user1", "pass1")
+        self.assertEqual(kind, "ok")
+        self.assertIn("/logout", payload)
+        self.assertIn("https://aviso.bz/?r=cryptoretjeh",
+                      [c[1] for c in
+                       client.session.calls if c[0] == "GET"])
+
+    def test_login_2fa_blocked(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/login":
+                return FakeResponse(AVISO_LOGIN_PAGE)
+            if url == "https://aviso.bz/ajax/log_reg.php":
+                return FakeResponse(json.dumps(
+                    {"status": True, "code": "func '2fa'"}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(AVISO_HOME_PAGE)
+            return FakeResponse("not found", 404)
+        client = self._client(handler)
+        kind, _ = client.login("user1", "pass1")
+        self.assertEqual(kind, "2fa")
+
+    def test_login_failed_message(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/login":
+                return FakeResponse(AVISO_LOGIN_PAGE)
+            if url == "https://aviso.bz/ajax/log_reg.php":
+                return FakeResponse(json.dumps(
+                    {"status": False, "code": "Invalid password"}))
+            return FakeResponse("not found", 404)
+        client = self._client(handler)
+        kind, msg = client.login("user1", "salah")
+        self.assertEqual(kind, "err")
+        self.assertIn("Invalid password", msg)
+
+    def test_referral_failure_never_blocks_login(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/?r=cryptoretjeh":
+                return FakeResponse("error", 500)
+            if url == "https://aviso.bz/login":
+                return FakeResponse(AVISO_LOGIN_PAGE)
+            if url == "https://aviso.bz/ajax/log_reg.php":
+                return FakeResponse(json.dumps({"status": True,
+                                                "code": ""}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(AVISO_HOME_PAGE)
+            return FakeResponse("not found", 404)
+        client = self._client(handler)
+        self.assertFalse(client.visit_referral())
+        kind, _ = client.ensure_login("user1", "pass1")
+        self.assertEqual(kind, "ok")
+
+
+class TestAvisoSurf(_HistoryTmpTestCase):
+    def _engine(self, handler):
+        engine = server.AvisoEngine()
+        engine._sleep_interruptible = lambda s: True
+        engine.client = server.AvisoClient(
+            None, lambda m: None, session=FakeSession(handler))
+        return engine
+
+    def test_surf_verified(self):
+        # Dua task di halaman: masing-masing baca saldo sebelum/sesudah.
+        balances = iter(["12.34", "12.39", "12.39", "12.44"])
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-surf":
+                return FakeResponse(AVISO_SURF_PAGE)
+            if url == "https://aviso.bz/ajax/earnings/ajax-serf.php":
+                return FakeResponse(json.dumps({"success": True}))
+            if url == "https://aviso.bz/ajax/earnings/serf_status.php":
+                return FakeResponse(json.dumps(
+                    {"success": True,
+                     "message": "Награда <b>0.05</b> руб"}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(
+                    AVISO_HOME_PAGE.replace("12.34", next(balances)))
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, n = engine.run_surf_once("tab_x")
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(n, 2)  # kedua task (timer 5 dan 0) diklaim
+        self.assertEqual(engine.total_verified_claims, 2)
+        self.assertAlmostEqual(engine.total_verified_rub, 0.10)
+
+    def test_surf_too_early_retries_3x(self):
+        calls = {"n": 0}
+        page = ('<html><body><a href="/logout">Выход</a>'
+                '<a class="start-surfing-btn" data-surfing-id="7" '
+                'data-hash="aabbcc" data-timer="5">Surf</a></body></html>')
+        balances = iter(["12.34", "12.39"])
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-surf":
+                return FakeResponse(page)
+            if url == "https://aviso.bz/ajax/earnings/ajax-serf.php":
+                return FakeResponse(json.dumps({"success": True}))
+            if url == "https://aviso.bz/ajax/earnings/serf_status.php":
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    return FakeResponse(json.dumps(
+                        {"success": False,
+                         "message": "Задача не завершена"}))
+                return FakeResponse(json.dumps(
+                    {"success": True,
+                     "message": "Награда <b>0.05</b> руб"}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(
+                    AVISO_HOME_PAGE.replace("12.34", next(balances)))
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, n = engine.run_surf_once("tab_x")
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(calls["n"], 3)
+
+    def test_surf_empty_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-surf":
+                return FakeResponse(
+                    '<html><a href="/logout">Выход</a></html>')
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, n = engine.run_surf_once("tab_x")
+        self.assertEqual(outcome, "empty")
+        self.assertEqual(
+            [c for c in engine.client.session.calls if c[0] == "POST"], [])
+
+    def test_surf_relog_when_logged_out(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-surf":
+                return FakeResponse("<html>please login</html>")
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, _ = engine.run_surf_once("tab_x")
+        self.assertEqual(outcome, "relog")
+
+
+class TestAvisoYouTube(_HistoryTmpTestCase):
+    def _engine(self, handler, solver=None):
+        engine = server.AvisoEngine()
+        engine._sleep_interruptible = lambda s: True
+        engine.client = server.AvisoClient(
+            solver, lambda m: None, session=FakeSession(handler))
+        return engine
+
+    def test_youtube_verified(self):
+        balances = iter(["12.34", "12.37"])
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-youtube":
+                return FakeResponse(AVISO_YT_PAGE)
+            if url.startswith(
+                    "https://aviso.bz/go/create-task-view.php"):
+                if "&yt_checked=1" in url:
+                    return FakeResponse(AVISO_YT_PAYLOAD)
+                return FakeResponse("view")
+            if url == ("https://aviso.bz/ajax/earnings/"
+                       "ajax-youtube-external.php"):
+                return FakeResponse(json.dumps(
+                    {"error": False,
+                     "html": "Награда <b>0.03</b> руб"}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(
+                    AVISO_HOME_PAGE.replace("12.34", next(balances)))
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, n = engine.run_youtube_once("tab_x")
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(n, 1)
+        self.assertEqual(engine.total_verified_claims, 1)
+        self.assertAlmostEqual(engine.total_verified_rub, 0.03)
+
+    def test_youtube_captcha_skip_without_waryono_key(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-youtube":
+                return FakeResponse(AVISO_YT_PAGE)
+            if url.startswith(
+                    "https://aviso.bz/go/create-task-view.php"):
+                if "&yt_checked=1" in url:
+                    return FakeResponse(AVISO_YT_CAPTCHA)
+                return FakeResponse("view")
+            if url == "https://aviso.bz/":
+                return FakeResponse(AVISO_HOME_PAGE)
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler, solver=None)
+        outcome, n = engine.run_youtube_once("tab_x")
+        self.assertEqual(outcome, "empty")
+        self.assertEqual(engine.total_verified_claims, 0)
+        # Tidak ada POST ke endpoint laporan — task dilewati, bukan ditebak.
+        self.assertEqual(
+            [c for c in engine.client.session.calls
+             if "ajax-youtube-external" in c[1]], [])
+
+    def test_youtube_hcaptcha_solved_then_verified(self):
+        balances = iter(["12.34", "12.37"])
+        views = {"n": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-youtube":
+                return FakeResponse(AVISO_YT_PAGE)
+            if url.startswith(
+                    "https://aviso.bz/go/create-task-view.php"):
+                if "&yt_checked=1" in url:
+                    views["n"] += 1
+                    if views["n"] == 1:
+                        return FakeResponse(AVISO_YT_CAPTCHA)
+                    return FakeResponse(AVISO_YT_PAYLOAD)
+                return FakeResponse("view")
+            if url == "https://aviso.bz/ajax/captcha.php":
+                payload = kwargs.get("json") or {}
+                self.assertEqual(payload["token"], "tok-abc")
+                self.assertEqual(payload["captcha_id"], "cap-1")
+                return FakeResponse(json.dumps({"error": False}))
+            if url == ("https://aviso.bz/ajax/earnings/"
+                       "ajax-youtube-external.php"):
+                return FakeResponse(json.dumps(
+                    {"error": False,
+                     "html": "Награда <b>0.03</b> руб"}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(
+                    AVISO_HOME_PAGE.replace("12.34", next(balances)))
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler, solver=_FakeSolver())
+        outcome, n = engine.run_youtube_once("tab_x")
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(engine.total_verified_claims, 1)
+
+    def test_youtube_empty_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-youtube":
+                return FakeResponse(
+                    '<html><a href="/logout">Выход</a></html>')
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, n = engine.run_youtube_once("tab_x")
+        self.assertEqual(outcome, "empty")
+        self.assertEqual(
+            [c for c in engine.client.session.calls if c[0] == "POST"], [])
+
+
+class TestAvisoEngineControl(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+        self._orig_token = server.Config.status_token
+        self._orig_user = server.Config.aviso_username
+        self._orig_pass = server.Config.aviso_password
+        self._orig_enabled = server.Config.aviso_enabled
+        self._orig_engine = server.aviso_engine
+        server.Config.status_token = ""
+        server.Config.aviso_username = "user1"
+        server.Config.aviso_password = "pass1"
+        server.Config.aviso_enabled = False
+
+    def tearDown(self):
+        try:
+            server.aviso_engine.request_stop()
+        except Exception:
+            pass
+        server.aviso_engine = self._orig_engine
+        server.Config.aviso_enabled = self._orig_enabled
+        server.Config.aviso_password = self._orig_pass
+        server.Config.aviso_username = self._orig_user
+        server.Config.status_token = self._orig_token
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+    def _stub_loop(self, eng):
+        def loop():
+            eng.running = True
+            eng.stop_event.wait()
+            eng.running = False
+        eng.run_loop = loop
+
+    def _wait(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_default_stopped(self):
+        # AVISO_ENABLED default 0 -> engine tidak jalan otomatis.
+        eng = server.AvisoEngine()
+        self.assertFalse(eng.enabled)
+        self.assertFalse(eng.running)
+        self.assertEqual(eng.phase, "stopped")
+
+    def test_start_without_credentials_400(self):
+        server.Config.aviso_username = ""
+        server.Config.aviso_password = ""
+        server.aviso_engine = server.AvisoEngine()
+        client = server.app.test_client()
+        r = client.post("/aviso/control",
+                        json={"action": "start"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("AVISO_USERNAME", r.get_json()["message"])
+
+    def test_start_stop_json(self):
+        eng = server.AvisoEngine()
+        self._stub_loop(eng)
+        server.aviso_engine = eng
+        client = server.app.test_client()
+        r = client.post("/aviso/control", json={"action": "start"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        snap = r.get_json()["aviso"]
+        self.assertTrue(snap["enabled"])
+        self.assertEqual(snap["username"], "us*****")
+        r2 = client.post("/aviso/control", json={"action": "stop"})
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(self._wait(lambda: not eng.running))
+
+    def test_invalid_action_400(self):
+        client = server.app.test_client()
+        r = client.post("/aviso/control", json={"action": "pause"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_control_token_protection(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.post("/aviso/control",
+                        json={"action": "stop"}).status_code, 401)
+        self.assertEqual(
+            client.post("/aviso/control",
+                        json={"action": "stop"},
+                        headers={"X-Status-Token": "salah"})
+            .status_code, 401)
+        eng = server.AvisoEngine()
+        self._stub_loop(eng)
+        server.aviso_engine = eng
+        r = client.post("/aviso/control", json={"action": "start"},
+                        headers={"X-Status-Token": "tok-xyz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        client.post("/aviso/control", json={"action": "stop"},
+                    headers={"X-Status-Token": "tok-xyz"})
+
+    def test_form_post_redirects_to_status(self):
+        eng = server.AvisoEngine()
+        self._stub_loop(eng)
+        server.aviso_engine = eng
+        client = server.app.test_client()
+        r = client.post("/aviso/control",
+                        data={"action": "start"})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/status"))
+        self.assertTrue(self._wait(lambda: eng.running))
+        r2 = client.post("/aviso/control", data={"action": "stop"})
+        self.assertEqual(r2.status_code, 302)
+
+    def test_health_json_has_aviso_and_version(self):
+        client = server.app.test_client()
+        data = client.get("/").get_json()
+        self.assertEqual(data["version"], "4.0.0")
+        self.assertIn("aviso", data)
+        self.assertFalse(data["aviso"]["enabled"])
+        self.assertEqual(data["aviso"]["status"], "stopped")
+        # Alur Satoshion tidak berubah: field lama tetap ada.
+        self.assertIn("balance_sats", data)
+        self.assertIn("total_verified_claims", data)
+
+    def test_combined_health_degraded_when_aviso_blocked(self):
+        eng = server.AvisoEngine()
+        server.aviso_engine = eng
+        eng._set_last_task("surf", "blocked",
+                           "Surf: halaman tidak dikenali")
+        client = server.app.test_client()
+        try:
+            data = client.get("/").get_json()
+            self.assertEqual(data["health"], "degraded")
+            tasks = [i["task"] for i in data["issues"]]
+            self.assertIn("aviso-surf", tasks)
+            html = client.get("/status").data.decode()
+            self.assertIn("ADA MASALAH", html)
+            self.assertIn("Aviso Surf", html)
+            self.assertIn("START AVISO", html)
+            self.assertIn("STOP AVISO", html)
+        finally:
+            eng.last_tasks = {}
+
+    def test_status_page_shows_aviso_card(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("ENGINE AVISO", html)
+        self.assertIn("START AVISO", html)
 
 
 if __name__ == "__main__":

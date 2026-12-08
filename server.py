@@ -14,6 +14,13 @@ Python yang jalan di Render free tier:
     Check-in + Bitcoin Mining Collect — v3).
   - GET / dan /status bisa dilindungi token opsional (STATUS_TOKEN) untuk
     widget APK: header X-Status-Token atau query ?token=; kosong = publik.
+  - v4.0: engine Aviso KEDUA (aviso.bz — Surfing + YouTube, saldo RUB),
+    thread latar independen dari thread Satoshion, SATU lock bersama
+    untuk semua solve captcha (tidak pernah dua solve bersamaan).
+    Default STOPPED (AVISO_ENABLED=0); start/stop lewat
+    POST /aviso/control (dilindungi STATUS_TOKEN kalau di-set) + tombol
+    di /status. Login 2FA -> BLOCKED (tidak ada input kode di server;
+    akun user 8 Des 2026 TIDAK ADA 2FA, jadi login full otomatis).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -40,6 +47,7 @@ JUJUR soal free tier Render:
 """
 
 import hmac
+import html
 import json
 import logging
 import os
@@ -52,7 +60,7 @@ from datetime import datetime, timezone
 from urllib.parse import urljoin
 
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, redirect, request
 
 # --------------------------------------------------------------------------
 # Konstanta
@@ -69,6 +77,21 @@ DEFAULT_UA = (
 )
 SKIPCHA_API = "https://api.skipcha.online"
 WARYONO_API = "https://api.waryono.my.id"
+
+# Aviso (v4.0) — porting bot.php (script PHP CLI Termux) ke engine kedua.
+AVISO_HOST = "https://aviso.bz"
+AVISO_REFERRAL_URL = "https://aviso.bz/?r=cryptoretjeh"
+AVISO_REFERRAL_CODE = "cryptoretjeh"
+# UA + fingerprint persis dari script asli (Android 10 / Adreno 740) —
+# situs menerima nilai-nilai ini di script; jangan diubah sembarangan.
+AVISO_UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36")
+
+# SATU lock bersama untuk SEMUA panggilan solver captcha (Skipcha +
+# Waryono, engine Satoshion + Aviso): solve tidak pernah jalan
+# bersamaan dari dua engine — antre satu per satu (hemat token,
+# hemat beban). Dipegang selama submit+polling _solve.
+SOLVER_LOCK = threading.Lock()
 
 # Epsilon perbandingan desimal — 2.3096 - 2.2396 dalam float adalah
 # 0.06999999999999984, bukan persis 0.07 (pelajaran dari bug APK v2.0.0).
@@ -135,9 +158,29 @@ class Config:
     # kalau tidak dibalas 401. Token TIDAK PERNAH ditulis ke log.
     status_token = os.environ.get("STATUS_TOKEN", "").strip()
 
+    # Aviso (v4.0) — kredensial + key Waryono HANYA lewat env var.
+    # AVISO_USERNAME / AVISO_PASSWORD: akun aviso.bz user (diisi sendiri
+    # di Railway; TIDAK PERNAH ditulis ke log — username disamarkan).
+    # WARYONO_API_KEY: key solver Waryono untuk captcha Aviso (opsional;
+    # kalau kosong, task yang kena captcha di-skip, bukan ditebak).
+    # SOLVER_API_KEY yang sudah ada TETAP untuk Satoshion (Skipcha) —
+    # jangan dipakai untuk Waryono.
+    # AVISO_ENABLED: "1" = engine Aviso jalan otomatis setelah deploy;
+    # default "0" = STOPPED (mode aman — start manual lewat
+    # POST /aviso/control atau tombol di /status).
+    aviso_username = os.environ.get("AVISO_USERNAME", "").strip()
+    aviso_password = os.environ.get("AVISO_PASSWORD", "").strip()
+    waryono_key = os.environ.get("WARYONO_API_KEY", "").strip()
+    aviso_enabled = os.environ.get("AVISO_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+
     @classmethod
     def configured(cls):
         return bool(cls.email and cls.solver_key)
+
+    @classmethod
+    def aviso_configured(cls):
+        return bool(cls.aviso_username and cls.aviso_password)
 
 
 # --------------------------------------------------------------------------
@@ -160,6 +203,15 @@ def mask_email(email):
     if len(local) <= 2:
         return f"{local}*****@{domain}"
     return f"{local[:2]}*****@{domain}"
+
+
+def mask_username(username):
+    """cryptoretjeh -> cr***** (username Aviso disamarkan di log/JSON,
+    seperti email Satoshion)."""
+    username = (username or "").strip()
+    if len(username) <= 2:
+        return (username or "-") + "*****" if username else "-"
+    return f"{username[:2]}*****"
 
 
 def format_sats(value):
@@ -487,6 +539,12 @@ class SkipchaSolver:
         return int(value)
 
     def _solve(self, method, sitekey, pageurl, emit):
+        # Satu lock bersama (SOLVER_LOCK): solve captcha tidak pernah
+        # jalan bersamaan dari dua engine — antre satu per satu.
+        with SOLVER_LOCK:
+            return self._solve_inner(method, sitekey, pageurl, emit)
+
+    def _solve_inner(self, method, sitekey, pageurl, emit):
         try:
             r = self.http.post(
                 f"{SKIPCHA_API}/in.php",
@@ -601,7 +659,19 @@ class WaryonoSolver:
             emit(f"Cek saldo gagal ({label}): respons tidak dikenal.")
         return None
 
+    def solve_generic(self, method, sitekey, domain, emit):
+        """Solve generik (dipakai Aviso: hcaptcha / turnstile dengan
+        domain aviso.bz). Method diteruskan apa adanya ke Waryono."""
+        emit(f"Minta solve {method} ke Waryono...")
+        return self._solve(method, sitekey, domain, emit)
+
     def _solve(self, method, sitekey, domain, emit):
+        # Satu lock bersama (SOLVER_LOCK): solve captcha tidak pernah
+        # jalan bersamaan dari dua engine — antre satu per satu.
+        with SOLVER_LOCK:
+            return self._solve_inner(method, sitekey, domain, emit)
+
+    def _solve_inner(self, method, sitekey, domain, emit):
         payload = {
             "apikey": self.api_key,
             "methods": method,
@@ -1390,6 +1460,481 @@ class SatoshionClient:
 # --------------------------------------------------------------------------
 
 
+def tab_id():
+    """ID tab acak seperti script (tab_<ms>_<8 hex>) — dikirim ke
+    endpoint surf/YouTube sebagai tabId."""
+    return f"tab_{int(time.time() * 1000)}_{random.getrandbits(32):08x}"
+
+
+def clean_txt(text):
+    """Bersihkan teks HTML (seperti clean_txt() di bot.php): <br> ->
+    spasi, buang tag, decode entity, rapikan spasi."""
+    s = re.sub(r"<br\s*/?>", " ", text or "", flags=re.I)
+    s = strip_tags(s)
+    s = html.unescape(s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# --------------------------------------------------------------------------
+# Client HTTP aviso.bz — porting 1:1 dari AVISO-BOT-REFERENCE.php (bot.php).
+# --------------------------------------------------------------------------
+
+
+class AvisoClient:
+    def __init__(self, solver, emit, session=None):
+        # solver: WaryonoSolver atau None (key kosong -> task yang kena
+        # captcha di-skip, bukan ditebak). session bisa di-inject (test).
+        self.solver = solver
+        self.emit = emit
+        self.session = session if session is not None else requests.Session()
+        self.session.headers.update({"User-Agent": AVISO_UA})
+
+    def _headers(self, referer=None):
+        return {
+            "User-Agent": AVISO_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;"
+                      "q=0.9,*/*;q=0.8",
+            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Referer": referer or f"{AVISO_HOST}/",
+            "Origin": AVISO_HOST,
+        }
+
+    def _ajax_headers(self, referer):
+        headers = self._headers(referer)
+        headers.update({
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+        })
+        return headers
+
+    def _post_ajax(self, url, data, referer):
+        """POST form AJAX -> teks respons, atau "" kalau gagal."""
+        try:
+            r = self.session.post(url, data=data,
+                                  headers=self._ajax_headers(referer),
+                                  timeout=25)
+        except requests.RequestException:
+            return ""
+        if not (200 <= r.status_code < 300):
+            return ""
+        return r.text
+
+    def _post_json(self, url, payload, referer):
+        """POST JSON (verifikasi hCaptcha) -> teks respons, atau ""."""
+        try:
+            r = self.session.post(
+                url, json=payload,
+                headers={
+                    "User-Agent": AVISO_UA,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": referer,
+                    "Origin": AVISO_HOST,
+                },
+                timeout=25)
+        except requests.RequestException:
+            return ""
+        if not (200 <= r.status_code < 300):
+            return ""
+        return r.text
+
+    def visit_referral(self):
+        """GET link referral SEBELUM login (?r=cryptoretjeh). Gagal ->
+        warning, login TETAP lanjut. Atribusi server tidak bisa
+        diverifikasi client."""
+        try:
+            r = self.session.get(AVISO_REFERRAL_URL,
+                                 headers=self._headers(), timeout=25)
+            if 200 <= r.status_code < 300:
+                self.emit(f"Referral Aviso diterapkan (r={AVISO_REFERRAL_CODE})")
+                return True
+            self.emit(f"Referral Aviso gagal diterapkan "
+                      f"(HTTP {r.status_code}), login tetap dilanjutkan.")
+            return False
+        except requests.RequestException as e:
+            self.emit(f"Referral Aviso gagal diterapkan ({e}), "
+                      "login tetap dilanjutkan.")
+            return False
+
+    @staticmethod
+    def _get_csrf(html_text):
+        m = re.search(r'name="csrf-token"\s+content="([^"]+)"',
+                      html_text or "", re.I)
+        return m.group(1) if m else ""
+
+    @staticmethod
+    def is_logged(html_text):
+        return ("/logout" in (html_text or "")
+                or "Выход" in (html_text or ""))
+
+    @staticmethod
+    def _fingerprint_body():
+        """Field fingerprint login — NILAI KONSTANTA persis dari script
+        asli (murmur/score/hashFont/GPU/dll). Situs menerima nilai-nilai
+        ini di script; jangan diubah sembarangan."""
+        return {
+            "murmur": "8f2b1c9d4e6a7b3c5d8e9f0a1b2c3d4e",
+            "murmur2": "",
+            "score": "0.9",
+            "hashFont": "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            "userAgent": AVISO_UA,
+            "platform": "Linux armv8l",
+            "screenRes": "393x873",
+            "langs": "id-ID,id,en-US,en",
+            "gpu": "Qualcomm~Adreno (TM) 740",
+            "os": "Android 10",
+            "osName": "Android",
+            "browser": "Chrome 150.0.0.0 Blink",
+            "timezone": "Asia/Jakarta",
+            "memory": "8",
+            "hardwareConcurrency": "8",
+        }
+
+    def login(self, username, password):
+        """Login username/password + csrf + fingerprint.
+        -> ("ok", html_home) | ("2fa", None) | ("err", alasan).
+        Password TIDAK PERNAH ditulis ke log."""
+        try:
+            page = self.session.get(f"{AVISO_HOST}/login",
+                                    headers=self._headers(), timeout=25)
+            page_text = page.text if 200 <= page.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"gagal buka /login: {e}")
+        csrf = self._get_csrf(page_text)
+        if not csrf:
+            return ("err", "csrf tidak ditemukan")
+        body = {"func": "login", "username": username,
+                "password": password, "csrf_token": csrf}
+        body.update(self._fingerprint_body())
+        res = self._post_ajax(f"{AVISO_HOST}/ajax/log_reg.php", body,
+                              f"{AVISO_HOST}/login")
+        try:
+            data = json.loads(res) if res else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not data.get("status"):
+            msg = "login gagal"
+            if isinstance(data, dict) and data.get("code"):
+                msg = clean_txt(str(data["code"]))
+            return ("err", msg)
+        code = str(data.get("code") or "")
+        if "'2fa'" in code or '"2fa"' in code:
+            return ("2fa", None)
+        # Verifikasi sesi terbentuk (seperti ensure_login di script).
+        try:
+            dash = self.session.get(f"{AVISO_HOST}/",
+                                    headers=self._headers(), timeout=25)
+            dash_text = dash.text if 200 <= dash.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"gagal cek sesi: {e}")
+        if not self.is_logged(dash_text):
+            return ("err", "sesi tidak terbentuk")
+        return ("ok", dash_text)
+
+    def ensure_login(self, username, password):
+        """GET / dulu (sesi mungkin masih hidup), kalau belum login baru
+        login penuh. -> ("ok", html_home) | ("2fa", None) | ("err", alasan)."""
+        try:
+            dash = self.session.get(f"{AVISO_HOST}/",
+                                    headers=self._headers(), timeout=25)
+            dash_text = dash.text if 200 <= dash.status_code < 300 else ""
+        except requests.RequestException:
+            dash_text = ""
+        if self.is_logged(dash_text):
+            return ("ok", dash_text)
+        return self.login(username, password)
+
+    @staticmethod
+    def _parse_rub(text):
+        """'123.45' / '1 234,56 руб' -> float RUB, atau None."""
+        if text is None:
+            return None
+        s = str(text).replace("\u00a0", " ").replace(" ", "")
+        s = re.sub(r"руб\.?", "", s, flags=re.I)
+        if "," in s and "." not in s:
+            s = s.replace(",", ".")
+        return parse_decimal_lenient(s)
+
+    def fetch_balance(self, html_text=None):
+        """Saldo RUB dari #new-money-ballans di homepage, atau None."""
+        if html_text is None:
+            try:
+                r = self.session.get(f"{AVISO_HOST}/",
+                                     headers=self._headers(), timeout=25)
+            except requests.RequestException:
+                return None
+            if not (200 <= r.status_code < 300):
+                return None
+            html_text = r.text
+        m = re.search(r'id="new-money-ballans"[^>]*>\s*([^<]+)<',
+                      html_text or "", re.I)
+        if not m:
+            return None
+        return self._parse_rub(m.group(1))
+
+    # ---------- Surfing ----------
+
+    @staticmethod
+    def parse_surf_tasks(html_text):
+        """Tombol start-surfing-btn -> [{id, hash, timer}]."""
+        out, seen = [], set()
+        for tag in re.finditer(
+                r'<a\b[^>]*class="[^"]*start-surfing-btn[^"]*"[^>]*>',
+                html_text or "", re.I):
+            t = tag.group(0)
+            mid = re.search(r'data-surfing-id=["\'](\d+)["\']', t, re.I)
+            mh = re.search(r'data-hash=["\']([a-f0-9]+)["\']', t, re.I)
+            if not mid or not mh:
+                continue
+            task_id = mid.group(1)
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            mt = re.search(r'data-timer=["\'](\d+)["\']', t, re.I)
+            out.append({"id": task_id, "hash": mh.group(1),
+                        "timer": int(mt.group(1)) if mt else 0})
+        return out
+
+    def fetch_surf_tasks(self):
+        """GET /tasks-surf -> ("ok", tasks) | ("relog", None)
+        | ("failed", alasan)."""
+        try:
+            r = self.session.get(f"{AVISO_HOST}/tasks-surf",
+                                 headers=self._headers(), timeout=25)
+        except requests.RequestException as e:
+            return ("failed", f"gagal buka /tasks-surf: {e}")
+        if not (200 <= r.status_code < 300):
+            return ("failed", f"/tasks-surf HTTP {r.status_code}")
+        if not self.is_logged(r.text):
+            return ("relog", None)
+        return ("ok", self.parse_surf_tasks(r.text))
+
+    @staticmethod
+    def _too_early(msg):
+        # "tidak selesai" — cek STEM (bukan akhiran): "не завершена"
+        # (feminin, bentuk nyata dari situs) maupun "не завершено" /
+        # "не закончен". Script PHP hanya cek bentuk maskulin/neuter
+        # sehingga "Задача не завершена" lolos dari retry — di sini
+        # diperbaiki.
+        low = (msg or "").lower()
+        return "не завершен" in low or "не закончен" in low
+
+    @staticmethod
+    def is_limit(msg):
+        """Pesan limit Rusia (seperti is_limit() di script)."""
+        low = (msg or "").lower()
+        return any(k in low for k in (
+            "лимит", "недоступн", "ограничен", "больше не",
+            "не осталось", "закончил", "исчерпан"))
+
+    @staticmethod
+    def parse_reward(msg):
+        """Reward dari pesan sukses: <b>0.05</b> atau '0.05 руб'."""
+        if not msg:
+            return None
+        m = re.search(r"<b>([\d.,]+)</b>", msg)
+        if not m:
+            m = re.search(r"([\d]+[.,][\d]+)\s*руб", msg, re.I)
+        if not m:
+            return None
+        value = m.group(1)
+        if "," in value and "." not in value:
+            value = value.replace(",", ".")
+        return parse_decimal_lenient(value)
+
+    def claim_surf(self, task, tab, wait):
+        """Satu tugas Surfing: go-serf -> tunggu timer -> confirm-serf.
+        wait(detik) -> bool (False = dihentikan). -> ("ok", pesan)
+        | ("err", pesan) | ("stop", None). Respons go-serf diabaikan
+        seperti script (tidak ada payload sukses di sana)."""
+        self._post_ajax(
+            f"{AVISO_HOST}/ajax/earnings/ajax-serf.php",
+            {"id": task["id"], "hash": task["hash"], "func": "go-serf",
+             "auto_redirect": "true", "tabId": tab},
+            f"{AVISO_HOST}/tasks-surf")
+        wait_s = (task["timer"] if task["timer"] > 0 else 1) \
+            + random.randint(2, 4)
+        if not wait(wait_s):
+            return ("stop", None)
+        data = {"id": task["id"], "func": "confirm-serf",
+                "hash": task["hash"], "tabId": tab}
+        msg = "gagal"
+        for attempt in range(4):  # 1x + 3x ulang kalau "tidak selesai"
+            res = self._post_ajax(
+                f"{AVISO_HOST}/ajax/earnings/serf_status.php", data,
+                f"{AVISO_HOST}/tasks-surf")
+            try:
+                data_j = json.loads(res) if res else None
+            except ValueError:
+                data_j = None
+            if not isinstance(data_j, dict):
+                return ("err", "respons tidak valid")
+            msg = clean_txt(str(data_j.get("message") or "gagal"))
+            if data_j.get("success"):
+                return ("ok", msg)
+            if self._too_early(msg) and attempt < 3:
+                if not wait(3):
+                    return ("stop", None)
+                continue
+            return ("err", msg)
+        return ("err", msg)
+
+    # ---------- YouTube ----------
+
+    @staticmethod
+    def parse_yt_tasks(html_text):
+        """(sid, [{id, reward}]) dari /tasks-youtube."""
+        sid = ""
+        m = re.search(r"var\s+sid\s*=\s*'([^']+)'", html_text or "", re.I)
+        if m:
+            sid = m.group(1)
+        out, seen = [], set()
+        parts = re.split(r'<table id="ads-link-', html_text or "")
+        for part in parts[1:]:
+            m2 = re.match(r"(\d+)", part)
+            if not m2:
+                continue
+            task_id = m2.group(1)
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            rew = ""
+            mr = re.search(r'([\d.]+)<span class="ruble-symbol"',
+                           part, re.I)
+            if mr:
+                rew = mr.group(1)
+            out.append({"id": task_id, "rew": rew})
+        return sid, out
+
+    def fetch_yt_tasks(self):
+        """GET /tasks-youtube -> ("ok", sid, tasks) | ("relog", None, None)
+        | ("failed", alasan, None)."""
+        try:
+            r = self.session.get(f"{AVISO_HOST}/tasks-youtube",
+                                 headers=self._headers(), timeout=25)
+        except requests.RequestException as e:
+            return ("failed", f"gagal buka /tasks-youtube: {e}", None)
+        if not (200 <= r.status_code < 300):
+            return ("failed", f"/tasks-youtube HTTP {r.status_code}", None)
+        if not self.is_logged(r.text):
+            return ("relog", None, None)
+        sid, tasks = self.parse_yt_tasks(r.text)
+        return ("ok", sid, tasks)
+
+    @staticmethod
+    def parse_yt_payload(page):
+        """reportId/hash/timer/videoId dari halaman view, atau None."""
+        mr = re.search(r'reportId:\s*"(\d+)"', page or "")
+        mh = re.search(r'hash:\s*"([a-f0-9]+)"', page or "")
+        mt = re.search(r'timer:\s*"(\d+)"', page or "")
+        if not (mr and mh and mt):
+            return None
+        mv = re.search(r'videoId:\s*"([^"]*)"', page or "")
+        return {"report_id": mr.group(1), "hash": mh.group(1),
+                "timer": int(mt.group(1)),
+                "video_id": mv.group(1) if mv else ""}
+
+    @staticmethod
+    def detect_captcha(page):
+        """(jenis, sitekey, captcha_id) atau None. hCaptcha butuh
+        captchaId; Turnstile dikenali dari cf-turnstile di halaman."""
+        m = (re.search(r'data-sitekey="([^"]+)"', page or "")
+             or re.search(r"data-sitekey='([^']+)'", page or ""))
+        if not m:
+            return None
+        sitekey = m.group(1)
+        mc = re.search(r"captchaId\s*=\s*'([^']+)'", page or "")
+        if mc:
+            return ("hcaptcha", sitekey, mc.group(1))
+        if ("cf-turnstile" in page
+                or "challenges.cloudflare.com" in page):
+            return ("turnstile", sitekey, None)
+        return None
+
+    def claim_yt(self, task, sid, tab, wait):
+        """Satu tugas YouTube: buka view -> payload -> (captcha) ->
+        tunggu timer -> lapor. wait(detik) -> bool.
+        -> ("ok", pesan) | ("err", pesan) | ("skip", alasan)
+           | ("stop", None)."""
+        base = (f"{AVISO_HOST}/go/create-task-view.php"
+                f"?id={task['id']}&tabId={tab}")
+        referer = f"{AVISO_HOST}/tasks-youtube"
+        try:
+            self.session.get(base, headers=self._headers(referer=referer),
+                             timeout=25)
+            r = self.session.get(base + "&yt_checked=1",
+                                 headers=self._headers(referer=referer),
+                                 timeout=25)
+            page = r.text if 200 <= r.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"gagal buka view: {e}")
+        payload = self.parse_yt_payload(page)
+        if payload is None:
+            cap = self.detect_captcha(page)
+            if cap:
+                ctype, sitekey, captcha_id = cap
+                if self.solver is None:
+                    return ("skip",
+                            f"{ctype} (key Waryono belum diisi di Railway)")
+                method = ("turnstile" if ctype == "turnstile"
+                          else "hcaptcha")
+                self.emit(f"Aviso YouTube: {ctype} terdeteksi, solve...")
+                try:
+                    token = self.solver.solve_generic(
+                        method, sitekey, "aviso.bz", self.emit)
+                except SolveError as e:
+                    return ("err", f"solver: {e}")
+                if ctype == "hcaptcha":
+                    ver = self._post_json(
+                        f"{AVISO_HOST}/ajax/captcha.php",
+                        {"token": token, "captcha_id": captcha_id}, base)
+                    try:
+                        vj = json.loads(ver) if ver else None
+                    except ValueError:
+                        vj = None
+                    if isinstance(vj, dict) and vj.get("error"):
+                        return ("err", "verifikasi captcha gagal")
+                try:
+                    r = self.session.get(
+                        base + "&yt_checked=1",
+                        headers=self._headers(referer=referer), timeout=25)
+                    page = r.text if 200 <= r.status_code < 300 else ""
+                except requests.RequestException as e:
+                    return ("err", f"gagal buka view: {e}")
+                payload = self.parse_yt_payload(page)
+            else:
+                try:
+                    r = self.session.get(
+                        base + "&yt_checked=1",
+                        headers=self._headers(referer=referer), timeout=25)
+                    page = r.text if 200 <= r.status_code < 300 else ""
+                except requests.RequestException as e:
+                    return ("err", f"gagal buka view: {e}")
+                payload = self.parse_yt_payload(page)
+        if payload is None:
+            return ("err", "payload video tidak ditemukan")
+        wait_s = max(1, payload["timer"]) + random.randint(2, 3)
+        if not wait(wait_s):
+            return ("stop", None)
+        res = self._post_ajax(
+            f"{AVISO_HOST}/ajax/earnings/ajax-youtube-external.php",
+            {"hash": payload["hash"], "sid": sid, "task_id": task["id"],
+             "report_id": payload["report_id"],
+             "video_id": payload["video_id"], "timer": payload["timer"]},
+            referer)
+        try:
+            data_j = json.loads(res) if res else None
+        except ValueError:
+            data_j = None
+        if not isinstance(data_j, dict):
+            return ("err", "respons tidak valid")
+        if not data_j.get("error"):
+            return ("ok", clean_txt(str(data_j.get("html") or "")))
+        return ("err", clean_txt(str(data_j.get("html") or "gagal")))
+
+
 def verify_reward(reported, balance_before, balance_after, raw_status):
     """-> "VERIFIED" | "ZERO_REWARD" | "UNVERIFIED" | "FAILED".
 
@@ -2166,18 +2711,453 @@ class Engine:
 
 
 # --------------------------------------------------------------------------
+# Engine Aviso (v4.0) — thread latar KEDUA, independen dari thread
+# Satoshion. Alur loop (seperti bot.php): login -> Surf -> YouTube ->
+# jeda (60-78 dtk kalau tidak ada task, 3-6 dtk kalau ada). Default
+# STOPPED (AVISO_ENABLED=0); start/stop lewat request_start/stop.
+# Login 2FA -> phase "blocked" (tidak ada input kode di server) dan
+# loop berhenti — bukan spam login (tiap login 2FA mengirim kode baru).
+# --------------------------------------------------------------------------
+
+
+class AvisoEngine:
+    AVISO_TASK_ORDER = ("surf", "youtube")
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.started_at = time.time()
+        self.phase = "stopped"  # stopped|idle|login|running|waiting|backoff|blocked
+        self.enabled = Config.aviso_enabled
+        self.running = False
+        self.configured = Config.aviso_configured()
+        self.username_masked = (mask_username(Config.aviso_username)
+                                if Config.aviso_username else "-")
+        self.balance = None
+        self.total_verified_claims = 0
+        self.total_verified_rub = 0.0
+        self.total_failed = 0
+        self.consecutive_fails = 0
+        self.backoff_cycle = 0
+        self.backoff_until = None
+        self.last_claim = None
+        self.history = []  # in-memory saja (tidak dicampur history Satoshion)
+        self.log_lines = deque(maxlen=MAX_LOG_LINES)
+        self.last_tasks = {}  # surf/youtube -> {"outcome","detail","time"}
+        self.client = None
+        self.thread = None
+        self.blocked_reason = None
+        self.blocked_at = None
+
+    # -- log & state ------------------------------------------------------
+
+    def emit(self, text):
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
+        line = f"{stamp} {text}"
+        with self.lock:
+            self.log_lines.append(line)
+        log.info(text)
+
+    def _set_phase(self, phase):
+        with self.lock:
+            self.phase = phase
+
+    def _set_balance(self, value):
+        with self.lock:
+            if value is not None:
+                self.balance = value
+
+    def _set_last_task(self, task, outcome, detail):
+        with self.lock:
+            self.last_tasks[task] = {
+                "outcome": outcome,
+                "detail": detail,
+                "time": datetime.now(timezone.utc).astimezone().strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+            }
+
+    def _refresh_config(self):
+        """Baca ulang Config (env dibaca saat import; request_start
+        memanggil ini supaya test/patch Config ikut berlaku)."""
+        self.configured = Config.aviso_configured()
+        self.username_masked = (mask_username(Config.aviso_username)
+                                if Config.aviso_username else "-")
+
+    # -- start / stop ("mode aman") ---------------------------------------
+
+    def request_start(self):
+        """Start manual (POST /aviso/control atau tombol /status).
+        -> (ok, pesan)."""
+        with self.lock:
+            self._refresh_config()
+            if not self.configured:
+                return (False, "Isi AVISO_USERNAME dan AVISO_PASSWORD di "
+                               "Environment Variables Railway dulu, lalu "
+                               "tekan Start lagi.")
+            if self.thread is not None and self.thread.is_alive():
+                return (True, "Engine Aviso sudah jalan.")
+            self.enabled = True
+            self.blocked_reason = None
+            self.blocked_at = None
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self.run_loop,
+                                           daemon=True, name="aviso-loop")
+            self.thread.start()
+            return (True, "Engine Aviso dimulai.")
+
+    def request_stop(self):
+        """Stop manual. Task yang sedang jalan diselesaikan dulu sampai
+        titik cek berikutnya; thread keluar sendiri. -> (True, pesan)."""
+        with self.lock:
+            self.enabled = False
+            self.stop_event.set()
+            return (True, "Engine Aviso dihentikan.")
+
+    def start(self):
+        """Jalur boot (AVISO_ENABLED=1). Tidak jalan kalau kredensial
+        kosong — phase idle + pesan, bukan crash."""
+        if not self.enabled:
+            return
+        ok, msg = self.request_start()
+        if not ok:
+            self.emit(f"Aviso: {msg}")
+            self._set_phase("idle")
+
+    # -- loop -------------------------------------------------------------
+
+    def _sleep_interruptible(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.stop_event.is_set():
+                return False
+            time.sleep(min(1.0, end - time.time()))
+        return not self.stop_event.is_set()
+
+    def _enter_backoff(self, reason):
+        delay_min = backoff_delay_min(self.backoff_cycle)
+        self.backoff_cycle += 1
+        self.consecutive_fails = 0
+        self.backoff_until = time.time() + delay_min * 60
+        self._set_phase("backoff")
+        self.emit(f"Aviso: gagal {MAX_CONSECUTIVE_FAILS}x beruntun "
+                  f"({reason}) — jeda {delay_min} menit, lalu coba lagi "
+                  "otomatis. Bukan berhenti total.")
+        self._sleep_interruptible(delay_min * 60)
+        self.backoff_until = None
+
+    def _make_record(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        return {
+            "uuid": f"aviso-{task}-{int(time.time() * 1000)}",
+            "timestamp": time.time(),
+            "time": datetime.now(timezone.utc).astimezone().strftime(
+                "%Y-%m-%d %H:%M:%S"),
+            "task": f"aviso-{task}",
+            "reported_reward": reported,
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "verification": verification,
+            "raw_status": raw_status,
+            "error": error,
+        }
+
+    def _record_task(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        record = self._make_record(task, reported, balance_before,
+                                   balance_after, verification, raw_status,
+                                   error)
+        with self.lock:
+            self.history.append(record)
+            self.history = self.history[-MAX_HISTORY:]
+            self.last_claim = record
+            if verification == "VERIFIED":
+                self.total_verified_claims += 1
+                self.total_verified_rub += reported
+            elif verification == "FAILED":
+                self.total_failed += 1
+        return record
+
+    def verified_last_24h(self):
+        cutoff = time.time() - 24 * 3600
+        with self.lock:
+            return sum(
+                h.get("reported_reward", 0.0)
+                for h in self.history
+                if h.get("verification") == "VERIFIED"
+                and h.get("timestamp", 0) >= cutoff
+            )
+
+    def login_once(self):
+        """-> ("ok", html_home) | ("2fa", None) | ("err", alasan)."""
+        self._set_phase("login")
+        self.emit("Login ke Aviso...")
+        self.client.visit_referral()
+        kind, payload = self.client.ensure_login(Config.aviso_username,
+                                                 Config.aviso_password)
+        if kind == "ok":
+            self.emit("Login Aviso berhasil!")
+            return ("ok", payload)
+        if kind == "2fa":
+            return ("2fa", None)
+        self.emit(f"Login Aviso gagal: {payload}")
+        return ("err", payload)
+
+    def run_surf_once(self, tab):
+        """Satu putaran Surfing. -> ("ok", n) | ("empty", 0)
+        | ("relog", 0) | ("failed", alasan)."""
+        kind, tasks = self.client.fetch_surf_tasks()
+        if kind == "relog":
+            return ("relog", 0)
+        if kind == "failed":
+            return ("failed", f"Surf: {tasks}")
+        if not tasks:
+            return ("empty", 0)
+        self.emit(f"Surf: {len(tasks)} task.")
+        n = 0
+        for task in tasks:
+            if self.stop_event.is_set():
+                break
+            balance_before = self.client.fetch_balance()
+            self._set_balance(balance_before)
+            outcome, msg = self.client.claim_surf(
+                task, tab, self._sleep_interruptible)
+            if outcome == "stop":
+                break
+            if outcome == "limit":
+                self.emit(f"Surf: limit — {msg}")
+                break
+            if outcome == "ok":
+                reported = AvisoClient.parse_reward(msg)
+                balance_after = self.client.fetch_balance()
+                self._set_balance(balance_after)
+                rep, ver = verify_task_reward(reported, balance_before,
+                                              balance_after)
+                self._record_task("surf", rep, balance_before,
+                                  balance_after, ver, f"surf: {msg[:120]}",
+                                  None if ver == "VERIFIED"
+                                  else "Surf: reward tidak terverifikasi "
+                                        "dari saldo.")
+                n += 1
+                self.emit(f"Surf: selesai — {ver}, +{rep} RUB.")
+                if not self._sleep_interruptible(random.randint(2, 4)):
+                    break
+            else:  # err
+                self.emit(f"Surf #{task['id']} gagal: {msg}")
+                if not self._sleep_interruptible(random.randint(2, 3)):
+                    break
+        return ("ok", n) if n > 0 else ("empty", 0)
+
+    def run_youtube_once(self, tab):
+        """Satu putaran YouTube. -> ("ok", n) | ("empty", 0)
+        | ("relog", 0) | ("failed", alasan)."""
+        kind, sid, tasks = self.client.fetch_yt_tasks()
+        if kind == "relog":
+            return ("relog", 0)
+        if kind == "failed":
+            return ("failed", f"YouTube: {sid}")
+        if not sid or not tasks:
+            return ("empty", 0)
+        self.emit(f"YouTube: {len(tasks)} task.")
+        n = 0
+        for task in tasks:
+            if self.stop_event.is_set():
+                break
+            balance_before = self.client.fetch_balance()
+            self._set_balance(balance_before)
+            outcome, msg = self.client.claim_yt(
+                task, sid, tab, self._sleep_interruptible)
+            if outcome == "stop":
+                break
+            if outcome == "limit":
+                self.emit(f"YouTube: limit — {msg}")
+                break
+            if outcome == "skip":
+                self.emit(f"YouTube #{task['id']} dilewati: {msg}")
+                continue
+            if outcome == "ok":
+                reported = AvisoClient.parse_reward(msg)
+                balance_after = self.client.fetch_balance()
+                self._set_balance(balance_after)
+                rep, ver = verify_task_reward(reported, balance_before,
+                                              balance_after)
+                self._record_task("youtube", rep, balance_before,
+                                  balance_after, ver,
+                                  f"youtube: {msg[:120]}",
+                                  None if ver == "VERIFIED"
+                                  else "YouTube: reward tidak terverifikasi "
+                                        "dari saldo.")
+                n += 1
+                self.emit(f"YouTube: selesai — {ver}, +{rep} RUB.")
+                if not self._sleep_interruptible(random.randint(2, 4)):
+                    break
+            else:  # err
+                self.emit(f"YouTube #{task['id']} gagal: {msg}")
+                # Refresh sid seperti script (sid bisa berubah).
+                kind2, sid2, _ = self.client.fetch_yt_tasks()
+                if kind2 == "ok" and sid2:
+                    sid = sid2
+                if not self._sleep_interruptible(random.randint(2, 4)):
+                    break
+        return ("ok", n) if n > 0 else ("empty", 0)
+
+    def run_loop(self):
+        """Loop utama Aviso. Berjalan sampai stop / 2FA / proses mati."""
+        self._refresh_config()
+        if not self.configured:
+            self._set_phase("idle")
+            self.emit("Aviso idle: isi AVISO_USERNAME dan AVISO_PASSWORD "
+                      "di Environment Variables Railway, lalu tekan Start.")
+            return
+        http = requests.Session()
+        solver = None
+        if Config.waryono_key:
+            solver = WaryonoSolver(
+                Config.waryono_key, http,
+                poll_interval=Config.poll_interval,
+                timeout=Config.solve_timeout)
+        else:
+            self.emit("Aviso: WARYONO_API_KEY kosong — task yang kena "
+                      "captcha akan di-skip.")
+        self.client = AvisoClient(solver, self.emit)
+        self.running = True
+        self._set_phase("running")
+        self.emit(f"Engine Aviso dimulai (username: "
+                  f"{self.username_masked}).")
+        logged_in = False
+        try:
+            while not self.stop_event.is_set():
+                if not logged_in:
+                    kind, payload = self.login_once()
+                    if kind == "2fa":
+                        # Pengaman: tiap percobaan login 2FA mengirim kode
+                        # baru ke email — jangan spam. Berhenti total.
+                        self._set_phase("blocked")
+                        self.blocked_reason = (
+                            "Login Aviso butuh kode 2FA — server tidak bisa "
+                            "memasukkan kode; matikan 2FA di akun atau "
+                            "pakai APK.")
+                        self.blocked_at = (
+                            datetime.now(timezone.utc).astimezone().strftime(
+                                "%Y-%m-%d %H:%M:%S"))
+                        self.emit(f"Aviso: {self.blocked_reason}")
+                        self.enabled = False
+                        break
+                    if kind != "ok":
+                        self.consecutive_fails += 1
+                        if self.consecutive_fails >= MAX_CONSECUTIVE_FAILS:
+                            self._enter_backoff("login Aviso gagal")
+                            continue
+                        self.emit("Login Aviso gagal, mencoba ulang dalam "
+                                  "10 detik...")
+                        if not self._sleep_interruptible(LOGIN_FAIL_DELAY_S):
+                            break
+                        continue
+                    self.consecutive_fails = 0
+                    logged_in = True
+                    bal = self.client.fetch_balance(payload)
+                    self._set_balance(bal)
+                    if bal is not None:
+                        self.emit(f"Saldo Aviso saat ini: {bal} RUB")
+
+                tab = tab_id()
+                r1 = self.run_surf_once(tab)
+                if self.stop_event.is_set():
+                    break
+                if r1[0] == "relog":
+                    logged_in = False
+                    continue
+                r2 = self.run_youtube_once(tab)
+                if self.stop_event.is_set():
+                    break
+                if r2[0] == "relog":
+                    logged_in = False
+                    continue
+                # Hasil terakhir per task untuk dashboard / JSON.
+                self._set_last_task(
+                    "surf", r1[0],
+                    "Surf: tidak ada task." if r1[0] == "empty"
+                    else f"Surf: {r1[1]} task selesai." if r1[0] == "ok"
+                    else f"Surf: {r1[1]}")
+                self._set_last_task(
+                    "youtube", r2[0],
+                    "YouTube: tidak ada task." if r2[0] == "empty"
+                    else f"YouTube: {r2[1]} task selesai."
+                    if r2[0] == "ok" else f"YouTube: {r2[1]}")
+                if r1[0] == "empty" and r2[0] == "empty":
+                    if not self._sleep_interruptible(
+                            60 + random.randint(13, 18)):
+                        break
+                else:
+                    if not self._sleep_interruptible(random.randint(3, 6)):
+                        break
+        finally:
+            self.running = False
+            if self.phase != "blocked":
+                self._set_phase("stopped")
+            self.emit("Engine Aviso dihentikan.")
+
+    def _health_issues(self):
+        """(health, issues) Aviso: 2FA blocked + task blocked/failed."""
+        issues = []
+        if self.blocked_reason:
+            issues.append({
+                "task": "aviso-login",
+                "outcome": "blocked",
+                "detail": self.blocked_reason,
+                "time": self.blocked_at or "",
+            })
+        for tid in self.AVISO_TASK_ORDER:
+            info = self.last_tasks.get(tid)
+            if info and info.get("outcome") in ("blocked", "failed"):
+                issues.append({
+                    "task": f"aviso-{tid}",
+                    "outcome": info["outcome"],
+                    "detail": info.get("detail", ""),
+                    "time": info.get("time", ""),
+                })
+        return ("degraded" if issues else "ok", issues)
+
+    def snapshot(self):
+        with self.lock:
+            health, issues = self._health_issues()
+            return {
+                "enabled": self.enabled,
+                "running": self.running,
+                "status": self.phase,
+                "configured": self.configured,
+                "username": self.username_masked,
+                "balance_rub": self.balance,
+                "total_verified_claims": self.total_verified_claims,
+                "total_verified_rub": round(self.total_verified_rub, 4),
+                "verified_last_24h_rub": round(self.verified_last_24h(), 4),
+                "total_failed": self.total_failed,
+                "consecutive_fails": self.consecutive_fails,
+                "backoff_cycle": self.backoff_cycle,
+                "backoff_until": self.backoff_until,
+                "last_claim": self.last_claim,
+                "recent_log": list(self.log_lines)[-15:],
+                "health": health,
+                "issues": issues,
+                "tasks": dict(self.last_tasks),
+                "blocked_reason": self.blocked_reason,
+            }
+
+
+# --------------------------------------------------------------------------
 # Flask app — GET / (health JSON) dan GET /status (dashboard HTML)
 # --------------------------------------------------------------------------
 
 app = Flask(__name__)
 engine = Engine()
+aviso_engine = AvisoEngine()
 _engine_started = False
 _engine_start_lock = threading.Lock()
 
 
 def ensure_engine_started():
     """Jalankan thread klaim sekali (saat proses web pertama kali siap).
-    Dilewati kalau SATOSHION_ENGINE_AUTOSTART=0 (dipakai test lokal)."""
+    Dilewati kalau SATOSHION_ENGINE_AUTOSTART=0 (dipakai test lokal).
+    Engine Aviso hanya auto-start kalau AVISO_ENABLED=1 (default 0)."""
     global _engine_started
     if os.environ.get("SATOSHION_ENGINE_AUTOSTART", "1") != "1":
         return
@@ -2185,6 +3165,7 @@ def ensure_engine_started():
         if not _engine_started:
             _engine_started = True
             engine.start()
+            aviso_engine.start()
 
 
 @app.before_request
@@ -2212,11 +3193,60 @@ def health():
     if not _status_authorized():
         return jsonify({"error": "unauthorized"}), 401
     snap = engine.snapshot()
+    aviso_snap = aviso_engine.snapshot()
+    # Health top-level mempertimbangkan KEDUA engine (v4.0): degraded
+    # kalau ada blocked/failed di Satoshion ATAU Aviso.
+    combined_issues = snap["issues"] + aviso_snap["issues"]
+    snap["health"] = "degraded" if combined_issues else "ok"
+    snap["issues"] = combined_issues
+    snap["aviso"] = aviso_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "3.0.0",
+        "version": "4.0.0",
         **snap,
     })
+
+
+@app.route("/aviso/control", methods=["POST"])
+def aviso_control():
+    """Start/stop engine Aviso ("mode aman"). Body JSON
+    {"action": "start"|"stop"} atau form POST action=start|stop
+    (tombol di /status). Dilindungi STATUS_TOKEN kalau di-set
+    (header X-Status-Token atau ?token=). JSON -> JSON; form -> redirect
+    kembali ke /status (token query dipertahankan kalau ada)."""
+    if not _status_authorized():
+        if request.is_json:
+            return jsonify({"error": "unauthorized"}), 401
+        return ("<h1>401 Unauthorized</h1>"
+                "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
+                401, {"Content-Type": "text/html; charset=utf-8"})
+    action = None
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        action = data.get("action")
+    if not action:
+        action = request.form.get("action")
+    if action == "start":
+        ok, msg = aviso_engine.request_start()
+        status = 200 if ok else 400
+    elif action == "stop":
+        ok, msg = aviso_engine.request_stop()
+        status = 200
+    else:
+        if request.is_json:
+            return jsonify(
+                {"error": "action harus 'start' atau 'stop'"}), 400
+        return ("<h1>400 Bad Request</h1>"
+                "<p>action harus 'start' atau 'stop'.</p>",
+                400, {"Content-Type": "text/html; charset=utf-8"})
+    if request.is_json:
+        return jsonify({"aviso": aviso_engine.snapshot(),
+                        "message": msg}), status
+    qs = ""
+    tok = request.args.get("token")
+    if tok:
+        qs = f"?token={tok}"
+    return redirect(f"/status{qs}", code=302)
 
 
 STATUS_HTML = """<!DOCTYPE html>
@@ -2235,7 +3265,9 @@ h1{{font-size:22px;margin-bottom:4px}} h1 span{{color:#40c4ff}}
 .big{{font-size:32px;font-weight:700}} .big small{{font-size:16px;color:#8fa3c8}}
 .pill{{display:inline-block;padding:4px 12px;border-radius:20px;font-size:12px;font-weight:700}}
 .pill.running{{background:#0a3d2e;color:#00e676}} .pill.waiting,.pill.backoff{{background:#4a3200;color:#ffb300}}
-.pill.idle,.pill.login{{background:#263238;color:#b0bec5}}
+.pill.idle,.pill.login,.pill.stopped{{background:#263238;color:#b0bec5}} .pill.blocked{{background:#3d0a0a;color:#ff5252}}
+button{{border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;color:#fff}}
+button.start{{background:#00a152}} button.stop{{background:#c62828}} button:disabled{{opacity:.45;cursor:default}}
 .grid{{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}}
 .stat{{background:#12264d;border:1px solid #2a3f66;border-radius:12px;padding:12px}}
 .stat .v{{font-size:20px;font-weight:700}} .stat .k{{font-size:12px;color:#8fa3c8}}
@@ -2266,6 +3298,7 @@ a{{color:#40c4ff}}
 </div>
 <div class="card"><h2>KLAIM TERAKHIR</h2>{last_claim_html}</div>
 <div class="card"><h2>TASK LAIN (WHEEL / HACK / FAUCET / CHECK-IN / MINING)</h2>{extra_tasks_html}</div>
+<div class="card"><h2>ENGINE AVISO (SURFING + YOUTUBE, RUB)</h2>{aviso_card}</div>
 <div class="card"><h2>LOG TERAKHIR</h2><pre>{log_html}</pre></div>
 <p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier tidur kalau idle (Render 15 menit tanpa traffic masuk; Railway 5–10 menit tanpa traffic keluar): pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
 </div></body></html>"""
@@ -2276,6 +3309,70 @@ def _esc(text):
             .replace(">", "&gt;"))
 
 
+def _aviso_card_html(aviso_snap, token_qs):
+    """Kartu engine Aviso di /status: status, saldo RUB, klaim, task
+    Surf/YouTube terakhir, log Aviso, + tombol Start/Stop (form POST
+    ke /aviso/control; token query dipertahankan kalau halaman dibuka
+    dengan ?token=)."""
+    phase = aviso_snap["status"]
+    phase_class = phase if phase in (
+        "running", "waiting", "backoff", "idle", "login", "stopped",
+        "blocked") else "stopped"
+    rows = ""
+    for tid, label in (("surf", "Surfing"), ("youtube", "YouTube")):
+        info = (aviso_snap.get("tasks") or {}).get(tid)
+        if info:
+            rows += (f"<tr><th>{label}</th><td>{_esc(info['outcome'].upper())}</td>"
+                     f"<td>{_esc(info['detail'])}</td><td>{_esc(info['time'])}</td></tr>")
+        else:
+            rows += (f"<tr><th>{label}</th><td>—</td>"
+                     f"<td>Belum jalan</td><td>—</td></tr>")
+    tasks_html = ("<table><tr><th>Task</th><th>Status</th>"
+                  "<th>Detail</th><th>Waktu</th></tr>"
+                  f"{rows}</table>")
+    if aviso_snap.get("blocked_reason"):
+        tasks_html += (f"<p class=\"note\" style=\"color:#ff5252;margin-top:8px\">"
+                       f"{_esc(aviso_snap['blocked_reason'])}</p>")
+    if not aviso_snap.get("configured"):
+        tasks_html += ("<p class=\"note\" style=\"margin-top:8px\">"
+                       "Isi AVISO_USERNAME dan AVISO_PASSWORD di "
+                       "Environment Variables Railway, lalu tekan Start.</p>")
+    last = aviso_snap.get("last_claim")
+    last_html = ("<p class=\"note\">Belum ada klaim Aviso.</p>" if not last
+                 else (f"<p class=\"note\">Terakhir klaim: "
+                       f"{_esc(last.get('time', '-'))} &middot; "
+                       f"{_esc(last.get('task', '-'))} &middot; "
+                       f"{last.get('reported_reward')} RUB &middot; "
+                       f"{_esc(last.get('verification', '-'))}</p>"))
+    running = aviso_snap.get("running")
+    start_dis = "disabled" if running else ""
+    stop_dis = "" if running else "disabled"
+    return (
+        f"<p><span class=\"pill {phase_class}\">{_esc(phase.upper())}</span>"
+        f" <span class=\"note\">Enabled: "
+        f"{'ya' if aviso_snap.get('enabled') else 'tidak (stopped)'}</span></p>"
+        f"<p style=\"margin-top:10px\">Saldo: <span class=\"big\">"
+        f"{aviso_snap['balance_rub'] if aviso_snap['balance_rub'] is not None else '-'} "
+        f"<small>RUB</small></span></p>"
+        f"<p class=\"note\">Username: {_esc(aviso_snap.get('username', '-'))} "
+        f"&middot; Klaim terverifikasi: {aviso_snap['total_verified_claims']} "
+        f"&middot; Total: {aviso_snap['total_verified_rub']} RUB "
+        f"&middot; Gagal: {aviso_snap['total_failed']} "
+        f"&middot; Gagal beruntun: {aviso_snap['consecutive_fails']}</p>"
+        f"<div style=\"margin:12px 0\">{tasks_html}</div>"
+        f"{last_html}"
+        f"<div style=\"display:flex;gap:10px;margin-top:12px\">"
+        f"<form method=\"post\" action=\"/aviso/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"start\">"
+        f"<button class=\"start\" type=\"submit\" {start_dis}>▶ START AVISO</button></form>"
+        f"<form method=\"post\" action=\"/aviso/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"stop\">"
+        f"<button class=\"stop\" type=\"submit\" {stop_dis}>■ STOP AVISO</button></form>"
+        f"</div>"
+        f"<pre style=\"margin-top:12px\">{_esc(chr(10).join(aviso_snap.get('recent_log') or []) or '(log Aviso kosong)')}</pre>"
+    )
+
+
 @app.route("/status", methods=["GET"])
 def status_page():
     if not _status_authorized():
@@ -2283,6 +3380,15 @@ def status_page():
                 "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
                 401, {"Content-Type": "text/html; charset=utf-8"})
     snap = engine.snapshot()
+    aviso_snap = aviso_engine.snapshot()
+    # Token query yang dipakai untuk membuka halaman ini (kalau valid)
+    # dipertahankan di action form Start/Stop supaya tombol tetap
+    # berfungsi saat STATUS_TOKEN di-set.
+    token_qs = ""
+    provided = request.args.get("token")
+    if (provided and Config.status_token
+            and hmac.compare_digest(provided, Config.status_token)):
+        token_qs = f"?token={provided}"
     phase = snap["status"]
     phase_class = phase if phase in ("running", "waiting", "backoff", "idle", "login") else "idle"
     last = snap["last_claim"]
@@ -2302,13 +3408,16 @@ def status_page():
         last_claim_html = "<p class=\"note\">Belum ada klaim.</p>"
         last_time = "-"
     extra = snap.get("extra_tasks") or {}
-    # Banner kesehatan (v3.1): MENCOLOK di atas supaya error langsung
-    # ketahuan dari /status — "ADA MASALAH: Wheel BLOCKED — <detail>;
-    # Faucet FAILED — <detail>" atau "Semua task normal" (hijau).
-    issues = snap.get("issues") or []
+    # Banner kesehatan (v3.1, diperluas v4.0): MENCOLOK di atas supaya
+    # error langsung ketahuan dari /status — "ADA MASALAH: Wheel
+    # BLOCKED — <detail>; Aviso Login BLOCKED — <detail>" atau "Semua
+    # task normal" (hijau). Issues digabung dari KEDUA engine.
+    issues = (snap.get("issues") or []) + (aviso_snap.get("issues") or [])
     if issues:
         labels = {"wheel": "Wheel", "hack": "Hack", "faucet": "Faucet",
-                  "checkin": "Check-in", "mining": "Mining"}
+                  "checkin": "Check-in", "mining": "Mining",
+                  "aviso-login": "Aviso Login", "aviso-surf": "Aviso Surf",
+                  "aviso-youtube": "Aviso YouTube"}
         items = "; ".join(
             f"{labels.get(i['task'], i['task'])} "
             f"{_esc(i['outcome'].upper())} — {_esc(i['detail'])}"
@@ -2357,6 +3466,7 @@ def status_page():
         backoff=snap["backoff_cycle"],
         last_claim_html=last_claim_html,
         extra_tasks_html=extra_tasks_html,
+        aviso_card=_aviso_card_html(aviso_snap, token_qs),
         log_html=_esc("\n".join(snap["recent_log"]) or "(log kosong)"),
     )
     return html, 200, {"Content-Type": "text/html; charset=utf-8"}

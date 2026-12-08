@@ -12,7 +12,10 @@ login → klaim Unlimited faucet → solve captcha Adslab → **verifikasi
 reward lewat delta saldo** (bukan sekadar status "done" server).
 Setelah klaim sukses, bot juga mengerjakan **task lain** (Fortune
 Wheel, Hack Blockchain, Faucet Biasa — v2; Daily Check-in + Bitcoin
-Mining Collect — v3) dengan verifikasi yang sama.
+Mining Collect — v3) dengan verifikasi yang sama. Sejak **v4.0**
+(8 Des 2026) ada **engine Aviso kedua** (aviso.bz — Surfing +
+YouTube, saldo RUB) di service yang sama, default STOPPED dan bisa
+di-start/stop manual (lihat "Engine Aviso" di bawah).
 
 ## Yang dilakukan bot ini
 
@@ -33,14 +36,27 @@ Mining Collect — v3) dengan verifikasi yang sama.
 - Backoff setelah 5 gagal beruntun (jeda 5 → 10 → 20 → 30 menit, lalu coba
   lagi otomatis). **Tidak pernah berhenti total karena gagal.**
 - Dashboard status di `GET /status` + health JSON di `GET /`.
+- **Engine Aviso kedua (v4.0):** Surfing + YouTube di aviso.bz, saldo
+  RUB, verifikasi reward lewat delta saldo yang sama. Default
+  STOPPED (`AVISO_ENABLED=0`); start/stop lewat `POST /aviso/control`
+  atau tombol di `/status`. Satu lock bersama untuk semua solve captcha
+  supaya dua engine tidak pernah solve bersamaan.
 
 ## Yang TIDAK dilakukan bot ini
 
-- **Tidak ada auto-withdraw.** Withdraw tetap manual lewat situs/APK.
+- **Tidak ada auto-withdraw.** Withdraw tetap manual lewat situs/APK
+  (Satoshion maupun Aviso).
 - **Tidak ada kendali Telegram.** Pemantauan hanya lewat endpoint `/` dan
   `/status`; menghentikan bot = Suspend service di dashboard Render.
+  Engine Aviso dihentikan lewat tombol di `/status` atau
+  `POST /aviso/control` (bukan lewat Telegram).
 - **Promo code TIDAK diotomatisasi** — butuh kode promo manual dari user,
   tidak ada kode yang ditebak/dicoba.
+- **Login Aviso 2FA TIDAK didukung server** — kalau akun Aviso mengaktifkan
+  2FA, engine Aviso berhenti dengan status BLOCKED ("butuh kode 2FA —
+  server tidak bisa memasukkan kode"). Akun user saat ini (8 Des 2026)
+  **tidak ada 2FA**, jadi login server full otomatis; pengaman ini hanya
+  untuk jaga-jaga kalau 2FA diaktifkan suatu hari.
 
 ## Task lain (Wheel / Hack / Faucet Biasa) — v2, 8 Des 2026
 
@@ -95,13 +111,95 @@ Keduanya ikut toggle `EXTRA_TASKS` yang sama (default nyala).
   amati bentuk sebenarnya halaman/respons `/mining` (mis. dari log
   browser) sebelum mengubah kode.
 
+## Engine Aviso (Surfing + YouTube, RUB) — v4.0, 8 Des 2026
+
+Engine kedua di service yang sama (thread latar independen dari thread
+Satoshion), porting 1:1 dari script PHP CLI Termux `bot.php`
+(`AVISO-BOT-REFERENCE.php` di repo APK) untuk **aviso.bz** — situs PTC
+Rusia (mirip SeoFast). User bertanya "bisa gak taroh di railway? Tpi
+mode aman bisa start dan stop" — jawabannya ya, dan mode aman itu
+artinya: **default STOPPED** (`AVISO_ENABLED=0`), engine TIDAK jalan
+otomatis setelah deploy/reboot sampai user tekan Start.
+
+### Cara kerja
+
+| Bagian | Aturan |
+|---|---|
+| **Login** | POST `/ajax/log_reg.php` `func=login` (username, password, `csrf_token` + field fingerprint persis dari script: murmur, score, hashFont, GPU Adreno 740, Android 10, timezone Asia/Jakarta, dll). Sesi diverifikasi lewat GET `/` (ada `/logout`). |
+| **Referral** | Kunjungi `https://aviso.bz/?r=cryptoretjeh` sebelum SETIAP login (hardcode `cryptoretjeh`). Login **tidak pernah diblokir** kalau kunjungan referral gagal (di-log sebagai warning). Atribusi server tidak bisa diverifikasi dari client. |
+| **Surfing** | GET `/tasks-surf` → parse tombol `start-surfing-btn` (`data-surfing-id`, `data-hash`, `data-timer`) → `go-serf` → tunggu timer + 2–4 detik → `confirm-serf`. Kalau respons bilang "tidak selesai" (не завершено / не закончен — dicek dari stem-nya, termasuk bentuk feminin "не завершена"), ulangi konfirmasi maks 3x. |
+| **YouTube** | GET `/tasks-youtube` → parse `sid` + daftar iklan → `/go/create-task-view.php` → parse payload (`reportId`, `hash`, `timer`, `videoId`) → kalau ada captcha (hCaptcha/Turnstile), solve via **Waryono** (`WARYONO_API_KEY`) → tunggu timer + 2–3 detik → POST `ajax-youtube-external.php`. |
+| **Captcha** | hCaptcha diverifikasi via POST `/ajax/captcha.php` (`token`, `captcha_id`). Kalau `WARYONO_API_KEY` kosong, task yang kena captcha **di-skip** dengan alasan jelas — bukan ditebak, bukan pakai key Skipcha (key Skipcha `SOLVER_API_KEY` tetap hanya untuk Satoshion). |
+| **Verifikasi reward (RUB, desimal)** | Saldo dari `#new-money-ballans` di homepage, sebelum vs sesudah tiap task. VERIFIED hanya kalau delta saldo ≥ reward; reward 0 bukan pemasukan; saldo tidak terbaca → UNVERIFIED. |
+| **Tidak dikenali = tidak ada POST** | Halaman/payload tidak dikenali → task BLOCKED dengan alasan spesifik. Endpoint tidak ditebak. |
+| **2FA** | Respons login yang menandakan 2FA → engine status **BLOCKED** ("butuh kode 2FA — server tidak bisa memasukkan kode; matikan 2FA di akun atau pakai APK") dan loop **berhenti total** (bukan spam login — tiap percobaan login 2FA mengirim kode baru ke email). Akun user saat ini tidak ada 2FA, jadi ini pengaman saja. |
+
+### Start / Stop ("mode aman")
+
+- **Default STOPPED.** Env `AVISO_ENABLED=0` (default): setelah deploy
+  atau reboot, engine Aviso tidak jalan sampai ditekan Start.
+  `AVISO_ENABLED=1` = auto-start seperti Satoshion (tidak disarankan
+  kalau belum yakin kredensial benar).
+- **Start:** `POST /aviso/control` JSON `{"action": "start"}` atau
+  tombol **START AVISO** di `/status`. Kalau kredensial kosong, dibalas
+  400 dengan pesan jelas (bukan crash).
+- **Stop:** `POST /aviso/control` JSON `{"action": "stop"}` atau tombol
+  **STOP AVISO** di `/status`. Task yang sedang jalan diselesaikan
+  dulu sampai titik cek berikutnya; thread keluar sendiri.
+- **Proteksi token:** kalau `STATUS_TOKEN` di-set, `/aviso/control`
+  butuh header `X-Status-Token` atau `?token=` yang sama (salah/tanpa
+  token → 401). Kalau `STATUS_TOKEN` kosong, endpoint terbuka seperti
+  `/` dan `/status` saat ini.
+- **Form POST** (tombol di `/status`) me-redirect kembali ke `/status`
+  (token query dipertahankan kalau halaman dibuka dengan `?token=`).
+- **Satoshion tidak disentuh:** engine Satoshion jalan terus seperti
+  biasa selama Aviso di-start/stop; satu-satunya yang dibagi adalah
+  lock solver (solve captcha antre satu per satu, tidak pernah
+  bersamaan).
+
+### Yang tampil di status
+
+- `GET /` JSON tambah field **`"aviso"`**: `{enabled, running, status,
+  configured, username (disamarkan), balance_rub, total_verified_claims,
+  total_verified_rub, verified_last_24h_rub, total_failed,
+  consecutive_fails, backoff_cycle, backoff_until, last_claim,
+  recent_log, health, issues, tasks, blocked_reason}`.
+- Field **`health`** top-level mempertimbangkan **kedua** engine:
+  `"degraded"` kalau ada blocked/failed di Satoshion ATAU Aviso.
+- Halaman `/status` tambah kartu **ENGINE AVISO** (status, saldo RUB,
+  klaim, task Surf/YouTube terakhir, log Aviso, tombol Start/Stop) dan
+  banner **ADA MASALAH** ikut menampilkan masalah Aviso.
+
+### Batas jujur (baca sebelum pakai)
+
+- **Fingerprint palsu + solve captcha + "nonton" palsu = pelanggaran
+  ToS aviso.bz.** Akun bisa di-ban dan saldo hilang. Ini risiko yang
+  sama seperti script Termux aslinya — server tidak mengubahnya.
+- **Bayaran per task pecahan rubel** (contoh di script: 0.03–0.05 RUB
+  per tugas). WD minimum ~1–3 RUB via Payeer/WebMoney/kripto.
+  Jangan harap cuan besar dari sini.
+- **Referral hanya berlaku untuk akun baru** yang daftar lewat link
+  `?r=cryptoretjeh`; akun lama tidak bisa diubah jadi referral.
+- **Endpoint YouTube/Surfing dipetik dari script** (`bot.php`), bukan
+  dari dokumentasi resmi aviso.bz. Kalau situs mengubah struktur
+  halaman/endpoint, task jadi BLOCKED (bukan ditebak) sampai kode
+  disesuaikan dengan bentuk baru yang teramati.
+- **Klaim sungguhan Aviso belum pernah jalan dari server ini.**
+  Yang terverifikasi: test mock 35 test + live run lokal dengan
+  kredensial dummy (login dummy ditolak situs dengan pesan asli
+  "Неверные данные - Логин(email)/пароль", membuktikan format
+  request login diterima situs). Klaim pertama dengan kredensial
+  asli adalah bukti yang menentukan.
+
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
 `GET /` dan `GET /status` dipakai widget APK untuk menampilkan data
 server. Supaya tidak semua orang bisa membaca status bot kamu, isi
 env var `STATUS_TOKEN` dengan token bebas (mis. string acak panjang)
 di dashboard hosting — **token ini BUKAN API key solver, jangan
-samakan; dan jangan tulis di repo/chat.**
+samakan; dan jangan tulis di repo/chat.** Token yang sama juga
+melindungi `POST /aviso/control` (start/stop engine Aviso) kalau
+di-set.
 
 - Kalau `STATUS_TOKEN` **kosong** (default): endpoint tetap publik
   seperti sekarang (backward compatible).
@@ -210,6 +308,10 @@ Render, buka service → **Environment** → isi:
 | `EXTRA_TASKS` | `1` = task lain nyala (default), `0` = mati | `1` |
 | `MINING_COLLECT_INTERVAL_HOURS` | Interval minimum antar Collect Mining (jam, minimal 1) | `6` |
 | `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
+| `AVISO_USERNAME` | Username login aviso.bz (untuk engine Aviso v4.0; kosong = Aviso mati) | `<username-aviso-kamu>` |
+| `AVISO_PASSWORD` | Password login aviso.bz (jangan tulis di repo/chat) | `<password-aviso-kamu>` |
+| `WARYONO_API_KEY` | API key Waryono untuk captcha Aviso (opsional; kosong = task kena captcha di-skip) | `<api-key-waryono-kamu>` |
+| `AVISO_ENABLED` | `0` = Aviso STOPPED setelah deploy (default, mode aman), `1` = auto-start | `0` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
 > kolom Environment Variables Render. Setelah disimpan, Render
@@ -332,6 +434,10 @@ Railway, buka service → **Variables** → isi (sama seperti Render):
 | `EXTRA_TASKS` | `1` = task lain nyala (default), `0` = mati | `1` |
 | `MINING_COLLECT_INTERVAL_HOURS` | Interval minimum antar Collect Mining (jam, minimal 1) | `6` |
 | `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
+| `AVISO_USERNAME` | Username login aviso.bz (untuk engine Aviso v4.0; kosong = Aviso mati) | `<username-aviso-kamu>` |
+| `AVISO_PASSWORD` | Password login aviso.bz (jangan tulis di repo/chat) | `<password-aviso-kamu>` |
+| `WARYONO_API_KEY` | API key Waryono untuk captcha Aviso (opsional; kosong = task kena captcha di-skip) | `<api-key-waryono-kamu>` |
+| `AVISO_ENABLED` | `0` = Aviso STOPPED setelah deploy (default, mode aman), `1` = auto-start | `0` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
 > kolom Variables Railway.
@@ -392,12 +498,12 @@ lanjut klaim dengan jeda kecil.
 
 | File | Isi |
 |---|---|
-| `server.py` | Semua logika: solver (Skipcha/Waryono), client Satoshion, engine loop, endpoint Flask. |
+| `server.py` | Semua logika: solver (Skipcha/Waryono), client Satoshion + Aviso, engine loop Satoshion + Aviso, endpoint Flask. |
 | `requirements.txt` | Flask 3.1.0, requests 2.32.3, gunicorn 23.0.0 (versi pin). |
 | `render.yaml` | Blueprint Render: 1 web service plan free, health check `/`. |
 | `Procfile` | Start command Railway/Railpack: `web: gunicorn ... --workers 1`. |
 | `railpack.json` | Start command yang sama untuk builder Railpack (`deploy.startCommand`). |
-| `test_server.py` | Test unit + siklus klaim mock (57 test). Jalankan: `python3 -m unittest test_server -v`. |
+| `test_server.py` | Test unit + siklus klaim mock (119 test). Jalankan: `python3 -m unittest test_server -v`. |
 | `TEST-REPORT.md` | Hasil test lokal + yang masih BLOCKED. |
 | `history.json` | Dibuat otomatis saat bot jalan (riwayat klaim, best-effort). Jangan commit file ini. |
 
@@ -412,10 +518,14 @@ lanjut klaim dengan jeda kecil.
 | `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
 | `EXTRA_TASKS` | Tidak | `1` | `1` = Wheel/Hack/Faucet/Check-in/Mining nyala, `0` = mati. |
 | `MINING_COLLECT_INTERVAL_HOURS` | Tidak | `6` | Interval minimum antar Collect Mining (jam, minimal 1). |
-| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. |
+| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. Juga melindungi `POST /aviso/control`. |
+| `AVISO_USERNAME` | Tidak* | (kosong) | Username login aviso.bz. *Wajib kalau mau pakai engine Aviso. |
+| `AVISO_PASSWORD` | Tidak* | (kosong) | Password login aviso.bz. *Wajib kalau mau pakai engine Aviso. Tidak pernah ditulis ke log. |
+| `WARYONO_API_KEY` | Tidak | (kosong) | API key Waryono untuk captcha Aviso (hCaptcha/Turnstile). Kosong = task yang kena captcha di-skip. BUKAN `SOLVER_API_KEY` (itu tetap untuk Satoshion/Skipcha). |
+| `AVISO_ENABLED` | Tidak | `0` | `0` = engine Aviso STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
-## Kesehatan server (v3.1, 8 Des 2026)
+## Kesehatan server (v4.0, 8 Des 2026)
 
 Supaya error langsung ketahuan tanpa membaca log panjang:
 
@@ -423,11 +533,16 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   task yang blocked/failed, `"degraded"` kalau ada) dan **`issues`**:
   list `{task, outcome, detail, time}` untuk setiap extra task yang
   outcome-nya `blocked` atau `failed` (kosong kalau tidak ada).
-  Field lama tidak berubah; `version` sekarang `"3.0.0"`.
+  Sejak v4.0, `health`/`issues` mempertimbangkan **kedua engine**
+  (Satoshion + Aviso) dan ada field **`"aviso"`** dengan snapshot
+  engine Aviso (lihat bagian Engine Aviso). Field lama tidak berubah;
+  `version` sekarang `"4.0.0"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
-  kalau ada issues, atau hijau `SEMUA TASK NORMAL` kalau tidak ada.
-  Kartu TASK LAIN dan LOG TERAKHIR tetap tampil seperti biasa.
+  kalau ada issues (termasuk masalah Aviso), atau hijau
+  `SEMUA TASK NORMAL` kalau tidak ada. Kartu TASK LAIN, kartu
+  ENGINE AVISO (dengan tombol Start/Stop), dan LOG TERAKHIR tetap
+  tampil seperti biasa.
 - Widget APK membaca `health`/`issues` yang sama dari `GET /`.
 
 ## Langkah berikutnya (belum di v2 server)
@@ -440,7 +555,10 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   deploy (mis. dari log browser), lalu sesuaikan kode.
 - Multi-bot paralel (bot kedua) — sesuai keputusan 8 Des 2026: bot jalan
   bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
-  (langkah berat antre satu per satu).
+  (langkah berat antre satu per satu). **Sisi server selesai di v4.0
+  (engine Aviso).** Sisi APK (Aviso sebagai bot #2, v2.1.0) masih
+  dibangun terpisah; bot ketiga dan seterusnya menunggu script dari
+  user.
 
 ## Lisensi / tanggung jawab
 
