@@ -415,6 +415,21 @@ lanjut klaim dengan jeda kecil.
 | `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
+## Kesehatan server (v3.1, 8 Des 2026)
+
+Supaya error langsung ketahuan tanpa membaca log panjang:
+
+- `GET /` mengembalikan field **`health`** (`"ok"` kalau tidak ada
+  task yang blocked/failed, `"degraded"` kalau ada) dan **`issues`**:
+  list `{task, outcome, detail, time}` untuk setiap extra task yang
+  outcome-nya `blocked` atau `failed` (kosong kalau tidak ada).
+  Field lama tidak berubah; `version` sekarang `"3.0.0"`.
+- Halaman `/status` menampilkan **banner di atas**: merah
+  `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
+  kalau ada issues, atau hijau `SEMUA TASK NORMAL` kalau tidak ada.
+  Kartu TASK LAIN dan LOG TERAKHIR tetap tampil seperti biasa.
+- Widget APK membaca `health`/`issues` yang sama dari `GET /`.
+
 ## Langkah berikutnya (belum di v2 server)
 
 - **Mekanisme Collect Mining di server asli — BELUM TERKONFIRMASI.**

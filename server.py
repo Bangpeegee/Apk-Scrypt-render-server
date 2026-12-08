@@ -169,8 +169,27 @@ def format_sats(value):
     return f"{value:.4f}"
 
 
+def strip_ignorable_html(html):
+    """Buang isi <script>...</script>, <style>...</style>, dan komentar
+    HTML <!--...--> sebelum parsing.
+
+    Bukti live (10:13 WIB, /wheel): halaman mengandung blok
+    <script>tailwind.config = {...}</script> yang ikut terbaca sebagai
+    teks — isi script bisa mengandung string yang mirip tag HTML (mis.
+    template '<form ...>' di JS) atau kata kunci (mis. keyframes 'spin'
+    di config Tailwind) sehingga parser salah mengenali form. Komentar
+    juga bisa menyembunyikan form yang sudah tidak dipakai."""
+    text = html or ""
+    text = re.sub(r"<script\b[^>]*>.*?</script>", " ",
+                  text, flags=re.I | re.S)
+    text = re.sub(r"<style\b[^>]*>.*?</style>", " ",
+                  text, flags=re.I | re.S)
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    return text
+
+
 def strip_tags(html):
-    return re.sub(r"<[^>]+>", " ", html or "")
+    return re.sub(r"<[^>]+>", " ", strip_ignorable_html(html))
 
 
 def strip_ws(text):
@@ -187,7 +206,9 @@ def strip_ws(text):
 def extract_form_inputs(html):
     """Semua input <input name=... value=...> + <select> (opsi selected,
     atau opsi pertama kalau tidak ada yang terpilih — perilaku browser).
-    Dipakai pemilih "Spins at once" di halaman Wheel (default x1)."""
+    Dipakai pemilih "Spins at once" di halaman Wheel (default x1).
+    Isi <script>/<style> dibuang dulu (lihat strip_ignorable_html)."""
+    html = strip_ignorable_html(html)
     out = {}
     for tag in re.finditer(r"<input\b[^>]*>", html or "", re.I):
         name = re.search(r'name\s*=\s*"([^"]+)"', tag.group(0), re.I)
@@ -224,18 +245,40 @@ def detect_submit_field_name(html):
     return None
 
 
+def _form_has_submit_control(inner):
+    """True kalau form punya kontrol submit: <input>/<button>
+    type=submit, atau <button> tanpa atribut type (default-nya submit
+    di dalam form). Dipakai guard extract_forms supaya form kosong /
+    hantu (tanpa input dan tanpa tombol submit) tidak dianggap form."""
+    for tag in re.finditer(r"<(?:input|button)\b[^>]*>", inner or "", re.I):
+        tag_text = tag.group(0)
+        type_m = re.search(r'type\s*=\s*"([^"]+)"', tag_text, re.I)
+        if tag_text.lower().startswith("<button") and not type_m:
+            return True
+        if type_m and type_m.group(1).lower() == "submit":
+            return True
+    return False
+
+
 def extract_forms(html):
-    """Semua form <form ...>...</form>: action + method + input + inner HTML."""
+    """Semua form <form ...>...</form>: action + method + input + inner HTML.
+    Isi <script>/<style>/komentar dibuang dulu supaya string '<form>'
+    di dalam JS (mis. template) tidak terbaca sebagai form hantu.
+    Form yang tidak punya input bernama DAN tidak punya kontrol submit
+    dilewati — bukan form yang bisa di-submit."""
     out = []
-    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html or "",
-                         re.I | re.S):
+    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form>",
+                         strip_ignorable_html(html), re.I | re.S):
         attrs, inner = m.group(1), m.group(2)
         action = re.search(r'action\s*=\s*"([^"]*)"', attrs, re.I)
         method = re.search(r'method\s*=\s*"([^"]*)"', attrs, re.I)
+        inputs = extract_form_inputs(inner)
+        if not inputs and not _form_has_submit_control(inner):
+            continue
         out.append({
             "action": action.group(1) if action else "",
             "method": ((method.group(1) if method else "post") or "post").lower(),
-            "inputs": extract_form_inputs(inner),
+            "inputs": inputs,
             "inner_html": inner,
         })
     return out
@@ -245,23 +288,56 @@ def find_form(html, marker):
     """Form yang isi dalamnya mengandung [marker] (tidak peduli huruf
     besar/kecil) — mis. form spin ("Need 1 point"), form hack
     ("HACK THE BLOCKCHAIN"), form klaim faucet ("Claim Reward").
+    Marker juga dicocokkan ke atribut action form (mis. action
+    "/wheel/spin" cocok untuk marker "wheel"/"spin") supaya form yang
+    tombolnya hanya ikon (tanpa teks marker di dalamnya) tetap ketemu.
     None kalau tidak ada yang cocok — pemanggil JANGAN POST."""
     marker = marker.lower()
     for form in extract_forms(html):
         if (marker in strip_tags(form["inner_html"]).lower()
-                or marker in form["inner_html"].lower()):
+                or marker in form["inner_html"].lower()
+                or marker in (form["action"] or "").lower()):
             return form
     return None
 
 
 def extract_link_href(html, link_text):
     """Href link <a ...>teks</a> yang teksnya mengandung [link_text] —
-    mis. tombol "View Ad" di halaman Faucet. None kalau tidak ada."""
+    mis. tombol "View Ad" di halaman Faucet. None kalau tidak ada.
+    Isi <script>/<style> dibuang dulu supaya link di dalam JS tidak
+    terbaca sebagai link halaman."""
     for m in re.finditer(
             r'<a\b[^>]*href\s*=\s*"([^"]+)"[^>]*>(.*?)</a>',
-            html or "", re.I | re.S):
+            strip_ignorable_html(html), re.I | re.S):
         if link_text.lower() in strip_tags(m.group(2)).lower():
             return m.group(1)
+    return None
+
+
+def extract_button_url(html, link_text):
+    """URL dari tombol <button ...>teks</button> — dari onclick
+    window.open('URL') / location.href='URL', atau atribut data-href /
+    data-url / href. Dipakai tombol "View Ad" di halaman Faucet yang
+    berupa <button> (bukan link <a>). Hanya URL yang bisa di-GET;
+    None kalau tidak ada (pemanggil JANGAN menebak URL)."""
+    for m in re.finditer(r"<button\b([^>]*)>(.*?)</button>",
+                         strip_ignorable_html(html), re.I | re.S):
+        attrs, inner = m.group(1), m.group(2)
+        if link_text.lower() not in strip_tags(inner).lower():
+            continue
+        for pattern in (r"window\.open\(\s*['\"]([^'\"]+)['\"]",
+                        r"location\.href\s*=\s*['\"]([^'\"]+)['\"]",
+                        r"location\s*=\s*['\"]([^'\"]+)['\"]"):
+            found = re.search(pattern, attrs, re.I)
+            if found:
+                return found.group(1)
+        for attr in ("data-href", "data-url", "href"):
+            found = re.search(attr + r"\s*=\s*\"([^\"]+)\"", attrs, re.I)
+            if found:
+                return found.group(1)
+            found = re.search(attr + r"\s*=\s*'([^']+)'", attrs, re.I)
+            if found:
+                return found.group(1)
     return None
 
 
@@ -841,6 +917,14 @@ class SatoshionClient:
         plain = strip_ws(strip_tags(page.text))
         if re.search(r"You have\s+0\s+points", plain, re.I):
             return ("no_points", None, None)
+        if not extract_forms(page.text):
+            # Halaman /wheel tidak punya <form> sama sekali — tombol spin
+            # kemungkinan digerakkan JS (fetch), bukan form. Bedakan dari
+            # "form ada tapi tidak cocok" supaya log produksi jelas.
+            self.emit("Form Wheel tidak dikenali: halaman /wheel tidak "
+                      "punya <form> (tombol spin kemungkinan JS).")
+            return ("form_not_recognized",
+                    "halaman /wheel tidak punya <form>", None)
         form = (find_form(page.text, "Need 1 point")
                 or find_form(page.text, "spin")
                 or find_form(page.text, "wheel"))
@@ -974,13 +1058,24 @@ class SatoshionClient:
     # ---------- Faucet Biasa / Watch videos (v2 — porting v2.0.4) ----------
 
     def fetch_faucet_info(self):
-        """GET /dashboard -> info Faucet Biasa, atau None kalau tidak terbaca.
+        """GET /dashboard -> ("ok", info) | ("failed", alasan)
+        | ("blocked", alasan).
 
         Bukti (screenshot user 8 Des 2026): "Faucet — Main. Watch videos
         *auto*. Timer: 5 s, Reward: 0.2628 sats. 1. Click View Ad — the
         site opens in a new tab. 2. Stay on that tab until the timer
         finishes. 3. Come back here and press Claim Reward." + tombol
         "View Ad".
+
+        Bukti live (10:13 WIB): fetch lama mengembalikan None — timer
+        tidak terbaca dari HTML dashboard. Penyebab yang mungkin: teks
+        timer terpecah tag HTML ("Timer :</span> 5 s" — strip_tags
+        menyisipkan spasi), atau section Faucet dimuat via JS/AJAX
+        sehingga tidak ada di HTML mentah. Karena itu pola timer/reward
+        dibuat toleran spasi dan tanpa titik dua wajib, dan kegagalan
+        dibedakan alasannya (bukan lagi None bisu): section tidak ada
+        vs timer tidak terbaca. Tombol "View Ad" juga bisa berupa
+        <button onclick> (bukan link <a>) — dicoba keduanya.
 
         CATATAN: timer dihitung server dari saat link iklan diklik —
         aplikasi mengunjungi URL iklan itu lewat HTTP, menunggu timer +
@@ -994,17 +1089,31 @@ class SatoshionClient:
                                  timeout=25)
         except requests.RequestException as e:
             self.emit(f"Faucet: gagal baca info ({e})")
-            return None
+            return ("failed", f"dashboard tidak bisa dibuka ({e})")
         if not (200 <= r.status_code < 300):
-            return None
+            return ("failed",
+                    f"dashboard gagal dibuka (HTTP {r.status_code})")
         plain = strip_ws(strip_tags(r.text))
-        timer = re.search(r"Timer:\s*(\d+)\s*s", plain, re.I)
+        if "watch videos" not in plain.lower():
+            return ("blocked",
+                    "bagian Faucet (Watch videos) tidak ada di HTML "
+                    "dashboard — kemungkinan section dimuat via JS/AJAX, "
+                    "bukan server-rendered")
+        # Pola toleran: "Timer: 5 s", "Timer: 5s", "Timer 5 s",
+        # "Timer : 5 s" (titik dua terpisah tag) — titik dua opsional.
+        timer = re.search(r"Timer\s*:?\s*(\d+)\s*(?:s|detik|seconds?)\b",
+                          plain, re.I)
         if not timer:
-            return None
-        reward_m = re.search(r"Reward:\s*(\d+(?:\.\d+)?)\s*sats", plain, re.I)
-        ad_href = extract_link_href(r.text, "View Ad")
+            return ("blocked",
+                    "timer Faucet tidak terbaca dari dashboard (format "
+                    "berubah atau timer di-render JS — angka tidak ada "
+                    "di HTML mentah)")
+        reward_m = re.search(
+            r"Reward\s*:?\s*(\d+(?:\.\d+)?)\s*sats", plain, re.I)
+        ad_href = (extract_link_href(r.text, "View Ad")
+                   or extract_button_url(r.text, "View Ad"))
         form = find_form(r.text, "Claim Reward")
-        return {
+        return ("ok", {
             "timer_seconds": int(timer.group(1)),
             "reward_sats": float(reward_m.group(1)) if reward_m else None,
             "ad_url": resolve_url(DOMAIN, ad_href) if ad_href else None,
@@ -1012,7 +1121,7 @@ class SatoshionClient:
                               else resolve_url(DOMAIN, form["action"]))
                              if form else None),
             "claim_inputs": form["inputs"] if form else {},
-        }
+        })
 
     def visit_ad_url(self, ad_url):
         """Kunjungi URL iklan (langkah 1 alur Faucet) — ikuti redirect.
@@ -1700,9 +1809,12 @@ class Engine:
                 and now - self.last_faucet_attempt < FAUCET_MIN_INTERVAL_S):
             return ("skipped", "Faucet: baru dicoba, tunggu jeda 60 detik.")
         self.emit("Faucet: baca info Watch videos...")
-        info = self.client.fetch_faucet_info()
-        if info is None:
-            return ("failed", "Faucet: info tidak terbaca dari dashboard.")
+        kind, payload = self.client.fetch_faucet_info()
+        if kind == "failed":
+            return ("failed", f"Faucet: {payload}")
+        if kind == "blocked":
+            return ("blocked", f"Faucet: {payload}")
+        info = payload
         self.last_faucet_attempt = time.time()
         ad_url = info.get("ad_url")
         if not ad_url:
@@ -2003,8 +2115,28 @@ class Engine:
                                        name="claim-loop")
         self.thread.start()
 
+    EXTRA_TASK_ORDER = ("wheel", "hack", "faucet", "checkin", "mining")
+
+    def _health_issues(self):
+        """(health, issues) dari hasil terakhir extra tasks.
+        health "ok" kalau tidak ada task blocked/failed; "degraded"
+        kalau ada minimal satu. issues: [{task, outcome, detail, time}]
+        dalam urutan task kanonis. Dipanggil di dalam lock snapshot."""
+        issues = []
+        for tid in self.EXTRA_TASK_ORDER:
+            info = self.last_extra.get(tid)
+            if info and info.get("outcome") in ("blocked", "failed"):
+                issues.append({
+                    "task": tid,
+                    "outcome": info["outcome"],
+                    "detail": info.get("detail", ""),
+                    "time": info.get("time", ""),
+                })
+        return ("degraded" if issues else "ok", issues)
+
     def snapshot(self):
         with self.lock:
+            health, issues = self._health_issues()
             return {
                 "status": self.phase,
                 "running": self.running,
@@ -2022,6 +2154,11 @@ class Engine:
                 "backoff_until": self.backoff_until,
                 "last_claim": self.last_claim,
                 "recent_log": list(self.log_lines)[-15:],
+                # Kesehatan extra tasks (v3.1): "ok" kalau tidak ada
+                # blocked/failed, "degraded" kalau ada. Dipakai widget
+                # APK + banner /status supaya error langsung ketahuan.
+                "health": health,
+                "issues": issues,
                 # Task lain (v2) — dipakai widget APK: toggle + hasil terakhir.
                 "extra_tasks_enabled": Config.extra_tasks,
                 "extra_tasks": dict(self.last_extra),
@@ -2077,7 +2214,7 @@ def health():
     snap = engine.snapshot()
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "1.0.0",
+        "version": "3.0.0",
         **snap,
     })
 
@@ -2105,12 +2242,15 @@ h1{{font-size:22px;margin-bottom:4px}} h1 span{{color:#40c4ff}}
 table{{width:100%;border-collapse:collapse;font-size:13px}}
 td,th{{padding:6px 4px;border-bottom:1px solid #1c2f52;text-align:left}}
 th{{color:#8fa3c8;font-weight:600}} .ok{{color:#00e676}} .bad{{color:#ff5252}} .warn{{color:#ffb300}}
+.alert{{background:#3d0a0a;border:1px solid #ff5252}} .alert h2{{color:#ff5252}} .alert p{{font-size:14px;line-height:1.6}}
+.okbanner{{background:#0a3d2e;border:1px solid #00e676}} .okbanner h2{{color:#00e676}} .okbanner p{{font-size:13px;color:#b0bec5}}
 pre{{background:#050914;border:1px solid #1c2f52;border-radius:10px;padding:12px;font-size:12px;white-space:pre-wrap;word-break:break-word;color:#b0bec5}}
 .note{{font-size:12px;color:#8fa3c8;line-height:1.6}}
 a{{color:#40c4ff}}
 </style></head><body><div class="wrap">
 <h1>CryptoRetjeh <span>Satoshion Auto-Claim</span> — Server</h1>
 <p class="sub">Server gratis &middot; refresh otomatis 30 detik &middot; kontrol: Suspend/Resume service di dashboard</p>
+{health_banner}
 <div class="card"><h2>STATUS ENGINE</h2>
 <p><span class="pill {phase_class}">{status}</span></p>
 <p style="margin-top:10px">Saldo: <span class="big">{balance} <small>SATS</small></span></p>
@@ -2162,6 +2302,24 @@ def status_page():
         last_claim_html = "<p class=\"note\">Belum ada klaim.</p>"
         last_time = "-"
     extra = snap.get("extra_tasks") or {}
+    # Banner kesehatan (v3.1): MENCOLOK di atas supaya error langsung
+    # ketahuan dari /status — "ADA MASALAH: Wheel BLOCKED — <detail>;
+    # Faucet FAILED — <detail>" atau "Semua task normal" (hijau).
+    issues = snap.get("issues") or []
+    if issues:
+        labels = {"wheel": "Wheel", "hack": "Hack", "faucet": "Faucet",
+                  "checkin": "Check-in", "mining": "Mining"}
+        items = "; ".join(
+            f"{labels.get(i['task'], i['task'])} "
+            f"{_esc(i['outcome'].upper())} — {_esc(i['detail'])}"
+            for i in issues)
+        health_banner = (f'<div class="card alert"><h2>ADA MASALAH</h2>'
+                         f"<p>{items}</p></div>")
+    else:
+        health_banner = ('<div class="card okbanner">'
+                         "<h2>SEMUA TASK NORMAL</h2>"
+                         "<p>Tidak ada task yang blocked atau failed.</p>"
+                         "</div>")
     if snap.get("extra_tasks_enabled"):
         rows = ""
         for tid, label in (("wheel", "Fortune Wheel"),
@@ -2183,6 +2341,7 @@ def status_page():
         extra_tasks_html = ("<p class=\"note\">Task lain dimatikan "
                             "(EXTRA_TASKS=0).</p>")
     html = STATUS_HTML.format(
+        health_banner=health_banner,
         phase_class=phase_class,
         status=_esc(phase.upper()),
         balance=format_sats(snap["balance_sats"]),

@@ -374,3 +374,69 @@ Server Flask langsung (`PORT=10098`, dummy email/key):
   (mock lolos; kalau situs menolak klaim karena timer dianggap belum
   selesai, task akan dilaporkan BLOCKED dari log — belum bisa dibuktikan
   tanpa deploy + kredensial asli).
+
+## v3.1 — Perbaikan Wheel + Faucet + status health (8 Des 2026)
+
+Perbaikan atas kegagalan live 10:13 WIB (Railway). Test: **84/84 PASS**
+(67 lama + 17 baru), live run lokal dengan kredensial dummy (tanpa klaim
+sungguhan): `GET /` -> `version 3.0.0`, `health "ok"`, `issues []`;
+`/status` menampilkan banner hijau "SEMUA TASK NORMAL".
+
+### Wheel — FIXED (parser), dengan satu catatan jujur
+- Penyebab live: `strip_tags` ikut menyertakan isi blok
+  `<script>tailwind.config = {...}</script>` sehingga plain text halaman
+  /wheel penuh JS; parser form juga bisa tertipu string `<form>` di
+  dalam template JS.
+- Perbaikan: `strip_ignorable_html` membuang isi `<script>`/`<style>`/
+  komentar sebelum parsing form dan sebelum `strip_tags`; `find_form`
+  juga mencocokkan marker ke atribut `action` form (tombol spin hanya
+  ikon tetap ketemu); form kosong (tanpa input dan tanpa tombol submit)
+  dilewati; `spin_wheel` membedakan "halaman tidak punya `<form>` sama
+  sekali" dari "form ada tapi tidak cocok".
+- Regression test: halaman wheel berisi `<script>tailwind.config`
+  + form spin yang benar -> spin jalan dan VERIFIED (+2.3 sats);
+  halaman tanpa form (tombol JS saja) -> blocked, TANPA POST.
+- CATATAN: perbaikan ini memperbaiki parser. Kalau halaman /wheel live
+  ternyata memang TIDAK PUNYA `<form>` (tombol spin murni JS/fetch),
+  Wheel akan tetap BLOCKED — tapi log sekarang menyebut alasannya
+  secara spesifik ("halaman /wheel tidak punya <form>"), bukan
+  potongan tailwind.config. Langkah berikutnya kalau masih blocked:
+  amati bentuk sebenarnya tombol spin (fetch endpoint JS) lalu
+  sesuaikan — JANGAN tebak endpoint dari sini.
+
+### Faucet Biasa — FIXED (parser toleran), dengan batas jujur
+- Penyebab live: `fetch_faucet_info` mengembalikan `None` bisu saat
+  regex timer gagal. Pola lama `Timer:\s*(\d+)\s*s` gagal kalau teks
+  timer terpecah tag HTML ("Timer :</span> 5 s").
+- Perbaikan: pola timer/reward toleran spasi dan tanpa titik dua wajib
+  ("Timer: 5 s", "Timer 5 s", "Timer : 5 s"); tombol "View Ad" juga
+  dibaca kalau berupa `<button onclick="window.open(...)">` /
+  `data-href` (bukan hanya link `<a>`); `fetch_faucet_info` kini
+  mengembalikan `("ok", info) | ("failed", alasan) | ("blocked", alasan)`
+  dengan alasan spesifik: section "Watch videos" tidak ada di HTML
+  (kemungkinan JS/AJAX) vs timer tidak terbaca (format berubah / timer
+  di-render JS). `run_faucet_once` memetakan ke `failed` (transien)
+  atau `blocked` (struktur situs) sesuai alasan.
+- BATAS: kalau timer Faucet di-render murni oleh JS (angka tidak ada
+  di HTML mentah) atau klaim ditolak karena timer dianggap belum selesai
+  (timer client-side), task tetap dilaporkan BLOCKED dengan alasan
+  spesifik — nilai timer 5 detik dari screenshot TIDAK di-hardcode.
+  Perlu diamati setelah deploy: apakah Faucet jadi `done` VERIFIED
+  atau tetap `blocked`, dan alasan apa yang tercatat di issues.
+
+### Status health (permintaan user 10:16 WIB)
+- `GET /` tambah `health` ("ok"/"degraded") + `issues` (list
+  `{task, outcome, detail, time}` untuk task blocked/failed).
+- `/status` tambah banner di atas: merah "ADA MASALAH: ..." kalau ada
+  issues, hijau "SEMUA TASK NORMAL" kalau tidak ada. Kartu TASK LAIN
+  dan LOG TERAKHIR tetap tampil.
+- `version` di JSON diubah "1.0.0" -> "3.0.0" (hanya string itu).
+
+### Yang perlu diamati setelah deploy (Railway auto-deploy)
+- Banner `/status`: apakah masih "ADA MASALAH" untuk Wheel/Faucet,
+  atau sudah "SEMUA TASK NORMAL".
+- Kartu TASK LAIN: Wheel `done` VERIFIED atau tetap `blocked` dengan
+  detail baru; Faucet `done` VERIFIED atau `blocked` dengan alasan
+  spesifik (section hilang / timer hilang / timer JS).
+- Klaim Unlimited tidak disentuh — pastikan tetap jalan seperti
+  sebelumnya (20 klaim / 1.4 sats sebelum perbaikan).

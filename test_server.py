@@ -29,7 +29,9 @@ from server import (  # noqa: E402
     WaryonoSolver,
     backoff_delay_min,
     extract_adslab_sitekey,
+    extract_button_url,
     extract_form_inputs,
+    extract_forms,
     extract_link_href,
     find_form,
     format_sats,
@@ -38,6 +40,7 @@ from server import (  # noqa: E402
     mask_email,
     parse_decimal_lenient,
     resolve_url,
+    strip_tags,
     verify_reward,
     verify_task_reward,
 )
@@ -444,6 +447,73 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
+    def test_health_json_version_3(self):
+        client = server.app.test_client()
+        r = client.get("/")
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertEqual(data["version"], "3.0.0")
+
+
+class TestHealth(unittest.TestCase):
+    """GET / -> health + issues; /status -> banner ADA MASALAH /
+    SEMUA TASK NORMAL. Engine global dipakai (tidak ada thread klaim
+    di test); last_extra disimpan/dikembalikan tiap test."""
+
+    def setUp(self):
+        self._saved = dict(server.engine.last_extra)
+
+    def tearDown(self):
+        server.engine.last_extra = self._saved
+
+    def test_health_ok_when_no_issues(self):
+        client = server.app.test_client()
+        data = client.get("/").get_json()
+        self.assertEqual(data["health"], "ok")
+        self.assertEqual(data["issues"], [])
+
+    def test_health_ok_when_done_and_skipped(self):
+        server.engine._set_last_extra("wheel", "done", "wheel spin: +2.3")
+        server.engine._set_last_extra("faucet", "skipped",
+                                      "Faucet: baru dicoba")
+        data = server.app.test_client().get("/").get_json()
+        self.assertEqual(data["health"], "ok")
+        self.assertEqual(data["issues"], [])
+
+    def test_health_degraded_with_issues(self):
+        server.engine._set_last_extra(
+            "wheel", "blocked",
+            "Form Wheel tidak dikenali: halaman /wheel tidak punya <form>")
+        server.engine._set_last_extra(
+            "faucet", "failed", "Faucet: info tidak terbaca dari dashboard.")
+        data = server.app.test_client().get("/").get_json()
+        self.assertEqual(data["health"], "degraded")
+        self.assertEqual(len(data["issues"]), 2)
+        self.assertEqual(data["issues"][0]["task"], "wheel")
+        self.assertEqual(data["issues"][0]["outcome"], "blocked")
+        self.assertIn("tidak punya <form>", data["issues"][0]["detail"])
+        self.assertIn("time", data["issues"][0])
+        self.assertEqual(data["issues"][1]["task"], "faucet")
+        self.assertEqual(data["issues"][1]["outcome"], "failed")
+
+    def test_status_banner_ok(self):
+        html = server.app.test_client().get("/status").get_data(as_text=True)
+        self.assertIn("SEMUA TASK NORMAL", html)
+        self.assertNotIn("ADA MASALAH", html)
+
+    def test_status_banner_degraded(self):
+        server.engine._set_last_extra(
+            "wheel", "blocked",
+            "Form Wheel tidak dikenali: halaman /wheel tidak punya <form>")
+        server.engine._set_last_extra(
+            "faucet", "failed", "Faucet: info tidak terbaca dari dashboard.")
+        html = server.app.test_client().get("/status").get_data(as_text=True)
+        self.assertIn("ADA MASALAH", html)
+        self.assertIn("Wheel BLOCKED", html)
+        self.assertIn("Faucet FAILED", html)
+        self.assertIn("tidak punya &lt;form&gt;", html)
+        self.assertIn('class="card alert"', html)
+
 
 # ---------------------------------------------------------------------------
 # Form helpers (porting SatoshionClient.kt companion)
@@ -490,6 +560,64 @@ class TestFormHelpers(unittest.TestCase):
                          "https://satoshion.top/wheel")
         self.assertEqual(resolve_url("https://satoshion.top",
                                      "https://x.com/a"), "https://x.com/a")
+
+    def test_strip_tags_removes_script_content(self):
+        # Bukti live /wheel: plain text jangan lagi berisi JS tailwind.config.
+        html = ('<html><head><title>Fortune Wheel</title><script>'
+                'tailwind.config = { darkMode: \'class\', animation: '
+                '{ spin: \'spin 1s linear infinite\' } };'
+                '</script></head><body><p>You have 3 points.</p>'
+                '</body></html>')
+        plain = strip_tags(html)
+        self.assertNotIn("tailwind.config", plain)
+        self.assertNotIn("darkMode", plain)
+        self.assertIn("You have 3 points", plain)
+
+    def test_extract_forms_ignores_script_template_form(self):
+        # Form hantu dari string '<form>' di dalam JS JANGAN terbaca.
+        html = ('<html><head><script>tailwind.config = {}; '
+                'const tpl = \'<form action="/wheel/spin" method="post">'
+                '<input name="csrf_token" value="x"></form>\';'
+                '</script></head><body>'
+                '<form action="/wheel" method="post">'
+                '<input name="csrf_token" value="w-csrf">'
+                '<input type="submit" name="spin" value="Need 1 point">'
+                '</form></body></html>')
+        form = find_form(html, "spin")
+        self.assertIsNotNone(form)
+        self.assertEqual(form["action"], "/wheel")
+        self.assertEqual(form["inputs"]["csrf_token"], "w-csrf")
+
+    def test_find_form_matches_action(self):
+        # Tombol spin hanya ikon (tanpa teks marker) tapi action jelas.
+        html = ('<form action="/wheel/spin" method="post">'
+                '<input name="csrf_token" value="w-csrf">'
+                '<button type="submit" aria-label="Putar">'
+                '<svg></svg></button></form>')
+        form = find_form(html, "wheel")
+        self.assertIsNotNone(form)
+        self.assertEqual(form["action"], "/wheel/spin")
+        self.assertIsNotNone(find_form(html, "spin"))
+
+    def test_extract_forms_skips_empty_form(self):
+        html = ('<form action="/x"></form>'
+                '<form action="/wheel" method="post">'
+                '<input name="csrf_token" value="w-csrf">'
+                '<input type="submit" value="Spin"></form>')
+        forms = extract_forms(html)
+        self.assertEqual(len(forms), 1)
+        self.assertEqual(forms[0]["action"], "/wheel")
+
+    def test_extract_button_url_onclick(self):
+        html = ('<button onclick="window.open(\'/sponsor/xyz\', '
+                '\'_blank\')">View Ad</button>')
+        self.assertEqual(extract_button_url(html, "View Ad"),
+                         "/sponsor/xyz")
+        html2 = ('<button data-href="/sponsor/abc">View Ad</button>')
+        self.assertEqual(extract_button_url(html2, "View Ad"),
+                         "/sponsor/abc")
+        self.assertIsNone(extract_button_url(
+            '<button>View Ad</button>', "View Ad"))
 
 
 class TestVerifyTaskReward(unittest.TestCase):
@@ -674,6 +802,55 @@ class TestWheel(_HistoryTmpTestCase):
         self.assertEqual(outcome, "blocked")
         self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
 
+    def test_spin_works_with_tailwind_script_on_page(self):
+        # Regresi bug live 10:13 WIB: halaman /wheel diawali blok
+        # <script>tailwind.config = {...}</script> — form spin yang benar
+        # TETAP harus dikenali dan spin jalan.
+        page = ('<html><head><title>Fortune Wheel</title><script>'
+                'tailwind.config = { darkMode: \'class\', theme: '
+                '{ fontFamily: { sans: [\'Instrument Sans\', '
+                '\'sans-serif\'] }, extend: { colors: { brand: '
+                '{ 50:\'#fff5e6\' } }, animation: { spin: \'spin 1s '
+                'linear infinite\' } } } };'
+                '</script></head><body>' + WHEEL_PAGE_POINTS + '</body></html>')
+        balances = iter([2.2396, 4.5396])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                if method == "GET":
+                    return FakeResponse(page)
+                return FakeResponse("Congratulations! You won 2.30 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_wheel_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertAlmostEqual(record["reported_reward"], 2.3)
+
+    def test_blocked_when_no_form_js_button_only(self):
+        # Cermin halaman live 10:13 WIB: ada script tailwind.config +
+        # poin terbaca, tapi tombol spin digerakkan JS (tanpa <form>).
+        # -> blocked, TANPA POST, dengan alasan yang spesifik.
+        page = ('<html><head><title>Fortune Wheel</title><script>'
+                'tailwind.config = { darkMode: \'class\', theme: '
+                '{ fontFamily: { sans: [\'Instrument Sans\', '
+                '\'sans-serif\'] } } };'
+                '</script></head><body><p>You have 3 points.</p>'
+                '<button onclick="spinWheel()">Spin</button>'
+                '</body></html>')
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                return FakeResponse(page)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_wheel_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertIn("tidak punya <form>", payload)
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+
 
 class TestHack(_HistoryTmpTestCase):
     def test_skip_on_cooldown_no_post(self):
@@ -732,7 +909,8 @@ class TestFaucet(_HistoryTmpTestCase):
                 return FakeResponse(DASHBOARD_FAUCET)
             return FakeResponse("not found", 404)
         engine, session = _engine_with_client(handler)
-        info = engine.client.fetch_faucet_info()
+        kind, info = engine.client.fetch_faucet_info()
+        self.assertEqual(kind, "ok")
         self.assertIsNotNone(info)
         self.assertEqual(info["timer_seconds"], 5)
         self.assertAlmostEqual(info["reward_sats"], 0.2628)
@@ -812,6 +990,82 @@ class TestFaucet(_HistoryTmpTestCase):
         engine, session = _engine_with_client(handler)
         outcome, payload = engine.run_faucet_once()
         self.assertEqual(outcome, "blocked")
+
+    def test_fetch_faucet_info_tolerates_split_timer(self):
+        # Timer/reward terpecah tag HTML ("Timer :</span> 5 s") — pola
+        # lama "Timer:" gagal di sini, pola baru harus tetap membaca.
+        page = ('<html><body>Faucet — Main. Watch videos *auto*. '
+                '<span>Timer</span><span>:</span> <span>5 s</span>, '
+                '<span>Reward</span><span>:</span> '
+                '<span>0.2628 sats</span>. '
+                '<a href="/sponsor/abc123">View Ad</a>'
+                '<form action="/faucet/claim" method="post">'
+                '<input name="csrf_token" value="f-csrf">'
+                '<input type="submit" name="claim" value="Claim Reward">'
+                '</form></body></html>')
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(page)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        kind, info = engine.client.fetch_faucet_info()
+        self.assertEqual(kind, "ok")
+        self.assertEqual(info["timer_seconds"], 5)
+        self.assertAlmostEqual(info["reward_sats"], 0.2628)
+
+    def test_fetch_faucet_info_button_onclick_ad(self):
+        # "View Ad" berupa <button onclick="window.open(...)">,
+        # bukan link <a> — URL iklan tetap harus terbaca.
+        page = DASHBOARD_FAUCET.replace(
+            '<a href="/sponsor/abc123">View Ad</a>',
+            '<button onclick="window.open(\'/sponsor/xyz\', '
+            '\'_blank\')">View Ad</button>')
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(page)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        kind, info = engine.client.fetch_faucet_info()
+        self.assertEqual(kind, "ok")
+        self.assertEqual(info["ad_url"],
+                         "https://satoshion.top/sponsor/xyz")
+
+    def test_fetch_faucet_info_blocked_when_section_missing(self):
+        # Dashboard tanpa section Faucet sama sekali (kemungkinan
+        # dimuat via JS/AJAX) -> blocked dengan alasan spesifik.
+        page = ('<html><body><h1>Dashboard</h1>'
+                '<p>Balance: 5.4516 sats</p></body></html>')
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(page)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        kind, reason = engine.client.fetch_faucet_info()
+        self.assertEqual(kind, "blocked")
+        self.assertIn("Watch videos", reason)
+        outcome, payload = engine.run_faucet_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+
+    def test_fetch_faucet_info_blocked_when_timer_missing(self):
+        # Section ada tapi angka timer tidak ada di HTML mentah
+        # (kemungkinan di-render JS) -> blocked, alasan menyebut timer.
+        page = DASHBOARD_FAUCET.replace("Timer: 5 s", "Timer: --")
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(page)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        kind, reason = engine.client.fetch_faucet_info()
+        self.assertEqual(kind, "blocked")
+        self.assertIn("timer", reason.lower())
+        outcome, payload = engine.run_faucet_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
 
 
 class TestCheckin(_HistoryTmpTestCase):
