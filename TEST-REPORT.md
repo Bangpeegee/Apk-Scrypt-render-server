@@ -4,6 +4,38 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.8 — Loop login Satoshion HTTP 429 diperbaiki: 429 dari `in.php` Skipcha, bukan satoshion.top (8 Des 2026, ~18:10 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **325/325 PASS** (~19 dtk) — naik dari 310 (v4.3.7): 15 test baru (`TestSolverRateLimited`); 1 test backoff diperbarui `[5, 10, 20, 30]` → `[10, 20, 30, 60]`; 4 test pengunci versi diperbarui `"4.3.7"` → `"4.3.8"`; jalur login sukses + klaim normal TIDAK berubah (TestFullClaimCycle tetap lolos); Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| Penyebab (TERBUKTI investigator read-only, diverifikasi ulang di kode sebelum edit) | **429 berasal dari `POST https://api.skipcha.online/in.php`** — permintaan token Turnstile ke solver Skipcha — BUKAN dari satoshion.top dan BUKAN dari submit login. Bukti: satu-satunya tempat yang menghasilkan teks `Submit ditolak (HTTP {kode})` adalah `SkipchaSolver._solve_inner` (`raise SolveError(...)`), digabung prefix `Login captcha gagal: ` dari `SatoshionClient.login()`; POST login ke satoshion.top TIDAK PERNAH tercapai — `login()` sudah `return False` sebelumnya. **Akun Satoshion tidak teruji sama sekali; jangan salahkan/bebaskan akun.** Perilaku buruk lama: 429 disamakan dengan "login gagal" biasa → 5 percobaan/siklus jeda 10 detik, tiap percobaan 1 POST `in.php` yang ditolak → total 15 submit ditolak dalam ±35 menit; backoff 5→10→20 menit belum memulihkan. Tidak ada penanganan `Retry-After` di file ini (grep kosong); 429 hanya ditangani di polling `res.php` sebagai "not_ready". Pemicu loop adalah restart proses + auto-start login tanpa jeda, bukan perubahan kode Satoshion (v4.3.6 hanya mengubah SeoFast) |
+| Koreksi klaim lama | **"Membakar 0,50 token Skipcha per percobaan" TIDAK terbukti** — respons 429 tidak menghasilkan `request_id`, jadi kemungkinan besar tidak tertagih. Kerugian nyata adalah waktu lockout, bukan token. Klaim burn itu JANGAN ditulis sebagai fakta di dokumentasi |
+| Push / deploy | **BELUM — isi setelah push** |
+
+### Yang diubah (`server.py`)
+
+- **R1 — 429 solver = backoff langsung:** `class SolverRateLimited(SolveError)` baru (atribut `retry_after_s`); `SkipchaSolver._solve_inner` dan `WaryonoSolver._solve_inner` melemparnya bila `r.status_code == 429` saat POST `in.php`. `SatoshionClient.login()` menangkap `SolverRateLimited` terpisah (sebelum `SolveError`) dan mengembalikan penanda `"rate_limited"`; `login_once()` meneruskannya; `Engine.run_loop` bila menerima penanda itu langsung `_enter_backoff("solver 429")` TANPA menghabiskan 5 percobaan (`consecutive_fails` direset di `_enter_backoff`). Jalur sukses tidak diubah sama sekali. Pesan log `_enter_backoff` dibedakan: jeda eksplisit menulis "Backoff langsung (...)", bukan "Gagal 5x beruntun" (yang salah untuk 1 percobaan).
+- **R2 — Hormati `Retry-After`:** helper baru `_parse_retry_after(headers)` — nilai detik maupun HTTP-date (via `email.utils.parsedate_to_datetime`), tanggal lampau/nilai tidak dikenal → `None`. `_enter_backoff(reason, delay_min=None)` — `delay_min` eksplisit mengalahkan jadwal siklus. `run_loop`: bila `Retry-After` ada → `delay_min = ceil(detik/60)` (min. 1 menit); bila tidak ada → `max(jadwal siklus, 20)` menit. `BACKOFF_DELAYS_MIN` naik `[5, 10, 20, 30]` → `[10, 20, 30, 60]` (berlaku untuk semua engine; backoff pertama Satoshion kini 10 menit, bukan 5).
+- **R4 — Log body 429 lebih lengkap:** potongan body saat 429 naik `r.text[:200]` → `r.text[:1000]` (khusus 429, kedua solver); non-429 tetap `[:200]`. Body error Skipcha tidak berisi kredensial/API key.
+- **R5 — Cek saldo solver sekali tiap start:** `run_loop` memanggil `solver.balance()` sekali setelah "Auto Claim dimulai"; saldo `0` → engine idle tanpa login sama sekali (log peringatan); saldo terbaca → dilog; cek gagal (`None`) → start tetap lanjut, tidak memblokir.
+- **R3 — Jeda 30 detik sebelum login pertama pasca-start:** konstanta baru `STARTUP_DELAY_S = 30`, `run_loop` memanggil `_sleep_interruptible(STARTUP_DELAY_S)` setelah cek saldo. Dicatat jujur: ini BUKAN perbaikan akar masalah (429 pertama terjadi pada request pertama) — hanya pengurang risiko; yang menghentikan loop adalah R1.
+- **Versi:** `"4.3.7"` → `"4.3.8"` (`server.py` endpoint `GET /`, `README.md`, `test_server.py`).
+
+### Test baru (15, `TestSolverRateLimited`)
+
+- `test_parse_retry_after_seconds` / `test_parse_retry_after_missing_or_invalid` / `test_parse_retry_after_http_date` (detik, kosong/invalid/negatif → None, HTTP-date 1 jam ke depan → ~3600, tanggal lampau → None).
+- `test_skipcha_429_raises_rate_limited_with_retry_after` (429 + `Retry-After: 120` → `SolverRateLimited`, `retry_after_s == 120`), `test_skipcha_429_without_retry_after` (→ `None`), `test_skipcha_429_logs_full_body` (body 500+ karakter tetap utuh di pesan exception), `test_solver_rate_limited_is_subclass_of_solve_error`, `test_waryono_429_raises_rate_limited` (`Retry-After: 300`), `test_non_429_submit_rejection_still_plain_solve_error` (ERROR_WRONG_USER_KEY → `SolveError` biasa, bukan `SolverRateLimited`).
+- `test_login_returns_rate_limited_marker` — `login()` → `"rate_limited"`, `last_solver_retry_after_s == 120`, POST `in.php` = 1, POST login ke satoshion.top = 0; `test_login_once_passes_rate_limited_through` — `login_once()` → `"rate_limited"`.
+- `test_run_loop_429_backoffs_after_one_submit` — `run_loop()` penuh (mock, sleep dipalsukan): POST `in.php` per siklus = **1 (bukan 5)**, `backoff_cycle == 1`, jeda backoff 20 menit; `test_run_loop_429_honors_retry_after` (`Retry-After: 1500` → backoff 25 menit, tetap 1 submit); `test_run_loop_zero_solver_balance_never_logs_in` (saldo 0 → idle, 0 submit); `test_run_loop_balance_check_failure_does_not_block_start` (balance.php 500 → tetap login, 429 tetap 1 submit + backoff 20 menit).
+
+### Yang masih belum terverifikasi live
+
+- Bukti live (login sukses + klaim VERIFIED pasca-deploy) masih menunggu — JANGAN klaim "100% berfungsi". Yang terbukti baru perilaku mock: 1 submit lalu backoff, Retry-After dihormati, saldo 0 menghalangi login.
+- Asumsi yang masih belum terbukti live: (1) berapa lama lockout 429 Skipcha sebenarnya bertahan (backoff 20 menit + jadwal siklus adalah tebakan berbasis perilaku teramati, bukan angka dari solver); (2) apakah Skipcha mengirim header `Retry-After` pada 429 (belum pernah teramati — body 429 yang terekam tidak menyebutkannya; kalau tidak ada, fallback 20 menit yang dipakai); (3) saldo solver saat ini di atas 0 (cek R5 akan menjawab ini di log start pertama pasca-deploy).
+- Catatan: `balance()` mengembalikan `int` (trunkasi desimal, perilaku lama) — saldo pecahan < 1 token akan terbaca 0 dan menghalangi login. Belum teramati sebagai masalah (saldo Skipcha user terakhir tercatat 9554 token di test fixture); kalau saldo live ternyata pecahan, perlu revisi.
+- Masalah verifikasi klaim SeoFast (0 klaim terverifikasi, saldo 79,0 RUB tetap) TIDAK disentuh ronde ini — ronde terpisah.
+
 ## v4.3.7 — Saldo SeoFast dari parse HTML homepage login, infoall.php DITINGGALKAN (8 Des 2026, ~17:30 WIB)
 
 | Bagian | Hasil |

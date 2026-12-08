@@ -123,6 +123,7 @@ import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin
 
 import requests
@@ -304,8 +305,10 @@ HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history
 MAX_HISTORY = 500
 MAX_LOG_LINES = 100
 
-# Jeda backoff setelah 5 gagal beruntun (menit): 5 -> 10 -> 20 -> 30.
-BACKOFF_DELAYS_MIN = [5, 10, 20, 30]
+# Jeda backoff setelah 5 gagal beruntun (menit): 10 -> 20 -> 30 -> 60.
+# v4.3.8: naik dari [5, 10, 20, 30] — backoff 5 menit terbukti tidak
+# memulihkan rate limit solver (loop 429 Satoshion 8 Des 2026).
+BACKOFF_DELAYS_MIN = [10, 20, 30, 60]
 MAX_CONSECUTIVE_FAILS = 5
 
 # Jeda loop klaim (sama seperti APK v2.0.3 / script):
@@ -314,6 +317,11 @@ SUCCESS_DELAY_MAX_S = 4
 WAIT_DELAY_S = 60
 FAIL_DELAY_S = 10
 LOGIN_FAIL_DELAY_S = 10
+# v4.3.8 (R3): jeda sebelum percobaan login pertama pasca-start — memberi
+# waktu rate limit solver pulih setelah restart proses. Bukan perbaikan
+# akar masalah 429 (request pertama pun bisa ditolak), hanya pengurang
+# risiko; backoff 429 langsung (R1) yang menghentikan loop.
+STARTUP_DELAY_S = 30
 SESSION_DEAD_DELAY_S = 2
 MAX_STATUS_POLLS = 30
 STATUS_POLL_INTERVAL_S = 1.0
@@ -711,6 +719,59 @@ class SolveError(Exception):
     pass
 
 
+class SolverRateLimited(SolveError):
+    """Solver menolak submit karena rate limit (HTTP 429).
+
+    Bukan kegagalan login biasa: pemanggil harus backoff LANGSUNG tanpa
+    menghabiskan 5 percobaan login, dan menghormati Retry-After bila ada.
+    retry_after_s: detik dari header Retry-After (None kalau tidak ada).
+    v4.3.8 — 429 terbukti berasal dari POST solver /in.php (Skipcha),
+    BUKAN dari satoshion.top dan BUKAN dari submit login (loop 8 Des 2026:
+    15 submit ditolak dalam ±35 menit karena 429 disamakan dengan login
+    gagal biasa). Respons 429 tidak menghasilkan request_id, jadi
+    kemungkinan besar tidak tertagih token — kerugian nyata adalah waktu
+    lockout, bukan token (koreksi klaim lama "0,50 token per percobaan").
+    """
+
+    def __init__(self, message, retry_after_s=None):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
+def _parse_retry_after(headers):
+    """Parse header Retry-After -> detik (int) atau None.
+
+    Menerima nilai detik ("120") maupun HTTP-date
+    ("Tue, 08 Dec 2026 11:00:00 GMT"). Tanggal di masa lalu / nilai
+    tidak dikenal -> None (pemanggil pakai fallback). v4.3.8.
+    """
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    if not raw:
+        return None
+    try:
+        seconds = int(raw)
+        return seconds if seconds >= 0 else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    if delta <= 0:
+        return None
+    return int(delta)
+
+
 def _poll_solver(poll_fn, timeout_s, poll_interval_s, method_name, emit):
     """Polling generik sampai siap / ERROR / timeout.
 
@@ -800,6 +861,15 @@ class SkipchaSolver:
             raise SolveError(f"Submit gagal: {e}")
         status = json_number_field(r.text, "status")
         if status != 1:
+            if r.status_code == 429:
+                # v4.3.8 (R1/R2/R4): 429 solver = rate limit, BUKAN login
+                # gagal biasa — lempar khusus supaya login() + run_loop
+                # langsung backoff tanpa menghabiskan 5 percobaan.
+                # Body dilog lebih lengkap ([:1000]) khusus 429; body
+                # error Skipcha tidak berisi kredensial/API key.
+                raise SolverRateLimited(
+                    f"Submit ditolak (HTTP 429): {r.text[:1000]}",
+                    _parse_retry_after(r.headers))
             raise SolveError(f"Submit ditolak (HTTP {r.status_code}): {r.text[:200]}")
         request_id = json_string_field(r.text, "request")
         if not request_id:
@@ -934,6 +1004,12 @@ class WaryonoSolver:
             raise SolveError(f"Submit gagal: {e}")
         status = json_number_field(r.text, "status")
         if status != 1:
+            if r.status_code == 429:
+                # v4.3.8 (R1/R2/R4): sama seperti Skipcha — 429 solver =
+                # rate limit, lempar khusus supaya langsung backoff.
+                raise SolverRateLimited(
+                    f"Submit ditolak (HTTP 429): {r.text[:1000]}",
+                    _parse_retry_after(r.headers))
             raise SolveError(f"Submit ditolak (HTTP {r.status_code}): {r.text[:200]}")
         request_id = json_string_field(r.text, "request")
         if not request_id:
@@ -1010,6 +1086,9 @@ class SatoshionClient:
         # buat requests.Session asli.
         self.session = session if session is not None else requests.Session()
         self.session.headers.update({"User-Agent": DEFAULT_UA})
+        # v4.3.8: detik Retry-After dari 429 solver terakhir (None kalau
+        # tidak ada / bukan 429) — dibaca run_loop untuk jeda backoff.
+        self.last_solver_retry_after_s = None
 
     def _headers(self, referer=None):
         return {
@@ -1038,6 +1117,17 @@ class SatoshionClient:
         kalau tidak, coba GET /dashboard dan cek lagi (seperti script)."""
         try:
             token = self.solver.solve_turnstile(self.emit)
+        except SolverRateLimited as e:
+            # v4.3.8 (R1): 429 solver BUKAN login gagal biasa — kembalikan
+            # penanda khusus supaya run_loop langsung backoff tanpa
+            # menghabiskan 5 percobaan. POST login ke satoshion.top TIDAK
+            # PERNAH tercapai di jalur ini (return di sini).
+            self.last_solver_retry_after_s = e.retry_after_s
+            retry_note = (f" (Retry-After: {e.retry_after_s} dtk)"
+                          if e.retry_after_s is not None else "")
+            self.emit(f"Login captcha gagal: solver rate-limited (HTTP 429)"
+                      f"{retry_note}: {e}")
+            return "rate_limited"
         except SolveError as e:
             self.emit(f"Login captcha gagal: {e}")
             return False
@@ -3725,7 +3815,7 @@ def reread_balance_after(read_fn, balance_before, reported,
 
 
 def backoff_delay_min(cycle):
-    """Jeda backoff (menit) untuk siklus ke-`cycle`: 5 -> 10 -> 20 -> 30."""
+    """Jeda backoff (menit) untuk siklus ke-`cycle`: 10 -> 20 -> 30 -> 60."""
     return BACKOFF_DELAYS_MIN[min(cycle, len(BACKOFF_DELAYS_MIN) - 1)]
 
 
@@ -3855,7 +3945,12 @@ class Engine:
         self._set_phase("login")
         self.emit("Login ke Satoshion...")
         self.client.visit_referral()
-        if self.client.login(Config.email):
+        result = self.client.login(Config.email)
+        if result == "rate_limited":
+            # v4.3.8 (R1): teruskan penanda ke run_loop — JANGAN hitung
+            # sebagai gagal biasa, JANGAN tulis "Login gagal. Cek email."
+            return "rate_limited"
+        if result:
             self.emit("Login berhasil!")
             return True
         self.emit("Login gagal. Cek email.")
@@ -4277,15 +4372,25 @@ class Engine:
             time.sleep(min(1.0, end - time.time()))
         return not self.stop_event.is_set()
 
-    def _enter_backoff(self, reason):
-        delay_min = backoff_delay_min(self.backoff_cycle)
+    def _enter_backoff(self, reason, delay_min=None):
+        # v4.3.8 (R2): delay_min eksplisit (mis. dari Retry-After 429
+        # solver) mengalahkan jadwal siklus; None = jadwal biasa.
+        explicit = delay_min is not None
+        if delay_min is None:
+            delay_min = backoff_delay_min(self.backoff_cycle)
         self.backoff_cycle += 1
         self.consecutive_fails = 0
         self.backoff_until = time.time() + delay_min * 60
         self._set_phase("backoff")
-        self.emit(f"Gagal {MAX_CONSECUTIVE_FAILS}x beruntun ({reason}) — jeda "
-                  f"{delay_min} menit, lalu coba lagi otomatis. "
-                  "Bukan berhenti total.")
+        if explicit:
+            # Jeda eksplisit (mis. solver 429): BUKAN 5x gagal beruntun —
+            # jangan tulis itu di log.
+            self.emit(f"Backoff langsung ({reason}) — jeda {delay_min} menit, "
+                      "lalu coba lagi otomatis. Bukan berhenti total.")
+        else:
+            self.emit(f"Gagal {MAX_CONSECUTIVE_FAILS}x beruntun ({reason}) — jeda "
+                      f"{delay_min} menit, lalu coba lagi otomatis. "
+                      "Bukan berhenti total.")
         self._sleep_interruptible(delay_min * 60)
         self.backoff_until = None
 
@@ -4323,11 +4428,45 @@ class Engine:
         self._set_phase("running")
         self.emit(f"Auto Claim dimulai. Solver: {Config.solver} "
                   f"(email: {mask_email(Config.email)}).")
+
+        # v4.3.8 (R5): cek saldo solver SEKALI saat start. Saldo 0 =
+        # tiap submit akan ditolak — jangan login sama sekali, idle
+        # sampai user top-up. None = cek saldo gagal (endpoint
+        # bermasalah) — lanjut seperti biasa, tidak memblokir start.
+        solver_balance = solver.balance(self.emit)
+        if solver_balance == 0:
+            self.emit("Saldo solver 0 — login tidak dicoba sampai saldo "
+                      "diisi. Engine idle.")
+            self._set_phase("idle")
+            self.running = False
+            return
+        if solver_balance is not None:
+            self.emit(f"Saldo solver: {solver_balance} token.")
+
+        # v4.3.8 (R3): jeda 30 detik sebelum login pertama pasca-start.
+        self.emit("Jeda 30 detik sebelum login pertama...")
+        self._sleep_interruptible(STARTUP_DELAY_S)
+
         logged_in = False
 
         while not self.stop_event.is_set():
             if not logged_in:
-                if not self.login_once():
+                login_result = self.login_once()
+                if login_result == "rate_limited":
+                    # v4.3.8 (R1/R2): 429 solver = backoff LANGSUNG, tanpa
+                    # menghabiskan 5 percobaan. Jeda: Retry-After bila
+                    # ada, kalau tidak minimal 20 menit (jadwal siklus
+                    # atau 20, mana yang lebih besar).
+                    retry_after_s = getattr(
+                        self.client, "last_solver_retry_after_s", None)
+                    if retry_after_s is not None:
+                        delay_min = max(1, math.ceil(retry_after_s / 60))
+                    else:
+                        delay_min = max(
+                            backoff_delay_min(self.backoff_cycle), 20)
+                    self._enter_backoff("solver 429", delay_min=delay_min)
+                    continue
+                if not login_result:
                     self.consecutive_fails += 1
                     if self.consecutive_fails >= MAX_CONSECUTIVE_FAILS:
                         self._enter_backoff("login gagal")
@@ -7437,7 +7576,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.7",
+        "version": "4.3.8",
         **snap,
     })
 

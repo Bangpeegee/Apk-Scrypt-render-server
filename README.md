@@ -38,8 +38,9 @@ di-start/stop manual (lihat "Engine Aviso" di bawah).
 - Kunjungi link referral `https://satoshion.top/?ref=3179` sebelum setiap
   login (atribusi server tidak bisa diverifikasi dari client — aplikasi
   hanya memastikan link dikunjungi).
-- Backoff setelah 5 gagal beruntun (jeda 5 → 10 → 20 → 30 menit, lalu coba
-  lagi otomatis). **Tidak pernah berhenti total karena gagal.**
+- Backoff setelah 5 gagal beruntun (jeda 10 → 20 → 30 → 60 menit, lalu coba
+  lagi otomatis; v4.3.8: naik dari 5 → 10 → 20 → 30). **Tidak pernah berhenti total karena gagal.**
+- **Rate limit solver (HTTP 429) = backoff langsung, BUKAN login gagal biasa (v4.3.8).** 429 terbukti berasal dari `POST https://api.skipcha.online/in.php` (permintaan token Turnstile ke solver Skipcha), BUKAN dari satoshion.top dan BUKAN dari submit login — `login()` sudah return sebelum POST login tercapai, jadi akun Satoshion tidak teruji sama sekali oleh loop itu. Perilaku lama (429 disamakan dengan login gagal) menghabiskan 5 percobaan/siklus — 15 submit ditolak dalam ±35 menit pada 8 Des 2026. Sekarang: 429 melempar `SolverRateLimited`, `login()` mengembalikan penanda `"rate_limited"`, engine langsung `_enter_backoff("solver 429")` setelah **1 submit**; jeda memakai header `Retry-After` bila ada (detik maupun HTTP-date), kalau tidak ada minimal **20 menit**. Saldo solver juga dicek sekali tiap start (`SkipchaSolver.balance()`): saldo 0 → engine idle tanpa login; cek gagal → start tetap lanjut. Jeda 30 detik sebelum login pertama pasca-start. Koreksi klaim lama: respons 429 tidak menghasilkan `request_id`, jadi kemungkinan besar **tidak tertagih token** — kerugian nyata adalah waktu lockout, bukan "0,50 token per percobaan".
 - Dashboard status di `GET /status` + health JSON di `GET /`.
 - **Engine Aviso kedua (v4.0):** Surfing + YouTube di aviso.bz, saldo
   RUB, verifikasi reward lewat delta saldo yang sama. Default
@@ -303,7 +304,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 - Field **`health`** top-level mempertimbangkan **ketiga** engine
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.7"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.8"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -420,7 +421,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **keempat** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  ATAU SeoFast. `version` sekarang `"4.3.7"`.
+  ATAU SeoFast. `version` sekarang `"4.3.8"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -841,7 +842,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
   SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz) + v4.3.2
   (kunjungan pra-login SeoFast) + v4.3.3 (perbaikan baca saldo
-  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR) + v4.3.5 (perbaikan verifier Kronaz/Aviso: reward mikro-RUB dikuantisasi ke kopeck — klaim Crane 0,020028 RUB yang masuk tidak lagi divonis UNVERIFIED) + v4.3.6 (perbaikan AKAR MASALAH saldo SeoFast: `fetch_balance` kirim POST body KOSONG persis `renew_balance_rating` di head.js — v4.3.3 salah kirim `echo_info_us` di body sehingga live dijawab HTML menu) + v4.3.7 (saldo SeoFast dari parse HTML homepage "Основной счёт", infoall.php DITINGGALKAN — S1 masih BLOKIR sampai saldo live terbaca angka aslinya).** Sisi APK (Aviso
+  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR) + v4.3.5 (perbaikan verifier Kronaz/Aviso: reward mikro-RUB dikuantisasi ke kopeck — klaim Crane 0,020028 RUB yang masuk tidak lagi divonis UNVERIFIED) + v4.3.6 (perbaikan AKAR MASALAH saldo SeoFast: `fetch_balance` kirim POST body KOSONG persis `renew_balance_rating` di head.js — v4.3.3 salah kirim `echo_info_us` di body sehingga live dijawab HTML menu) + v4.3.7 (saldo SeoFast dari parse HTML homepage "Основной счёт", infoall.php DITINGGALKAN — S1 masih BLOKIR sampai saldo live terbaca angka aslinya) + v4.3.8 (loop login Satoshion HTTP 429 diperbaiki: 429 dari `in.php` Skipcha = backoff langsung setelah 1 submit, hormati `Retry-After`, cek saldo solver saat start, jeda 30 detik pasca-start; bukti live login sukses + klaim VERIFIED masih menunggu pasca-deploy).** Sisi APK (Aviso
   sebagai bot #2, v2.1.0) masih dibangun terpisah; bot kelima dan
   seterusnya menunggu script dari user.
 

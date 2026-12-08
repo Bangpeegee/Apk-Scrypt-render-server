@@ -29,7 +29,9 @@ from server import (  # noqa: E402
     SeoFastClient,
     SkipchaSolver,
     SolveError,
+    SolverRateLimited,
     WaryonoSolver,
+    _parse_retry_after,
     backoff_delay_min,
     extract_adslab_sitekey,
     extract_button_url,
@@ -174,8 +176,10 @@ class TestRewardVerifier(unittest.TestCase):
 
 class TestBackoff(unittest.TestCase):
     def test_backoff_sequence(self):
+        # v4.3.8: naik dari [5, 10, 20, 30, 30, 30] — backoff 5 menit
+        # terbukti tidak memulihkan rate limit solver.
         self.assertEqual([backoff_delay_min(i) for i in range(6)],
-                         [5, 10, 20, 30, 30, 30])
+                         [10, 20, 30, 60, 60, 60])
 
 
 class TestAdslabSitekey(unittest.TestCase):
@@ -303,6 +307,237 @@ class TestWaryonoSolver(unittest.TestCase):
         s = WaryonoSolver("key-dummy", FakeSession(handler),
                           poll_interval=0.01, timeout=5)
         self.assertEqual(s.balance(lambda m: None), 9554)
+
+
+# ---------------------------------------------------------------------------
+# Solver rate limit HTTP 429 (v4.3.8)
+#
+# 429 terbukti berasal dari POST solver /in.php (Skipcha), BUKAN dari
+# satoshion.top dan BUKAN dari submit login: login() sudah return sebelum
+# POST login tercapai. Perilaku lama: 429 disamakan dengan login gagal
+# biasa -> 5 percobaan/siklus, 15 submit ditolak dalam ±35 menit.
+# ---------------------------------------------------------------------------
+
+
+def _skipcha_429_handler_factory(retry_after=None, body=None,
+                                 balance="10"):
+    """Skipcha: balance.php OK, tiap POST in.php ditolak 429.
+
+    handler.calls: {"in_php": n, "login_posts": n} — login_posts harus
+    tetap 0: POST login ke satoshion.top tidak pernah tercapai.
+    """
+    calls = {"in_php": 0, "login_posts": 0}
+
+    def handler(method, url, **kwargs):
+        if "api.skipcha.online/balance.php" in url:
+            return FakeResponse(
+                '{"status": 1, "balance": "%s"}' % balance)
+        if "api.skipcha.online/in.php" in url:
+            calls["in_php"] += 1
+            headers = {}
+            if retry_after is not None:
+                headers["Retry-After"] = retry_after
+            return FakeResponse(
+                body if body is not None
+                else '{"status": 0, "request": "ERROR_RATE_LIMIT"}',
+                429, headers=headers)
+        if "api.skipcha.online/res.php" in url:
+            return FakeResponse(
+                '{"status": 0, "request": "CAPCHA_NOT_READY"}')
+        if url == "https://satoshion.top/?ref=3179":
+            return FakeResponse("ok")
+        if method == "POST" and url == "https://satoshion.top/":
+            calls["login_posts"] += 1
+            return FakeResponse("<html>Log out</html>")
+        return FakeResponse("not found", 404)
+
+    handler.calls = calls
+    return handler
+
+
+class TestSolverRateLimited(unittest.TestCase):
+    def test_parse_retry_after_seconds(self):
+        self.assertEqual(_parse_retry_after({"Retry-After": "120"}), 120)
+        self.assertEqual(_parse_retry_after({"Retry-After": "0"}), 0)
+
+    def test_parse_retry_after_missing_or_invalid(self):
+        self.assertIsNone(_parse_retry_after({}))
+        self.assertIsNone(_parse_retry_after(None))
+        self.assertIsNone(_parse_retry_after({"Retry-After": ""}))
+        self.assertIsNone(_parse_retry_after({"Retry-After": "bukan-angka"}))
+        self.assertIsNone(_parse_retry_after({"Retry-After": "-5"}))
+
+    def test_parse_retry_after_http_date(self):
+        from email.utils import formatdate
+        # Tanggal 1 jam ke depan -> ~3600 detik (toleransi 10 dtk).
+        date = formatdate(time.time() + 3600, usegmt=True)
+        value = _parse_retry_after({"Retry-After": date})
+        self.assertIsNotNone(value)
+        self.assertGreaterEqual(value, 3590)
+        self.assertLessEqual(value, 3600)
+        # Tanggal di masa lalu -> None (pemanggil pakai fallback).
+        past = formatdate(time.time() - 3600, usegmt=True)
+        self.assertIsNone(_parse_retry_after({"Retry-After": past}))
+
+    def test_skipcha_429_raises_rate_limited_with_retry_after(self):
+        handler = _skipcha_429_handler_factory(retry_after="120")
+        s = SkipchaSolver("key-dummy", FakeSession(handler),
+                          poll_interval=0.01, timeout=5)
+        with self.assertRaises(SolverRateLimited) as ctx:
+            s.solve_turnstile(lambda m: None)
+        self.assertEqual(ctx.exception.retry_after_s, 120)
+        self.assertIn("429", str(ctx.exception))
+
+    def test_skipcha_429_without_retry_after(self):
+        handler = _skipcha_429_handler_factory()
+        s = SkipchaSolver("key-dummy", FakeSession(handler),
+                          poll_interval=0.01, timeout=5)
+        with self.assertRaises(SolverRateLimited) as ctx:
+            s.solve_turnstile(lambda m: None)
+        self.assertIsNone(ctx.exception.retry_after_s)
+
+    def test_skipcha_429_logs_full_body(self):
+        # R4: body 429 dilog sampai [:1000], bukan [:200].
+        body = '{"status": 0, "request": "E' + "x" * 500 + '"}'
+        handler = _skipcha_429_handler_factory(body=body)
+        s = SkipchaSolver("key-dummy", FakeSession(handler),
+                          poll_interval=0.01, timeout=5)
+        with self.assertRaises(SolverRateLimited) as ctx:
+            s.solve_turnstile(lambda m: None)
+        self.assertIn("x" * 500, str(ctx.exception))
+
+    def test_solver_rate_limited_is_subclass_of_solve_error(self):
+        # Jalur gagal biasa tetap menangkapnya sebagai SolveError.
+        self.assertTrue(issubclass(SolverRateLimited, SolveError))
+
+    def test_waryono_429_raises_rate_limited(self):
+        def handler(method, url, **kwargs):
+            if "in.php" in url:
+                return FakeResponse(
+                    '{"status": 0, "request": "RATE_LIMITED"}', 429,
+                    headers={"Retry-After": "300"})
+            return FakeResponse('{"status": 1, "request": "tok"}')
+        s = WaryonoSolver("key-dummy", FakeSession(handler),
+                          poll_interval=0.01, timeout=5)
+        with self.assertRaises(SolverRateLimited) as ctx:
+            s.solve_turnstile(lambda m: None)
+        self.assertEqual(ctx.exception.retry_after_s, 300)
+
+    def test_non_429_submit_rejection_still_plain_solve_error(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse(
+                '{"status": 0, "request": "ERROR_WRONG_USER_KEY"}')
+        s = SkipchaSolver("key-salah", FakeSession(handler),
+                          poll_interval=0.01, timeout=5)
+        with self.assertRaises(SolveError) as ctx:
+            s.solve_turnstile(lambda m: None)
+        self.assertNotIsInstance(ctx.exception, SolverRateLimited)
+
+    def test_login_returns_rate_limited_marker(self):
+        # login() mengembalikan "rate_limited" dan TIDAK PERNAH POST ke
+        # satoshion.top (submit login tidak tercapai).
+        session = FakeSession(_skipcha_429_handler_factory(retry_after="120"))
+        solver = SkipchaSolver("key-dummy", session,
+                               poll_interval=0.01, timeout=5)
+        client = SatoshionClient(solver, lambda m: None, session=session)
+        self.assertEqual(client.login("user@example.com"), "rate_limited")
+        self.assertEqual(client.last_solver_retry_after_s, 120)
+        self.assertEqual(session.handler.calls["login_posts"], 0)
+        self.assertEqual(session.handler.calls["in_php"], 1)
+
+    def test_login_once_passes_rate_limited_through(self):
+        session = FakeSession(_skipcha_429_handler_factory())
+        solver = SkipchaSolver("key-dummy", session,
+                               poll_interval=0.01, timeout=5)
+        client = SatoshionClient(solver, lambda m: None, session=session)
+        engine = Engine()
+        engine.client = client
+        self.assertEqual(engine.login_once(), "rate_limited")
+
+    def _run_loop_with_session(self, session):
+        """Jalankan Engine.run_loop() dengan session palsu.
+
+        Sleep dipalsukan: jeda < 60 dtk (startup 30 dtk) dilewati,
+        jeda backoff (>= 60 dtk) menghentikan loop. Mengembalikan
+        (engine, sleeps).
+        """
+        tmp = tempfile.TemporaryDirectory()
+        orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(tmp.name, "history.json")
+        engine = Engine()
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if seconds >= 60:
+                engine.stop_event.set()
+                return False
+            return True
+
+        engine._sleep_interruptible = fake_sleep
+        try:
+            with mock.patch.object(server.Config, "email",
+                                   "user@example.com"), \
+                    mock.patch.object(server.Config, "solver_key",
+                                      "key-dummy"), \
+                    mock.patch.object(server.Config, "solver", "skipcha"), \
+                    mock.patch.object(server.requests, "Session",
+                                      return_value=session):
+                engine.run_loop()
+        finally:
+            server.HISTORY_FILE = orig_history
+            tmp.cleanup()
+        return engine, sleeps
+
+    def test_run_loop_429_backoffs_after_one_submit(self):
+        handler = _skipcha_429_handler_factory()
+        engine, sleeps = self._run_loop_with_session(FakeSession(handler))
+        # Dulu: 5 submit/siklus. Sekarang: 1 submit lalu backoff langsung.
+        self.assertEqual(handler.calls["in_php"], 1)
+        self.assertEqual(handler.calls["login_posts"], 0)
+        self.assertEqual(engine.backoff_cycle, 1)
+        self.assertEqual(engine.consecutive_fails, 0)
+        # Tanpa Retry-After: fallback minimal 20 menit (bukan 10 dari
+        # jadwal siklus pertama).
+        self.assertIn(20 * 60, sleeps)
+
+    def test_run_loop_429_honors_retry_after(self):
+        # Retry-After: 1500 dtk -> backoff 25 menit, tetap 1 submit.
+        handler = _skipcha_429_handler_factory(retry_after="1500")
+        engine, sleeps = self._run_loop_with_session(FakeSession(handler))
+        self.assertEqual(handler.calls["in_php"], 1)
+        self.assertEqual(engine.backoff_cycle, 1)
+        self.assertIn(25 * 60, sleeps)
+
+    def test_run_loop_zero_solver_balance_never_logs_in(self):
+        # R5: saldo solver 0 -> idle, tanpa satu pun submit in.php.
+        handler = _skipcha_429_handler_factory(balance="0")
+        engine, sleeps = self._run_loop_with_session(FakeSession(handler))
+        self.assertEqual(handler.calls["in_php"], 0)
+        self.assertEqual(handler.calls["login_posts"], 0)
+        self.assertFalse(engine.running)
+        self.assertEqual(engine.phase, "idle")
+
+    def test_run_loop_balance_check_failure_does_not_block_start(self):
+        # R5: cek saldo gagal (endpoint 500) -> tetap coba login; 429
+        # tetap langsung backoff setelah 1 submit.
+        calls = {"in_php": 0}
+
+        def handler(method, url, **kwargs):
+            if "balance.php" in url:
+                return FakeResponse("error", 500)
+            if "api.skipcha.online/in.php" in url:
+                calls["in_php"] += 1
+                return FakeResponse(
+                    '{"status": 0, "request": "ERROR_RATE_LIMIT"}', 429)
+            if url == "https://satoshion.top/?ref=3179":
+                return FakeResponse("ok")
+            return FakeResponse("not found", 404)
+
+        engine, sleeps = self._run_loop_with_session(FakeSession(handler))
+        self.assertEqual(calls["in_php"], 1)
+        self.assertEqual(engine.backoff_cycle, 1)
+        self.assertIn(20 * 60, sleeps)
 
 
 # ---------------------------------------------------------------------------
@@ -498,7 +733,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.7")
+        self.assertEqual(data["version"], "4.3.8")
 
 
 class TestHealth(unittest.TestCase):
@@ -2223,7 +2458,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.7")
+        self.assertEqual(data["version"], "4.3.8")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3948,7 +4183,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.7")
+        self.assertEqual(data["version"], "4.3.8")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5424,7 +5659,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.7")
+        self.assertEqual(data["version"], "4.3.8")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
