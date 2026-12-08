@@ -13,6 +13,94 @@ Perintah: `python3 -m unittest test_server -v`
 | Klaim sungguhan ke satoshion.top | **BLOCKED** — butuh kredensial asli + deploy Render |
 | Deploy ke Render | **TIDAK DILAKUKAN** — butuh akun user (parent yang push + user deploy) |
 
+## Adaptasi Railway (8 Des 2026)
+
+Alasan: user memilih Railway gratis setelah Render ternyata minta kartu
+kredit untuk verifikasi identitas saat membuat Blueprint (otorisasi
+sementara $1, bukan tagihan) — padahal hasil pencarian sebelumnya
+bilang free tier Render tanpa kartu. Repo dan kode server TIDAK berubah
+(`server.py` tanpa perubahan logika; tanpa kendali Telegram tetap).
+
+### Temuan penting — `railway.json` TIDAK dibuat (sengaja)
+
+Railway sudah **mendeprekasi Config as Code** (`railway.json` /
+`railway.toml`): service baru **tidak bisa opt-in**, dan file lama
+berhenti dibaca **1 Jan 2027** (docs.railway.com, halaman
+Infrastructure as Code; dikonfirmasi juga oleh railway-skills resmi).
+Membuat `railway.json` untuk service baru = file mati yang tidak pernah
+dibaca. Karena itu:
+
+- **TIDAK ADA `railway.json` di repo** (diverifikasi: file tidak ada).
+- Start command diatur lewat tiga jalur yang isinya **sama persis**
+  (jadi tidak bisa bentrok apapun precedence-nya):
+  1. `Procfile` — `web: gunicorn server:app --bind 0.0.0.0:$PORT
+     --workers 1 --timeout 120` (Railpack membaca Procfile di root
+     untuk start command).
+  2. `railpack.json` — `{"deploy": {"startCommand": "gunicorn
+     server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120"}}`
+     (key `deploy.startCommand` sesuai dokumentasi Railpack).
+  3. Custom Start Command di dashboard Railway (Settings → Deploy) —
+     perintah yang sama, diisi user saat deploy (langkah 3 README).
+- `server.py` sudah cocok: bind `0.0.0.0`, baca `PORT` dari env
+  (default 10000), `app = Flask(__name__)` untuk `server:app`.
+
+### File baru / diubah
+
+| File | Perubahan |
+|---|---|
+| `Procfile` (baru) | Start command gunicorn 1 worker di `$PORT`. |
+| `railpack.json` (baru) | `deploy.startCommand` yang sama, untuk builder Railpack. |
+| `README.md` | Judul + intro (Render/Railway); koreksi "Render tanpa kartu" (ternyata minta kartu saat Blueprint); bagian deploy Railway lengkap; tabel file + env diperbarui. |
+| `TEST-REPORT.md` | Bagian ini. |
+| `server.py` | TIDAK DIUBAH (tanpa kendali Telegram tetap). |
+
+### Validasi file baru
+
+| Cek | Hasil |
+|---|---|
+| `railpack.json` parse JSON + `deploy.startCommand` = gunicorn, `--workers 1`, bind `$PORT` | PASS |
+| `Procfile` isi persis `web: gunicorn ...` (perintah identik dengan railpack.json) | PASS |
+| `railway.json` tidak ada di repo | PASS (sengaja — deprecated) |
+
+### Test suite diulang — 28/28 PASS
+
+Perintah: `/tmp/venv-satoshion-railway/bin/python -m pytest
+test_server.py -q` (venv baru di /tmp, Flask 3.1.0 / requests 2.32.3 /
+gunicorn 23.0.0 / pytest; venv TIDAK ada di repo):
+
+- **pytest: 28 passed in 0.42s.**
+- Cross-check unittest: `Ran 28 tests ... OK` (0,097 dtk).
+- Tidak ada perubahan `server.py`, jadi tidak ada yang bisa rusak —
+  hasil identik dengan run sebelumnya (28/28).
+
+### Smoke test start command (baru)
+
+Perintah gunicorn yang sama persis dengan Procfile dijalankan lokal
+(dengan env dummy, `PORT=10098`):
+
+- `GET /` -> **200**, JSON status benar (`"status": "login"`,
+  `"solver": "skipcha"`, email termasker, `"running": true`).
+- `GET /status` -> **200**, dashboard HTML 3.407 byte.
+- Server dimatikan bersih setelah test (port tidak lagi merespons).
+
+Catatan: percobaan pertama gagal boot karena artefak shell test saya
+sendiri (`$PORT` ter-expand sebelum env prefix berlaku, jadi gunicorn
+menerima bind `0.0.0.0:` yang kosong). Bukan bug Procfile — di
+Railway `$PORT` sudah ada di environment saat start command dijalankan.
+Percobaan kedua dengan `export PORT=...` lebih dulu: PASS.
+
+### Batas Railway yang diketahui (belum bisa dites tanpa deploy)
+
+| Item | Status |
+|---|---|
+| Deploy Railway dari repo | **TIDAK DILAKUKAN** — butuh akun user; parent yang push, user yang deploy |
+| Klaim sungguhan dari IP Railway | **BLOCKED** — butuh kredensial asli di env var Railway |
+| Perilaku tidur Free plan (5–10 mnt tanpa outbound) | Hanya bisa diamati setelah deploy; README menjelaskan: loop bot mengirim outbound terus saat aktif, backoff panjang bisa tidur, keep-alive ping membangunkan |
+| Jatah $5/bulan | Estimasi muat (app ringan ~0,1 GB RAM), angka pasti baru ketahuan setelah jalan sebulan |
+| Trial 30 hari (tanpa tidur) | Jendela tes terbaik; setelah habis → Free plan |
+| `railpack.json` dibaca Railpack | Diasumsikan dari dokumentasi (key `deploy.startCommand`); tidak bisa dibuktikan tanpa deploy — Procfile + dashboard start command adalah dua jalur yang sudah terbukti polanya |
+| Custom domain / cron Railway | Butuh Hobby ($5/bulan) — tidak dibutuhkan di sini |
+
 ## Test unit — 28/28 PASS
 
 | # | Test | Hasil |
@@ -98,6 +186,9 @@ kredensial dummy (`SATOSHION_EMAIL=test@example.com`,
 | Item | Alasan | Cara buka |
 |---|---|---|
 | Klaim sungguhan end-to-end di Render | Butuh kredensial asli (email + API key solver) di env var Render | Deploy (README Langkah 3-4), lalu cek `/status` |
+| Klaim sungguhan end-to-end di Railway | Butuh kredensial asli di env var Railway + deploy dari repo | README bagian Railway Langkah 2-4, lalu cek `/status` |
+| Perilaku tidur Free plan Railway | Hanya bisa diamati setelah deploy (tidur 5–10 mnt tanpa outbound; keep-alive membangunkan) | Deploy Railway + keep-alive, amati beberapa hari |
+| `railpack.json` dibaca Railpack | Diasumsikan dari dokumentasi; tidak bisa dibuktikan tanpa deploy | Deploy Railway; kalau start gagal, isi Custom Start Command di dashboard (perintah yang sama) |
 | Keep-alive UptimeRobot/cron-job.org | Butuh akun user + URL service setelah deploy | README Langkah 6 |
 | Jalur Adslab Waryono | Hampir pasti gagal (`ERROR_CAPTCHA_UNSOLVABLE`, sitekey privat publisher) — belum bisa dibuktikan tanpa key Waryono asli | Pakai solver default `skipcha` |
 | Endpoint saldo solver di Render | Belum dites dari IP Render (kemungkinan diblokir/rate-limit berbeda) | Cek log setelah deploy |
@@ -106,7 +197,10 @@ kredensial dummy (`SATOSHION_EMAIL=test@example.com`,
 ## Yang TIDAK dites
 
 - Deploy Blueprint `render.yaml` ke Render (tidak ada akun user di VM).
+- Deploy Railway dari repo (tidak ada akun user di VM).
 - Perilaku tidur/bangun free tier Render (hanya bisa diamati setelah
   deploy + keep-alive aktif beberapa hari).
+- Perilaku tidur/bangun Free plan Railway (hanya bisa diamati setelah
+  deploy; tidur dipicu outbound inactivity, bukan inbound).
 - Ketahanan history.json terhadap restart Render (ephemeral — diasumsikan
   hilang, sesuai dokumentasi Render).

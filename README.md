@@ -1,7 +1,10 @@
-# Satoshion Auto-Claim — Server (Render Gratis)
+# Satoshion Auto-Claim — Server (Render / Railway Gratis)
 
-Bot auto-claim faucet **satoshion.top** yang jalan di server Render gratis —
-HP 0% beban, bot jalan terus tanpa perlu HP nyala.
+Bot auto-claim faucet **satoshion.top** yang jalan di server gratis —
+HP 0% beban, bot jalan terus tanpa perlu HP nyala. Bisa di-deploy di
+**Render** (Blueprint `render.yaml`) atau **Railway** (Procfile +
+`railpack.json` + start command di dashboard) — kodenya sama, tinggal
+pilih platformnya.
 
 Ini adalah versi server dari logika yang sama dengan APK Satoshion
 Auto-Claim v2.0.5 (porting dari script Termux `satoshion_36_u933.py`):
@@ -32,6 +35,14 @@ reward lewat delta saldo** (bukan sekadar status "done" server).
 
 ## Jujur soal free tier Render (baca dulu!)
 
+> **KOREKSI 8 Des 2026 — Render ternyata MINTA kartu kredit.** Hasil
+> pencarian sebelumnya bilang free tier Render tanpa kartu, tapi di
+> praktik saat membuat Blueprint (8 Des 2026) Render menampilkan dialog
+> "Add Card — Add credit card to verify your identity" (otorisasi
+> sementara $1, bukan tagihan). Jadi **Render bukan lagi jalur tanpa
+> kartu**. Kalau kamu tidak mau isi kartu, pakai **Railway** di bawah —
+> yang itu benar-benar tanpa kartu.
+
 1. **Service gratis tidur setelah 15 menit tanpa traffic masuk** — dan
    thread klaim ikut tidur bersamanya. Workaround: keep-alive gratis
    (UptimeRobot / cron-job.org) yang ping `https://<service>.onrender.com/`
@@ -58,7 +69,10 @@ bot ini di akun yang saldonya tidak rela hilang.
 ## Yang kamu butuhkan sebelum deploy
 
 - Akun **GitHub** (gratis).
-- Akun **Render** (gratis, **tanpa kartu kredit**).
+- Akun **Railway** (gratis, **tanpa kartu kredit**) — jalur yang
+  dipilih. ATAU akun **Render** (gratis — catatan: saat membuat
+  Blueprint 8 Des 2026 ternyata minta kartu kredit untuk verifikasi
+  identitas, otorisasi sementara $1).
 - Akun **UptimeRobot** (gratis) ATAU **cron-job.org** (gratis) untuk keep-alive.
 - Email Satoshion (email FaucetPay) + API key solver (Waryono atau
   Skipcha). **Key dimasukkan di dashboard Render, TIDAK PERNAH di repo,
@@ -73,12 +87,18 @@ Repo target: **`Bangpeegee/Apk-Scrypt-render-server`**
 sudah dibuat di github.com dan masih kosong. Kode di folder ini akan
 di-push ke repo itu (oleh Kit/parent setelah paket selesai).
 
-### Langkah 2 — Buat akun Render (gratis, tanpa kartu)
+### Langkah 2 — Buat akun Render (gratis — TAPI minta kartu saat Blueprint)
 
 1. Buka https://dashboard.render.com/register — daftar pakai email atau
-   GitHub. **Tidak perlu kartu kredit** untuk free tier.
+   GitHub.
 2. Setelah masuk, hubungkan akun GitHub kamu kalau belum (Settings →
    GitHub → Connect).
+
+> **Koreksi 8 Des 2026:** langkah ini yang dulu ditulis "tanpa kartu"
+> ternyata salah di praktik — saat membuat Blueprint, Render meminta
+> kartu kredit untuk verifikasi identitas (otorisasi sementara $1,
+> bukan tagihan). Kalau kamu tidak mau isi kartu, **lewati Render dan
+> pakai Railway** (bagian di bawah) — repo dan kodenya sama.
 
 ### Langkah 3 — Deploy dari Blueprint
 
@@ -146,12 +166,133 @@ Tanpa ini service tidur setelah 15 menit idle dan bot berhenti.
 Ping tiap 5 menit membuat service tidak pernah idle 15 menit, jadi
 thread klaim tetap hidup.
 
+## Deploy di Railway (gratis, tanpa kartu) — jalur yang dipilih 8 Des 2026
+
+Railway dipilih karena **benar-benar tanpa kartu kredit** (Free plan
+$0/bulan, jatah $5 usage tiap bulan, reset tiap cycle, tidak rollover)
+setelah Render ternyata minta kartu saat membuat Blueprint. Deploy-nya
+dari repo GitHub yang sama — tidak ada perubahan kode, hanya file
+konfigurasi tambahan (`Procfile` + `railpack.json`).
+
+### Jujur soal Railway Free (baca dulu!)
+
+1. **30 hari pertama = Trial, service TIDAK tidur.** Akun baru dapat
+   Trial 30 hari (grant $5 sekali, limit lebih tinggi) — selama trial
+   service tidak tidur. **Ini jendela tes terbaik**: deploy sekarang,
+   amati 30 hari pertama.
+2. **Setelah trial habis → Free plan, service tidur.** Free plan tidur
+   setelah **5–10 menit TANPA OUTBOUND traffic**. Penting: yang dihitung
+   itu traffic **keluar** (outbound), bukan traffic masuk. Loop klaim bot
+   ini terus mengirim outbound traffic (solve captcha, cek saldo, klaim)
+   selama aktif — jadi **saat bot sedang klaim, service cenderung tetap
+   bangun**. Saat backoff panjang (sampai 30 menit) tidak ada outbound,
+   service bisa tidur.
+3. **Keep-alive hanya MEMBANGUNKAN, tidak mencegah tidur.** Ping dari
+   UptimeRobot/cron-job.org tiap 5 menit membangunkan service yang tidur,
+   tapi tidak membuat Railway menganggapnya "aktif". Jadi di Free plan
+   akan ada **jeda kecil** (service tidur → ping membangunkan → bot
+   lanjut klaim). Bukan 100% nonstop, tapi jedanya kecil.
+4. **Jatah $5/bulan.** Kalau $5 habis, service berhenti sampai cycle
+   berikutnya. Aplikasi ini ringan (Flask + 1 worker, ~0,1 GB RAM,
+   1 vCPU max, 1 replica) sehingga estimasi muat dalam jatah — tapi
+   angka pastinya baru ketahuan setelah jalan sebulan. Pantau usage di
+   dashboard Railway.
+5. **Custom domain dan cron butuh Hobby ($5/bulan)** — tidak dibutuhkan
+   di sini. Deploy dari repo GitHub, Railway memakai env var `PORT`
+   otomatis.
+6. **Tidak ada `railway.json`.** Railway sudah **mendeprekasi Config as
+   Code** (`railway.json` / `railway.toml`): service baru tidak bisa
+   opt-in, file lama berhenti dibaca 1 Jan 2027 (docs.railway.com).
+   Karena itu repo ini TIDAK memakai `railway.json` — start command
+   diatur lewat tiga jalur yang isinya sama persis (jadi tidak bisa
+   bentrok): `Procfile`, `railpack.json`, dan Custom Start Command di
+   dashboard (langkah 3 di bawah).
+
+### Langkah 1 — Buat akun Railway (gratis, tanpa kartu)
+
+1. Buka https://railway.com — klik **Start a New Project** / **Login**,
+   daftar pakai email atau GitHub. **Tidak perlu kartu kredit** untuk
+   Free plan.
+2. Setelah masuk, hubungkan akun GitHub kamu kalau belum (Account
+   Settings → GitHub).
+
+### Langkah 2 — Deploy dari repo GitHub
+
+1. Di dashboard Railway, klik **New Project → Deploy from GitHub repo**.
+2. Pilih repo **`Bangpeegee/Apk-Scrypt-render-server`**.
+3. Railway mendeteksi Python dari `requirements.txt` dan membangun
+   dengan Railpack. Tunggu build selesai (sekitar 2–5 menit).
+4. Railway memberi domain publik otomatis, misal
+   `https://satoshion-autoclaim-production.up.railway.app` — catat
+   URL ini untuk langkah keep-alive.
+
+> Catatan: Railpack membaca `Procfile` di root repo untuk start
+> command (`web: gunicorn ... --workers 1`). Jangan naikkan workers —
+> klaim ganda = token solver kebakar 2x.
+
+### Langkah 3 — Isi Environment Variables + Start Command (WAJIB)
+
+Tanpa ini engine berstatus `idle` dan tidak klaim apa-apa. Di dashboard
+Railway, buka service → **Variables** → isi (sama seperti Render):
+
+| Key | Isi | Contoh |
+|---|---|---|
+| `SATOSHION_EMAIL` | Email FaucetPay Satoshion kamu | `<email-satoshion-kamu>` |
+| `SOLVER_API_KEY` | API key solver kamu | `<api-key-solver-kamu>` |
+| `SOLVER` | `skipcha` (disarankan) atau `waryono` | `skipcha` |
+| `POLL_INTERVAL` | Interval polling solver (detik) | `2` |
+
+> **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
+> kolom Variables Railway.
+
+Lalu pastikan start command-nya benar — buka service → **Settings →
+Deploy → Custom Start Command**, isi persis:
+
+```
+gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
+```
+
+Kalau kolomnya sudah terisi dari `Procfile`/`railpack.json`, tidak perlu
+diubah. Setelah disimpan, klik **Deploy** (atau Redeploy) supaya
+perubahan berlaku.
+
+**Pilih solver:** sama seperti Render — **Skipcha (default,
+disarankan)**: Turnstile 0,50 token, adslab_hosted 0,2 token (jalur
+terbukti jalan). **Waryono:** Turnstile 2,3 token, Adslab hampir pasti
+gagal (`ERROR_CAPTCHA_UNSOLVABLE`, sitekey privat publisher).
+
+### Langkah 4 — Cek bot jalan
+
+- Buka `https://<service-kamu>.up.railway.app/` — harus menampilkan
+  JSON status (`"status": "running"`, saldo, klaim terverifikasi).
+- Buka `https://<service-kamu>.up.railway.app/status` — dashboard
+  HTML: saldo, statistik, klaim terakhir, log terakhir.
+- Kalau status `idle`, berarti env var belum diisi (lihat Langkah 3).
+
+### Langkah 5 — Keep-alive (penting untuk Free plan)
+
+Di Trial 30 hari pertama tidak wajib (service tidak tidur), tapi
+pasang dari awal supaya kebiasaan dan transisi ke Free plan mulus:
+
+**Pilihan A — UptimeRobot (gratis):** daftar di
+https://uptimerobot.com → Add New Monitor → HTTP(s) → URL
+`https://<service-kamu>.up.railway.app/` → interval **5 minutes**.
+
+**Pilihan B — cron-job.org (gratis):** daftar di https://cron-job.org
+→ Create cronjob → URL yang sama, interval **every 5 minutes**.
+
+Ping tiap 5 menit membangunkan service yang sempat tidur, jadi bot
+lanjut klaim dengan jeda kecil.
+
 ## Memantau & menghentikan
 
 - **Pantau:** buka `/status` kapan saja (refresh otomatis 30 detik).
-- **Berhenti sementara:** dashboard Render → service → **Suspend**.
-- **Jalan lagi:** **Resume**. Engine re-login otomatis dari awal.
-- **Ganti solver / key:** ubah Environment Variables → Render restart
+- **Berhenti sementara (Render):** dashboard Render → service →
+  **Suspend**. **Jalan lagi:** **Resume**.
+- **Berhenti sementara (Railway):** dashboard Railway → service →
+  **Settings → Sleep** / hapus deployment. **Jalan lagi:** **Deploy**
+  / **Redeploy**. Engine re-login otomatis dari awal.
+- **Ganti solver / key:** ubah Environment Variables → service restart
   otomatis.
 
 ## File di repo ini
@@ -161,6 +302,8 @@ thread klaim tetap hidup.
 | `server.py` | Semua logika: solver (Skipcha/Waryono), client Satoshion, engine loop, endpoint Flask. |
 | `requirements.txt` | Flask 3.1.0, requests 2.32.3, gunicorn 23.0.0 (versi pin). |
 | `render.yaml` | Blueprint Render: 1 web service plan free, health check `/`. |
+| `Procfile` | Start command Railway/Railpack: `web: gunicorn ... --workers 1`. |
+| `railpack.json` | Start command yang sama untuk builder Railpack (`deploy.startCommand`). |
 | `test_server.py` | Test unit + siklus klaim mock (28 test). Jalankan: `python3 -m unittest test_server -v`. |
 | `TEST-REPORT.md` | Hasil test lokal + yang masih BLOCKED. |
 | `history.json` | Dibuat otomatis saat bot jalan (riwayat klaim, best-effort). Jangan commit file ini. |
@@ -174,7 +317,7 @@ thread klaim tetap hidup.
 | `SOLVER` | Tidak | `skipcha` | `skipcha` atau `waryono`. |
 | `POLL_INTERVAL` | Tidak | `2` | Detik antar polling solver. |
 | `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
-| `PORT` | Tidak | `10000` | Diisi otomatis oleh Render. |
+| `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
 ## Langkah berikutnya (belum di v1 server)
 
