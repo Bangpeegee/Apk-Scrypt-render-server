@@ -8,7 +8,7 @@ Perintah: `python3 -m unittest test_server -v`
 
 | Bagian | Hasil |
 |---|---|
-| Unit test (mock penuh, tanpa klaim sungguhan) | **28/28 PASS** (0,108 dtk) |
+| Unit test (mock penuh, tanpa klaim sungguhan) | **57/57 PASS** (1,32 dtk) — naik dari 28 (v2: task lain + STATUS_TOKEN) |
 | Live run lokal (server beneran, kredensial dummy) | **PASS** — endpoint 200, gagal login ditangani anggun, backoff masuk |
 | Klaim sungguhan ke satoshion.top | **BLOCKED** — butuh kredensial asli + deploy Render |
 | Deploy ke Render | **TIDAK DILAKUKAN** — butuh akun user (parent yang push + user deploy) |
@@ -181,6 +181,77 @@ kredensial dummy (`SATOSHION_EMAIL=test@example.com`,
   **tidak ada**.
 - Tidak ada dependensi Telegram di `requirements.txt`.
 
+## Task lain + STATUS_TOKEN (v2, 8 Des 2026)
+
+Alasan: user minta **semua tugas dikerjakan di server**, dan widget APK
+terhubung ke server lewat endpoint status. Porting 1:1 dari APK v2.0.4
+(`SatoshionClient.kt` + `ClaimEngine.kt` — endpoint, parameter form,
+parsing, cooldown, verifikasi delta saldo). Alur Unlimited TIDAK diubah.
+
+### File yang diubah
+
+| File | Perubahan |
+|---|---|
+| `server.py` | Helper parser form HTML (`extract_form_inputs` incl. `<select>`, `extract_forms`, `find_form`, `extract_link_href`, `resolve_url`, `detect_submit_field_name`); client Wheel/Hack/Faucet (`fetch_wheel_points`, `spin_wheel`, `fetch_hack_status`, `run_hack`, `fetch_faucet_info`, `visit_ad_url`, `submit_faucet_claim`); `verify_task_reward` (aturan APK: ZERO_REWARD / VERIFIED / UNVERIFIED); Engine `run_wheel_once` / `run_hack_once` / `run_faucet_once` / `run_extra_tasks_once` (dijalankan setelah klaim Unlimited sukses; gagal task tidak menambah `consecutive_fails`, tidak menyentuh `/withdrawal`); `_make_record` field `task`; snapshot field `extra_tasks_enabled` + `extra_tasks`; kartu TASK LAIN di `/status`; `STATUS_TOKEN` (header `X-Status-Token` atau `?token=`, 401 kalau salah/tidak ada, publik kalau token kosong); Config `EXTRA_TASKS` (default nyala) + `STATUS_TOKEN`; pesan idle dibuat netral (dulu menyebut "Render"); sub-judul `/status` dibuat netral. |
+| `test_server.py` | 29 test baru (total 57): form helpers (5), `verify_task_reward` (5), Wheel (4), Hack (3), Faucet (5), integrasi extra tasks (3), STATUS_TOKEN (4). |
+| `README.md` | Bagian "Task lain" + "STATUS_TOKEN"; env var baru di semua tabel; "Langkah berikutnya" diperbarui (Wheel/Hack/Faucet selesai; Daily Check-in + Mining tetap BLOCKED). |
+| `TEST-REPORT.md` | Bagian ini. |
+
+### Test baru — 29 test, semua PASS (total suite 57/57)
+
+Perintah: `/tmp/venv-satoshion-railway/bin/python -m pytest test_server.py -q`
+→ **57 passed in 1.32s**; cross-check unittest: `Ran 57 tests ... OK`
+(0,292 dtk).
+
+| Test | Yang dibuktikan |
+|---|---|
+| `extract_form_inputs` (+ select selected / pertama) | Parser form baca input + `<select>` seperti APK (pemilih "Spins at once" ×1). |
+| `find_form` / `extract_link_href` / `resolve_url` | Form dicari dari marker ("Need 1 point"), link "View Ad" ditemukan, URL relatif di-resolve. |
+| `verify_task_reward` (5 kasus) | ZERO_REWARD (0.0), VERIFIED (delta cukup), UNVERIFIED (delta kurang / saldo tidak terbaca), reported None → pakai delta. |
+| Wheel: 0 poin → skip, **tanpa POST** | Guard poin bekerja; tidak ada POST ke /wheel. |
+| Wheel: spin 2.30 sats → VERIFIED | Record `task=wheel`, total terverifikasi naik 1. |
+| Wheel: "Try again" → ZERO_REWARD | Reward 0 bukan pemasukan (total tetap 0). |
+| Wheel: form tidak dikenali → blocked, **tanpa POST** | Tidak ada POST kalau struktur halaman berubah. |
+| Hack: cooldown "Next hack in 2:03:59" → skip, **tanpa POST** | Cooldown diparse (7439 dtk) + guard memori (panggilan ke-2 tanpa GET baru). |
+| Hack: "took 1.65 sats" → VERIFIED | Record `task=hack`. |
+| Hack: respons minta captcha → blocked | Jenis captcha dicatat, tidak ditebak. |
+| Faucet: `fetch_faucet_info` | Timer 5, reward 0.2628, URL View Ad, action + input form klaim terbaca. |
+| Faucet: klaim 0.2628 → VERIFIED | Alur View Ad → tunggu → klaim (tunggu 7 dtk di-patch di test). |
+| Faucet: "already claimed" → skip | Skip tidak tercatat di history. |
+| Faucet: percobaan ke-2 dalam 60 dtk → skip | Interval minimum bekerja (tanpa HTTP baru). |
+| Faucet: tanpa link View Ad → blocked | Tidak ada klaim tanpa langkah iklan. |
+| Integrasi: Wheel+Hack+Faucet → 3× VERIFIED | Total 0.86+1.65+0.2628 = 2.7728 sats; `last_extra` berisi 3 task; history ber-field `task`. |
+| Integrasi: EXTRA_TASKS=0 → [] tanpa HTTP | Toggle mematikan semua task lain. |
+| Integrasi: Wheel crash → failed, Hack+Faucet tetap jalan | Satu task crash tidak mematikan task lain. |
+| STATUS_TOKEN kosong → `/` + `/status` 200 | Backward compatible (publik seperti sebelumnya). |
+| STATUS_TOKEN diisi → 401 tanpa token, 200 header/query | Header `X-Status-Token`, `?token=` (keduanya, `/` dan `/status`), 401 token salah. |
+
+### Live run lokal v2 (server beneran, kredensial dummy)
+
+Gunicorn sama seperti Procfile (`PORT=10099`, dummy email/key):
+
+- `GET /` → **200** JSON: `configured: true`, `status: login`,
+  `extra_tasks_enabled: true`, email termasker (`du*****@example.com`).
+  Engine mulai login seperti sebelumnya (key dummy ditolak Skipcha —
+  tidak ada klaim sungguhan).
+- `GET /status` → **200**, HTML 3.828 byte (kartu TASK LAIN baru).
+- Dengan `STATUS_TOKEN=test-token-123`: `GET /` tanpa token → **401**;
+  dengan header `X-Status-Token` → **200**; dengan `?token=` → **200**;
+  token salah → **401**; `/status` tanpa token → **401**, dengan header
+  → **200**. Semua sesuai kontrak untuk widget APK.
+- Server dimatikan bersih (port 10099 tidak lagi merespons, tidak ada
+  proses tersisa, tidak ada `history.json` tertinggal).
+
+### Bug yang ditemukan & diperbaiki saat test v2
+
+1. **Ekspektasi float persis di test (bukan bug kode):**
+   `4.5396 - 2.2396` dalam float = `2.3000000000000003`, bukan `2.3`.
+   Implementasi sudah benar (mengembalikan delta apa adanya, seperti
+   APK). Perbaikan: test memakai `assertAlmostEqual` untuk reported.
+2. **Pesan idle menyebut "Render"** padahal service jalan di Railway:
+   pesan engine idle + sub-judul `/status` dibuat netral. Bukan bug
+   fungsional — klaim tidak terpengaruh.
+
 ## BLOCKED (butuh langkah user / deploy)
 
 | Item | Alasan | Cara buka |
@@ -192,7 +263,9 @@ kredensial dummy (`SATOSHION_EMAIL=test@example.com`,
 | Keep-alive UptimeRobot/cron-job.org | Butuh akun user + URL service setelah deploy | README Langkah 6 |
 | Jalur Adslab Waryono | Hampir pasti gagal (`ERROR_CAPTCHA_UNSOLVABLE`, sitekey privat publisher) — belum bisa dibuktikan tanpa key Waryono asli | Pakai solver default `skipcha` |
 | Endpoint saldo solver di Render | Belum dites dari IP Render (kemungkinan diblokir/rate-limit berbeda) | Cek log setelah deploy |
-| Wheel/Hack/Faucet Biasa di server | Di luar scope v1 (hanya Unlimited faucet) | Lihat README "Langkah berikutnya" |
+| Klaim Wheel/Hack/Faucet sungguhan di server | Butuh kredensial asli + deploy (alur sudah dites mock penuh) | Deploy Railway, isi env var, amati `/status` kartu TASK LAIN |
+| Daily Check-in di server | **BLOCKED — alur belum bisa diverifikasi, screenshot halaman belum ada dari user. JANGAN ditebak/dibuat.** | User kirim screenshot halaman Daily Check-in dari HP |
+| Bitcoin Mining (tombol Collect) di server | **BLOCKED — sama: screenshot halaman Mining belum ada. JANGAN ditebak/dibuat.** | User kirim screenshot halaman Mining dari HP |
 
 ## Yang TIDAK dites
 
@@ -204,3 +277,10 @@ kredensial dummy (`SATOSHION_EMAIL=test@example.com`,
   deploy; tidur dipicu outbound inactivity, bukan inbound).
 - Ketahanan history.json terhadap restart Render (ephemeral — diasumsikan
   hilang, sesuai dokumentasi Render).
+- Alur Daily Check-in + Bitcoin Mining di server (sengaja TIDAK dibuat:
+  screenshot halaman belum ada; menebak alur dari FAQ saja berisiko
+  salah POST / salah hitung reward).
+- Perilaku Faucet Biasa terhadap timer client-side JS di server asli
+  (mock lolos; kalau situs menolak klaim karena timer dianggap belum
+  selesai, task akan dilaporkan BLOCKED dari log — belum bisa dibuktikan
+  tanpa deploy + kredensial asli).

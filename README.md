@@ -10,6 +10,8 @@ Ini adalah versi server dari logika yang sama dengan APK Satoshion
 Auto-Claim v2.0.5 (porting dari script Termux `satoshion_36_u933.py`):
 login → klaim Unlimited faucet → solve captcha Adslab → **verifikasi
 reward lewat delta saldo** (bukan sekadar status "done" server).
+Setelah klaim sukses, bot juga mengerjakan **task lain** (Fortune
+Wheel, Hack Blockchain, Faucet Biasa — v2) dengan verifikasi yang sama.
 
 ## Yang dilakukan bot ini
 
@@ -18,6 +20,11 @@ reward lewat delta saldo** (bukan sekadar status "done" server).
   - Saldo terbukti naik sebesar reward → **VERIFIED** (dihitung).
   - Reward 0 → **ZERO_REWARD** (bukan pemasukan, tidak dihitung).
   - Saldo tidak bertambah / tidak terbaca → **UNVERIFIED** (bukan sukses).
+- Task lain setelah klaim Unlimited sukses (lihat "Task lain" di bawah):
+  Fortune Wheel (spin ×1 kalau poin ≥ 1), Hack Blockchain (tiap 3 jam),
+  Faucet Biasa (View Ad → tunggu timer → klaim). Masing-masing reward-nya
+  diverifikasi lewat delta saldo yang sama; gagalnya task tidak
+  menambah hitungan gagal klaim dan tidak menyentuh `/withdrawal`.
 - Kunjungi link referral `https://satoshion.top/?ref=3179` sebelum setiap
   login (atribusi server tidak bisa diverifikasi dari client — aplikasi
   hanya memastikan link dikunjungi).
@@ -30,8 +37,54 @@ reward lewat delta saldo** (bukan sekadar status "done" server).
 - **Tidak ada auto-withdraw.** Withdraw tetap manual lewat situs/APK.
 - **Tidak ada kendali Telegram.** Pemantauan hanya lewat endpoint `/` dan
   `/status`; menghentikan bot = Suspend service di dashboard Render.
-- Hanya Unlimited faucet. Wheel / Hack / Faucet Biasa belum ikut
-  (lihat "Langkah berikutnya").
+- **Daily Check-in + Bitcoin Mining BELUM dikerjakan** — alurnya belum
+  bisa diverifikasi karena screenshot halamannya belum ada dari user.
+  JANGAN ditebak: lihat "Langkah berikutnya".
+
+## Task lain (Wheel / Hack / Faucet Biasa) — v2, 8 Des 2026
+
+Setelah **setiap klaim Unlimited sukses**, bot menjalankan ketiga task
+ini sekali (Wheel → Hack → Faucet), persis seperti APK v2.0.4. Toggle
+lewat env var `EXTRA_TASKS` (default `1` = nyala; isi `0` untuk
+mematikan — klaim Unlimited tetap jalan).
+
+| Task | Aturan | Bukti yang dipakai |
+|---|---|---|
+| **Fortune Wheel** | Spin ×1 HANYA kalau poin ≥ 1 (30 klaim Unlimited = 1 poin; referral 1.000 sats = 1 poin). 0 poin = skip tanpa POST. ×2/×5/×10/×25 TIDAK dipakai. | Screenshot `/wheel` 8 Des 2026: "You have 0 points", segmen 0.86 / 1.15 / 2.3 / 2.88 / 5.76 / 17.29 / 0.58 / "Try again". |
+| **Hack Blockchain** | HANYA kalau tidak cooldown (1x per 3 jam). Cooldown diparse dari "Next hack in H:MM:SS" dan dihormati (skip tanpa POST + guard memori). Kalau respons meminta captcha, jenisnya dicatat — TIDAK ditebak. | Screenshot `/hack` 8 Des 2026: "BLOCK LOCKED", "Next hack in 2:03:59", 1–2 sats. |
+| **Faucet Biasa** | View Ad → tunggu timer (dari halaman, 5 detik) + buffer 2 detik → POST klaim. Sudah diklaim = skip. Interval minimum 60 detik antar percobaan. Kalau timer ternyata client-side JS dan klaim ditolak, task dilaporkan BLOCKED (bukan dipaksakan). | Screenshot `/dashboard` 8 Des 2026: "Timer: 5 s, Reward: 0.2628 sats", tombol View Ad + Claim Reward. |
+
+- **Verifikasi sama seperti Unlimited:** reward hanya diakui kalau
+  saldo terbukti naik (delta ≥ reward − epsilon). Reward 0 ("Try
+  again") = ZERO_REWARD, bukan pemasukan. Saldo tidak terbaca =
+  UNVERIFIED. Desimal tidak pernah di-truncate.
+- **Form tidak dikenali = tidak ada POST.** Nama field/action form
+  dibaca dari halaman, bukan di-hardcode — kalau struktur halaman
+  berubah, task jadi BLOCKED dengan bukti di log.
+- Hasil terakhir tiap task tampil di `GET /` (field `extra_tasks`) dan
+  di `GET /status` (kartu TASK LAIN), plus tercatat di `history.json`
+  dengan field `task` = `wheel` / `hack` / `faucet`.
+
+## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
+
+`GET /` dan `GET /status` dipakai widget APK untuk menampilkan data
+server. Supaya tidak semua orang bisa membaca status bot kamu, isi
+env var `STATUS_TOKEN` dengan token bebas (mis. string acak panjang)
+di dashboard hosting — **token ini BUKAN API key solver, jangan
+samakan; dan jangan tulis di repo/chat.**
+
+- Kalau `STATUS_TOKEN` **kosong** (default): endpoint tetap publik
+  seperti sekarang (backward compatible).
+- Kalau **diisi**: request harus membawa header
+  `X-Status-Token: <token>` ATAU query `?token=<token>`, kalau tidak
+  dibalas **401 Unauthorized** (JSON `{"error": "unauthorized"}` untuk
+  `/`; halaman 401 untuk `/status`). Token yang salah juga 401.
+- **Kontrak untuk APK:** widget memanggil `GET /` dengan header
+  `X-Status-Token` (atau `?token=`), lalu membaca JSON yang sama
+  seperti sekarang — field saldo, klaim terverifikasi, `status`,
+  `extra_tasks`, dan `recent_log` sudah cukup; tidak ada endpoint baru.
+  Catatan: kalau token diisi, membuka `/status` di browser biasa tanpa
+  `?token=` akan 401 — tambahkan `?token=<token>` di URL.
 
 ## Jujur soal free tier Render (baca dulu!)
 
@@ -124,6 +177,8 @@ Render, buka service → **Environment** → isi:
 | `SOLVER_API_KEY` | API key solver kamu | `<api-key-solver-kamu>` |
 | `SOLVER` | `skipcha` (disarankan) atau `waryono` | `skipcha` |
 | `POLL_INTERVAL` | Interval polling solver (detik) | `2` |
+| `EXTRA_TASKS` | `1` = task lain nyala (default), `0` = mati | `1` |
+| `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
 > kolom Environment Variables Render. Setelah disimpan, Render
@@ -146,6 +201,8 @@ Render, buka service → **Environment** → isi:
 - Buka `https://satoshion-autoclaim.onrender.com/status` — dashboard
   HTML: saldo, statistik, klaim terakhir, log terakhir.
 - Kalau status `idle`, berarti env var belum diisi (lihat Langkah 4).
+- Kalau `STATUS_TOKEN` diisi, tambahkan `?token=<token>` di URL (atau
+  header `X-Status-Token`) — kalau tidak, dibalas 401.
 
 ### Langkah 6 — Keep-alive (WAJIB untuk free tier)
 
@@ -241,6 +298,8 @@ Railway, buka service → **Variables** → isi (sama seperti Render):
 | `SOLVER_API_KEY` | API key solver kamu | `<api-key-solver-kamu>` |
 | `SOLVER` | `skipcha` (disarankan) atau `waryono` | `skipcha` |
 | `POLL_INTERVAL` | Interval polling solver (detik) | `2` |
+| `EXTRA_TASKS` | `1` = task lain nyala (default), `0` = mati | `1` |
+| `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
 > kolom Variables Railway.
@@ -268,6 +327,8 @@ gagal (`ERROR_CAPTCHA_UNSOLVABLE`, sitekey privat publisher).
 - Buka `https://<service-kamu>.up.railway.app/status` — dashboard
   HTML: saldo, statistik, klaim terakhir, log terakhir.
 - Kalau status `idle`, berarti env var belum diisi (lihat Langkah 3).
+- Kalau `STATUS_TOKEN` diisi, tambahkan `?token=<token>` di URL (atau
+  header `X-Status-Token`) — kalau tidak, dibalas 401.
 
 ### Langkah 5 — Keep-alive (penting untuk Free plan)
 
@@ -304,7 +365,7 @@ lanjut klaim dengan jeda kecil.
 | `render.yaml` | Blueprint Render: 1 web service plan free, health check `/`. |
 | `Procfile` | Start command Railway/Railpack: `web: gunicorn ... --workers 1`. |
 | `railpack.json` | Start command yang sama untuk builder Railpack (`deploy.startCommand`). |
-| `test_server.py` | Test unit + siklus klaim mock (28 test). Jalankan: `python3 -m unittest test_server -v`. |
+| `test_server.py` | Test unit + siklus klaim mock (57 test). Jalankan: `python3 -m unittest test_server -v`. |
 | `TEST-REPORT.md` | Hasil test lokal + yang masih BLOCKED. |
 | `history.json` | Dibuat otomatis saat bot jalan (riwayat klaim, best-effort). Jangan commit file ini. |
 
@@ -317,15 +378,16 @@ lanjut klaim dengan jeda kecil.
 | `SOLVER` | Tidak | `skipcha` | `skipcha` atau `waryono`. |
 | `POLL_INTERVAL` | Tidak | `2` | Detik antar polling solver. |
 | `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
+| `EXTRA_TASKS` | Tidak | `1` | `1` = Wheel/Hack/Faucet nyala, `0` = mati. |
+| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
-## Langkah berikutnya (belum di v1 server)
+## Langkah berikutnya (belum di v2 server)
 
-- Wheel (spin ×1 kalau poin ≥ 1), Hack Blockchain (tiap 3 jam),
-  Faucet Biasa — seperti di APK v2.0.4, masing-masing dengan verifikasi
-  delta saldo.
-- Daily Check-in + Bitcoin Mining — masih butuh screenshot halaman dari
-  user (sama seperti APK).
+- **Daily Check-in + Bitcoin Mining — BLOCKED.** Alurnya belum bisa
+  diverifikasi karena screenshot halamannya belum ada dari user (sama
+  seperti APK). JANGAN ditebak/dibuat tanpa bukti — kirim screenshot
+  halaman Daily Check-in dan Mining dari HP, baru bisa dibuat.
 - Multi-bot paralel (bot kedua) — sesuai keputusan 8 Des 2026: bot jalan
   bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
   (langkah berat antre satu per satu).

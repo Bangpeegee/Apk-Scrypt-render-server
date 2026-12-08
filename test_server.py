@@ -29,12 +29,17 @@ from server import (  # noqa: E402
     WaryonoSolver,
     backoff_delay_min,
     extract_adslab_sitekey,
+    extract_form_inputs,
+    extract_link_href,
+    find_form,
     format_sats,
     json_number_field,
     json_string_field,
     mask_email,
     parse_decimal_lenient,
+    resolve_url,
     verify_reward,
+    verify_task_reward,
 )
 
 
@@ -438,6 +443,459 @@ class TestEndpoints(unittest.TestCase):
         for path in ("/telegram", "/webhook", "/start", "/stop"):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
+
+
+# ---------------------------------------------------------------------------
+# Form helpers (porting SatoshionClient.kt companion)
+# ---------------------------------------------------------------------------
+
+
+class TestFormHelpers(unittest.TestCase):
+    def test_extract_form_inputs_with_select(self):
+        html = ('<form action="/wheel" method="post">'
+                '<input name="csrf_token" value="c1">'
+                '<input name="spin" value="">'
+                '<select name="spins"><option value="1" selected>1</option>'
+                '<option value="2">2</option></select>'
+                '<input type="submit" name="go" value="Spin">'
+                '</form>')
+        inputs = extract_form_inputs(html)
+        self.assertEqual(inputs["csrf_token"], "c1")
+        self.assertEqual(inputs["spin"], "")
+        self.assertEqual(inputs["spins"], "1")  # opsi selected
+        self.assertEqual(inputs["go"], "Spin")
+
+    def test_extract_form_inputs_select_first_when_none_selected(self):
+        html = ('<select name="spins"><option value="1">1</option>'
+                '<option value="2">2</option></select>')
+        self.assertEqual(extract_form_inputs(html)["spins"], "1")
+
+    def test_find_form_by_marker(self):
+        html = ('<form action="/a"><input name="x" value="1">hello</form>'
+                '<form action="/wheel"><input name="csrf_token" value="c2">'
+                'Need 1 point</form>')
+        form = find_form(html, "Need 1 point")
+        self.assertIsNotNone(form)
+        self.assertEqual(form["action"], "/wheel")
+        self.assertEqual(form["inputs"]["csrf_token"], "c2")
+        self.assertIsNone(find_form(html, "tidak ada"))
+
+    def test_extract_link_href(self):
+        html = '<a href="/sponsor/abc">View Ad</a><a href="/x">Lain</a>'
+        self.assertEqual(extract_link_href(html, "View Ad"), "/sponsor/abc")
+        self.assertIsNone(extract_link_href(html, "Claim"))
+
+    def test_resolve_url(self):
+        self.assertEqual(resolve_url("https://satoshion.top", "/wheel"),
+                         "https://satoshion.top/wheel")
+        self.assertEqual(resolve_url("https://satoshion.top",
+                                     "https://x.com/a"), "https://x.com/a")
+
+
+class TestVerifyTaskReward(unittest.TestCase):
+    def test_zero_reward_try_again(self):
+        self.assertEqual(verify_task_reward(0.0, 2.2396, 2.2396),
+                         (0.0, "ZERO_REWARD"))
+
+    def test_verified(self):
+        self.assertEqual(verify_task_reward(2.3, 2.2396, 4.5396),
+                         (2.3, "VERIFIED"))
+
+    def test_unverified_delta_short(self):
+        self.assertEqual(verify_task_reward(2.3, 2.2396, 2.2396),
+                         (2.3, "UNVERIFIED"))
+
+    def test_unverified_balance_unreadable(self):
+        self.assertEqual(verify_task_reward(2.3, None, 4.5),
+                         (2.3, "UNVERIFIED"))
+        self.assertEqual(verify_task_reward(2.3, 2.2396, None),
+                         (2.3, "UNVERIFIED"))
+
+    def test_reported_none_uses_delta(self):
+        reported, verification = verify_task_reward(None, 2.2396, 4.5396)
+        self.assertAlmostEqual(reported, 2.3)
+        self.assertEqual(verification, "VERIFIED")
+        self.assertEqual(verify_task_reward(None, 2.2396, 2.2396),
+                         (0.0, "UNVERIFIED"))
+
+
+# ---------------------------------------------------------------------------
+# Task lain (mock Satoshion + mock Skipcha)
+# ---------------------------------------------------------------------------
+
+WHEEL_PAGE_POINTS = (
+    '<html><body>You have 2 points. Claim on the faucets to earn more.'
+    '<form action="/wheel" method="post">'
+    '<input name="csrf_token" value="w-csrf">'
+    '<select name="spins"><option value="1" selected>1</option>'
+    '<option value="2">2</option></select>'
+    '<input type="submit" name="spin" value="Need 1 point">'
+    '</form></body></html>')
+
+HACK_OPEN_PAGE = (
+    '<html><body><form action="/hack" method="post">'
+    '<input name="csrf_token" value="h-csrf">'
+    '<input type="submit" name="hack" value="HACK THE BLOCKCHAIN">'
+    '</form></body></html>')
+
+DASHBOARD_FAUCET = (
+    '<html><body>Faucet — Main. Watch videos *auto*. '
+    'Timer: 5 s, Reward: 0.2628 sats. '
+    '<a href="/sponsor/abc123">View Ad</a>'
+    '<form action="/faucet/claim" method="post">'
+    '<input name="csrf_token" value="f-csrf">'
+    '<input type="submit" name="claim" value="Claim Reward">'
+    '</form></body></html>')
+
+
+def _engine_with_client(handler):
+    """Engine + FakeSession untuk satu handler. Pemanggil WAJIB mengatur
+    server.HISTORY_FILE ke tmp dir dulu (lihat setUp tiap kelas)."""
+    session = FakeSession(handler)
+    solver = SkipchaSolver("key-dummy", session,
+                           poll_interval=0.01, timeout=5)
+    client = SatoshionClient(solver, lambda m: None, session=session)
+    engine = Engine()
+    engine.client = client
+    engine.solver_name = "skipcha"
+    return engine, session
+
+
+class _HistoryTmpTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+
+    def tearDown(self):
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+
+class TestWheel(_HistoryTmpTestCase):
+    def test_skip_when_zero_points_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                return FakeResponse("You have 0 points. Claim on the faucets.")
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_wheel_once()
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+
+    def test_spin_verified(self):
+        balances = iter([2.2396, 4.5396])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                if method == "GET":
+                    return FakeResponse(WHEEL_PAGE_POINTS)
+                return FakeResponse("Congratulations! You won 2.30 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_wheel_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertEqual(record["task"], "wheel")
+        self.assertAlmostEqual(record["reported_reward"], 2.3)
+        self.assertEqual(engine.total_verified_claims, 1)
+        self.assertAlmostEqual(engine.total_verified_sats, 2.3)
+
+    def test_try_again_is_zero_reward_not_income(self):
+        balances = iter([2.2396, 2.2396])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                if method == "GET":
+                    return FakeResponse(WHEEL_PAGE_POINTS)
+                return FakeResponse("Try again — better luck next spin.")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_wheel_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "ZERO_REWARD")
+        self.assertEqual(engine.total_verified_claims, 0)
+        self.assertEqual(engine.total_verified_sats, 0.0)
+
+    def test_blocked_when_form_not_recognized_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                return FakeResponse("You have 3 points. <p>no form here</p>")
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_wheel_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+
+
+class TestHack(_HistoryTmpTestCase):
+    def test_skip_on_cooldown_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/hack":
+                return FakeResponse(
+                    "BLOCK LOCKED. Next hack in 2:03:59. HACKS TODAY 387.")
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_hack_once()
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+        self.assertIsNotNone(engine.next_hack_at)
+        # Panggilan kedua langsung skip dari guard memori (tanpa GET baru).
+        calls_before = len(session.calls)
+        outcome2, _ = engine.run_hack_once()
+        self.assertEqual(outcome2, "skipped")
+        self.assertEqual(len(session.calls), calls_before)
+
+    def test_hack_done_verified(self):
+        balances = iter([2.2396, 3.8896])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/hack":
+                if method == "GET":
+                    return FakeResponse(HACK_OPEN_PAGE)
+                return FakeResponse("You hacked the block and took 1.65 sats!")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_hack_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertEqual(record["task"], "hack")
+        self.assertAlmostEqual(record["reported_reward"], 1.65)
+        self.assertEqual(engine.total_verified_claims, 1)
+
+    def test_blocked_on_captcha(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/hack":
+                if method == "GET":
+                    return FakeResponse(HACK_OPEN_PAGE)
+                return FakeResponse("Please solve the captcha to continue.")
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_hack_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertIn("captcha", payload)
+
+
+class TestFaucet(_HistoryTmpTestCase):
+    def test_fetch_faucet_info_parses(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(DASHBOARD_FAUCET)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        info = engine.client.fetch_faucet_info()
+        self.assertIsNotNone(info)
+        self.assertEqual(info["timer_seconds"], 5)
+        self.assertAlmostEqual(info["reward_sats"], 0.2628)
+        self.assertEqual(info["ad_url"],
+                         "https://satoshion.top/sponsor/abc123")
+        self.assertEqual(info["claim_action"],
+                         "https://satoshion.top/faucet/claim")
+        self.assertEqual(info["claim_inputs"]["csrf_token"], "f-csrf")
+
+    def test_claim_verified(self):
+        balances = iter([2.2396, 2.5024])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(DASHBOARD_FAUCET)
+            if url == "https://satoshion.top/sponsor/abc123":
+                return FakeResponse("<html>ad page</html>")
+            if url == "https://satoshion.top/faucet/claim":
+                return FakeResponse("Success! You claimed 0.2628 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        engine._sleep_interruptible = lambda s: True  # lewati tunggu 7 dtk
+        outcome, record = engine.run_faucet_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertEqual(record["task"], "faucet")
+        self.assertAlmostEqual(record["reported_reward"], 0.2628)
+        self.assertEqual(engine.total_verified_claims, 1)
+
+    def test_skip_when_already_claimed(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(DASHBOARD_FAUCET)
+            if url == "https://satoshion.top/sponsor/abc123":
+                return FakeResponse("<html>ad page</html>")
+            if url == "https://satoshion.top/faucet/claim":
+                return FakeResponse(
+                    "You have already claimed this faucet. Come back later.")
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        engine._sleep_interruptible = lambda s: True
+        outcome, payload = engine.run_faucet_once()
+        self.assertEqual(outcome, "skipped")
+        # Skip tidak tercatat di history.
+        self.assertEqual(len(engine.history), 0)
+
+    def test_min_interval_skips_second_attempt(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(DASHBOARD_FAUCET)
+            if url == "https://satoshion.top/sponsor/abc123":
+                return FakeResponse("<html>ad page</html>")
+            if url == "https://satoshion.top/faucet/claim":
+                return FakeResponse("Success! You claimed 0.2628 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": 2.2396}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        engine._sleep_interruptible = lambda s: True
+        outcome1, _ = engine.run_faucet_once()
+        self.assertEqual(outcome1, "done")
+        calls_after_first = len(session.calls)
+        outcome2, _ = engine.run_faucet_once()
+        self.assertEqual(outcome2, "skipped")
+        self.assertEqual(len(session.calls), calls_after_first)
+
+    def test_blocked_when_no_view_ad_link(self):
+        no_ad = DASHBOARD_FAUCET.replace(
+            '<a href="/sponsor/abc123">View Ad</a>', '')
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(no_ad)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_faucet_once()
+        self.assertEqual(outcome, "blocked")
+
+
+class TestExtraTasksIntegration(_HistoryTmpTestCase):
+    def test_all_three_tasks_verified(self):
+        balances = iter([2.2396, 3.0996, 3.0996, 4.7496, 4.7496, 5.0124])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                if method == "GET":
+                    return FakeResponse(WHEEL_PAGE_POINTS)
+                return FakeResponse("Congratulations! You won 0.86 sats")
+            if url == "https://satoshion.top/hack":
+                if method == "GET":
+                    return FakeResponse(HACK_OPEN_PAGE)
+                return FakeResponse("You hacked the block and took 1.65 sats!")
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(DASHBOARD_FAUCET)
+            if url == "https://satoshion.top/sponsor/abc123":
+                return FakeResponse("<html>ad page</html>")
+            if url == "https://satoshion.top/faucet/claim":
+                return FakeResponse("Success! You claimed 0.2628 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        engine._sleep_interruptible = lambda s: True
+        results = engine.run_extra_tasks_once()
+        self.assertEqual([r[1] for r in results],
+                         ["done", "done", "done"])
+        self.assertEqual(engine.total_verified_claims, 3)
+        self.assertAlmostEqual(engine.total_verified_sats,
+                               0.86 + 1.65 + 0.2628)
+        self.assertEqual(set(engine.last_extra),
+                         {"wheel", "hack", "faucet"})
+        # Semua tercatat dengan field task masing-masing.
+        self.assertEqual([h["task"] for h in engine.history],
+                         ["wheel", "hack", "faucet"])
+
+    def test_extra_tasks_disabled_makes_no_http(self):
+        orig = server.Config.extra_tasks
+        server.Config.extra_tasks = False
+        try:
+            def handler(method, url, **kwargs):
+                return FakeResponse("not found", 404)
+            engine, session = _engine_with_client(handler)
+            self.assertEqual(engine.run_extra_tasks_once(), [])
+            self.assertEqual(session.calls, [])
+        finally:
+            server.Config.extra_tasks = orig
+
+    def test_one_task_failing_does_not_stop_others(self):
+        # Wheel crash (handler melempar) -> failed, Hack + Faucet tetap jalan.
+        balances = iter([3.0996, 4.7496, 4.7496, 5.0124])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                raise RuntimeError("jaringan putus")
+            if url == "https://satoshion.top/hack":
+                if method == "GET":
+                    return FakeResponse(HACK_OPEN_PAGE)
+                return FakeResponse("You hacked the block and took 1.65 sats!")
+            if url == "https://satoshion.top/dashboard":
+                return FakeResponse(DASHBOARD_FAUCET)
+            if url == "https://satoshion.top/sponsor/abc123":
+                return FakeResponse("<html>ad page</html>")
+            if url == "https://satoshion.top/faucet/claim":
+                return FakeResponse("Success! You claimed 0.2628 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        engine._sleep_interruptible = lambda s: True
+        results = engine.run_extra_tasks_once()
+        self.assertEqual([r[1] for r in results],
+                         ["failed", "done", "done"])
+        self.assertEqual(engine.total_verified_claims, 2)
+
+
+# ---------------------------------------------------------------------------
+# STATUS_TOKEN (perlindungan endpoint untuk widget APK)
+# ---------------------------------------------------------------------------
+
+
+class TestStatusToken(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+        self._orig_token = server.Config.status_token
+
+    def tearDown(self):
+        server.Config.status_token = self._orig_token
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+    def test_public_when_token_empty(self):
+        server.Config.status_token = ""
+        client = server.app.test_client()
+        self.assertEqual(client.get("/").status_code, 200)
+        self.assertEqual(client.get("/status").status_code, 200)
+
+    def test_401_without_token(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(client.get("/").status_code, 401)
+        self.assertEqual(client.get("/status").status_code, 401)
+        self.assertEqual(client.get("/").get_json()["error"], "unauthorized")
+
+    def test_200_with_header_or_query_token(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.get("/", headers={"X-Status-Token": "tok-xyz"}).status_code,
+            200)
+        self.assertEqual(client.get("/?token=tok-xyz").status_code, 200)
+        self.assertEqual(client.get("/status?token=tok-xyz").status_code, 200)
+        self.assertEqual(
+            client.get("/status", headers={"X-Status-Token": "tok-xyz"})
+            .status_code, 200)
+
+    def test_401_with_wrong_token(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.get("/", headers={"X-Status-Token": "salah"}).status_code,
+            401)
+        self.assertEqual(client.get("/?token=salah").status_code, 401)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,11 @@ Python yang jalan di Render free tier:
 
   - Web service Flask: GET / (health JSON) dan GET /status (dashboard HTML).
   - Background thread: loop klaim Unlimited faucet Satoshion, verifikasi
-    reward lewat DELTA SALDO (bukan status "done" server).
+    reward lewat DELTA SALDO (bukan status "done" server); setelah klaim
+    sukses, jalankan task lain sekali (Fortune Wheel / Hack Blockchain /
+    Faucet Biasa — v2, bisa dimatikan lewat EXTRA_TASKS=0).
+  - GET / dan /status bisa dilindungi token opsional (STATUS_TOKEN) untuk
+    widget APK: header X-Status-Token atau query ?token=; kosong = publik.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -34,6 +38,7 @@ JUJUR soal free tier Render:
   ke file JSON (best-effort, boleh hilang saat restart).
 """
 
+import hmac
 import json
 import logging
 import os
@@ -43,9 +48,10 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from urllib.parse import urljoin
 
 import requests
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
 # --------------------------------------------------------------------------
 # Konstanta
@@ -85,6 +91,10 @@ SESSION_DEAD_DELAY_S = 2
 MAX_STATUS_POLLS = 30
 STATUS_POLL_INTERVAL_S = 1.0
 
+# Task lain (porting APK v2.0.4): interval minimum antar percobaan
+# Faucet Biasa (60 detik) — seperti FAUCET_MIN_INTERVAL_MS di APK.
+FAUCET_MIN_INTERVAL_S = 60
+
 # --------------------------------------------------------------------------
 # Konfigurasi (100% env var — tidak ada kredensial di file/repo)
 # --------------------------------------------------------------------------
@@ -107,6 +117,15 @@ class Config:
     poll_interval = _env_float("POLL_INTERVAL", 2.0)
     solve_timeout = _env_float("SOLVE_TIMEOUT", 180.0)
     port = int(os.environ.get("PORT", "10000"))
+    # Task lain (Wheel / Hack / Faucet Biasa) — default nyala; matikan
+    # dengan EXTRA_TASKS=0 (nilai 0/false/no/off dianggap mati).
+    extra_tasks = os.environ.get("EXTRA_TASKS", "1").strip().lower() not in (
+        "0", "false", "no", "off", "")
+    # Token opsional untuk melindungi GET / dan /status (dipakai APK /
+    # widget). Kosong = publik seperti sekarang; kalau diisi, request
+    # harus membawa header X-Status-Token atau query ?token= yang sama,
+    # kalau tidak dibalas 401. Token TIDAK PERNAH ditulis ke log.
+    status_token = os.environ.get("STATUS_TOKEN", "").strip()
 
     @classmethod
     def configured(cls):
@@ -148,6 +167,101 @@ def strip_tags(html):
 
 def strip_ws(text):
     return re.sub(r"\s+", " ", text or "").strip()
+
+
+# --------------------------------------------------------------------------
+# Parser form HTML — porting companion SatoshionClient.kt (v2.0.3/v2.0.4).
+# Nama field TIDAK di-hardcode: dibaca dari halaman, bukan ditebak.
+# Kalau form tidak dikenali, pemanggil JANGAN POST.
+# --------------------------------------------------------------------------
+
+
+def extract_form_inputs(html):
+    """Semua input <input name=... value=...> + <select> (opsi selected,
+    atau opsi pertama kalau tidak ada yang terpilih — perilaku browser).
+    Dipakai pemilih "Spins at once" di halaman Wheel (default x1)."""
+    out = {}
+    for tag in re.finditer(r"<input\b[^>]*>", html or "", re.I):
+        name = re.search(r'name\s*=\s*"([^"]+)"', tag.group(0), re.I)
+        if not name:
+            continue
+        value = re.search(r'value\s*=\s*"([^"]*)"', tag.group(0), re.I)
+        out[name.group(1)] = value.group(1) if value else ""
+    for sel in re.finditer(
+            r'<select\b[^>]*name\s*=\s*"([^"]+)"[^>]*>(.*?)</select>',
+            html or "", re.I | re.S):
+        name, inner = sel.group(1), sel.group(2)
+        options = re.findall(r"<option\b([^>]*)>(.*?)</option>", inner,
+                             re.I | re.S)
+        if not options:
+            continue
+        chosen = next(
+            (o for o in options if re.search(r"\bselected\b", o[0], re.I)),
+            options[0])
+        value = re.search(r'value\s*=\s*"([^"]*)"', chosen[0], re.I)
+        out[name] = (value.group(1) if value
+                     else strip_tags(chosen[1]).strip())
+    return out
+
+
+def detect_submit_field_name(html):
+    """Nama tombol submit form (input/button type=submit yang punya name)."""
+    for tag in re.finditer(r"<(?:input|button)\b[^>]*>", html or "", re.I):
+        type_m = re.search(r'type\s*=\s*"([^"]+)"', tag.group(0), re.I)
+        if not type_m or type_m.group(1).lower() != "submit":
+            continue
+        name = re.search(r'name\s*=\s*"([^"]+)"', tag.group(0), re.I)
+        if name:
+            return name.group(1)
+    return None
+
+
+def extract_forms(html):
+    """Semua form <form ...>...</form>: action + method + input + inner HTML."""
+    out = []
+    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html or "",
+                         re.I | re.S):
+        attrs, inner = m.group(1), m.group(2)
+        action = re.search(r'action\s*=\s*"([^"]*)"', attrs, re.I)
+        method = re.search(r'method\s*=\s*"([^"]*)"', attrs, re.I)
+        out.append({
+            "action": action.group(1) if action else "",
+            "method": ((method.group(1) if method else "post") or "post").lower(),
+            "inputs": extract_form_inputs(inner),
+            "inner_html": inner,
+        })
+    return out
+
+
+def find_form(html, marker):
+    """Form yang isi dalamnya mengandung [marker] (tidak peduli huruf
+    besar/kecil) — mis. form spin ("Need 1 point"), form hack
+    ("HACK THE BLOCKCHAIN"), form klaim faucet ("Claim Reward").
+    None kalau tidak ada yang cocok — pemanggil JANGAN POST."""
+    marker = marker.lower()
+    for form in extract_forms(html):
+        if (marker in strip_tags(form["inner_html"]).lower()
+                or marker in form["inner_html"].lower()):
+            return form
+    return None
+
+
+def extract_link_href(html, link_text):
+    """Href link <a ...>teks</a> yang teksnya mengandung [link_text] —
+    mis. tombol "View Ad" di halaman Faucet. None kalau tidak ada."""
+    for m in re.finditer(
+            r'<a\b[^>]*href\s*=\s*"([^"]+)"[^>]*>(.*?)</a>',
+            html or "", re.I | re.S):
+        if link_text.lower() in strip_tags(m.group(2)).lower():
+            return m.group(1)
+    return None
+
+
+def resolve_url(base, href):
+    """Resolve URL relatif terhadap [base] (mis. "/wheel" -> absolut)."""
+    if href.startswith("http://") or href.startswith("https://"):
+        return href
+    return urljoin(base, href)
 
 
 # --------------------------------------------------------------------------
@@ -679,6 +793,259 @@ class SatoshionClient:
                   f"{'tidak terbaca' if value is None else format_sats(value) + ' SATS'}")
         return value
 
+    # ---------- Fortune Wheel (v2 — porting SatoshionClient.kt v2.0.4) ----------
+
+    def fetch_wheel_points(self):
+        """GET /wheel -> jumlah poin spin, atau None kalau tidak terbaca.
+
+        Bukti (screenshot user 8 Des 2026): "You have 0 points. Claim on
+        the faucets to earn more." + panel "Spin points — 0 available".
+        """
+        try:
+            r = self.session.get(f"{DOMAIN}/wheel", headers=self._headers(),
+                                 timeout=25)
+        except requests.RequestException as e:
+            self.emit(f"Wheel: gagal baca poin ({e})")
+            return None
+        if not (200 <= r.status_code < 300):
+            return None
+        plain = strip_ws(strip_tags(r.text))
+        m = re.search(r"You have\s+(\d+)\s+points", plain, re.I)
+        if m:
+            return int(m.group(1))
+        m = re.search(r"(\d+)\s+available", plain, re.I)
+        return int(m.group(1)) if m else None
+
+    def spin_wheel(self, spins=1):
+        """Spin Fortune Wheel x1 (default; x2/x5/x10/x25 TIDAK dipakai
+        tanpa persetujuan user). -> ("spun", reported, detail)
+        | ("no_points", None, None)
+        | ("form_not_recognized", snippet, None) | ("failed", alasan, None).
+        Form tidak dikenali -> TIDAK ADA POST yang dikirim."""
+        try:
+            page = self.session.get(f"{DOMAIN}/wheel", headers=self._headers(),
+                                    timeout=25)
+        except requests.RequestException as e:
+            return ("failed", f"Wheel exception: {e}", None)
+        if not (200 <= page.status_code < 300):
+            return ("failed",
+                    f"Halaman Wheel gagal dibuka (HTTP {page.status_code}).", None)
+        plain = strip_ws(strip_tags(page.text))
+        if re.search(r"You have\s+0\s+points", plain, re.I):
+            return ("no_points", None, None)
+        form = (find_form(page.text, "Need 1 point")
+                or find_form(page.text, "spin")
+                or find_form(page.text, "wheel"))
+        if form is None:
+            snippet = plain[:300]
+            self.emit(f"Form Wheel tidak dikenali: {snippet}")
+            return ("form_not_recognized", snippet, None)
+        action = (f"{DOMAIN}/wheel" if not form["action"]
+                  else resolve_url(DOMAIN, form["action"]))
+        form_data = dict(form["inputs"])
+        spin_field = next(
+            (k for k in form_data
+             if k.lower() in ("spins", "spin", "count", "amount", "quantity")),
+            None)
+        if spin_field is not None:
+            form_data[spin_field] = str(spins)
+        submit_name = detect_submit_field_name(form["inner_html"])
+        if submit_name is not None:
+            form_data[submit_name] = form["inputs"].get(submit_name, "1")
+        try:
+            res = self.session.post(action, data=form_data,
+                                    headers=self._headers(),
+                                    allow_redirects=True, timeout=25)
+        except requests.RequestException as e:
+            return ("failed", f"Wheel exception: {e}", None)
+        answer = strip_ws(strip_tags(res.text))
+        lower = answer.lower()
+        if "try again" in lower:
+            return ("spun", 0.0, "Try again — tidak dapat hadiah.")
+        if "not enough" in lower and "point" in lower:
+            return ("no_points", None, None)
+        if "won" in lower or "congrat" in lower or "you win" in lower:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*sats", answer, re.I)
+            reward = float(m.group(1)) if m else None
+            return ("spun", reward, answer[:200])
+        snippet = answer[:300]
+        self.emit(f"Respons Wheel tidak dikenali: {snippet}")
+        return ("failed", f"Respons Wheel tidak dikenali: {snippet}", None)
+
+    # ---------- Hack Blockchain (v2 — porting SatoshionClient.kt v2.0.4) ----------
+
+    def fetch_hack_status(self):
+        """GET /hack -> ("open", None) | ("locked", detik_atau_None)
+        | ("unknown", snippet).
+
+        Bukti (screenshot user 8 Des 2026): "BLOCK LOCKED"; "Next hack in
+        2:03:59"; "once every 3 hours"."""
+        try:
+            r = self.session.get(f"{DOMAIN}/hack", headers=self._headers(),
+                                 timeout=25)
+        except requests.RequestException as e:
+            self.emit(f"Hack: gagal baca status ({e})")
+            return ("unknown", f"Hack exception: {e}")
+        if not (200 <= r.status_code < 300):
+            return ("unknown", f"Halaman Hack gagal dibuka (HTTP {r.status_code}).")
+        plain = strip_ws(strip_tags(r.text))
+        m = re.search(r"Next hack in\s+(\d+):(\d+):(\d+)", plain, re.I)
+        if m:
+            seconds = (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                       + int(m.group(3)))
+            return ("locked", seconds)
+        if "block locked" in plain.lower() or "locked" in plain.lower():
+            return ("locked", None)
+        # "HACK THE BLOCKCHAIN" ada di atribut value tombol submit —
+        # strip_tags menghapus atribut, jadi cek di HTML mentah.
+        if "hack the blockchain" in r.text.lower():
+            return ("open", None)
+        return ("unknown", plain[:300])
+
+    def run_hack(self):
+        """Satu hack (hanya dipanggil kalau status Open). -> ("done",
+        reported, detail) | ("captcha", jenis, None)
+        | ("locked", detik, None)
+        | ("form_not_recognized", snippet, None) | ("failed", alasan, None).
+        Kalau respons meminta captcha, jenisnya dicatat — TIDAK ditebak."""
+        try:
+            page = self.session.get(f"{DOMAIN}/hack", headers=self._headers(),
+                                    timeout=25)
+        except requests.RequestException as e:
+            return ("failed", f"Hack exception: {e}", None)
+        if not (200 <= page.status_code < 300):
+            return ("failed",
+                    f"Halaman Hack gagal dibuka (HTTP {page.status_code}).", None)
+        plain = strip_ws(strip_tags(page.text))
+        m = re.search(r"Next hack in\s+(\d+):(\d+):(\d+)", plain, re.I)
+        if m:
+            seconds = (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                       + int(m.group(3)))
+            return ("locked", seconds, None)
+        form = (find_form(page.text, "HACK THE BLOCKCHAIN")
+                or find_form(page.text, "hack"))
+        if form is None:
+            snippet = plain[:300]
+            self.emit(f"Form Hack tidak dikenali: {snippet}")
+            return ("form_not_recognized", snippet, None)
+        action = (f"{DOMAIN}/hack" if not form["action"]
+                  else resolve_url(DOMAIN, form["action"]))
+        form_data = dict(form["inputs"])
+        submit_name = detect_submit_field_name(form["inner_html"])
+        if submit_name is not None:
+            form_data[submit_name] = form["inputs"].get(submit_name, "1")
+        try:
+            res = self.session.post(action, data=form_data,
+                                    headers=self._headers(),
+                                    allow_redirects=True, timeout=25)
+        except requests.RequestException as e:
+            return ("failed", f"Hack exception: {e}", None)
+        answer = strip_ws(strip_tags(res.text))
+        lower = answer.lower()
+        if "turnstile" in lower:
+            return ("captcha", "turnstile", None)
+        if "adslab" in lower:
+            return ("captcha", "adslab", None)
+        if "captcha" in lower:
+            return ("captcha", "captcha", None)
+        if "next hack in" in lower:
+            m2 = re.search(r"Next hack in\s+(\d+):(\d+):(\d+)", answer, re.I)
+            seconds = None
+            if m2:
+                seconds = (int(m2.group(1)) * 3600 + int(m2.group(2)) * 60
+                           + int(m2.group(3)))
+            return ("locked", seconds, None)
+        if "took" in lower or "hacked" in lower or "success" in lower:
+            m3 = re.search(r"(\d+(?:\.\d+)?)\s*sats", answer, re.I)
+            reward = float(m3.group(1)) if m3 else None
+            return ("done", reward, answer[:200])
+        snippet = answer[:300]
+        self.emit(f"Respons Hack tidak dikenali: {snippet}")
+        return ("failed", f"Respons Hack tidak dikenali: {snippet}", None)
+
+    # ---------- Faucet Biasa / Watch videos (v2 — porting v2.0.4) ----------
+
+    def fetch_faucet_info(self):
+        """GET /dashboard -> info Faucet Biasa, atau None kalau tidak terbaca.
+
+        Bukti (screenshot user 8 Des 2026): "Faucet — Main. Watch videos
+        *auto*. Timer: 5 s, Reward: 0.2628 sats. 1. Click View Ad — the
+        site opens in a new tab. 2. Stay on that tab until the timer
+        finishes. 3. Come back here and press Claim Reward." + tombol
+        "View Ad".
+
+        CATATAN: timer dihitung server dari saat link iklan diklik —
+        aplikasi mengunjungi URL iklan itu lewat HTTP, menunggu timer +
+        buffer, lalu POST form klaim. Kalau klaim ditolak karena timer
+        dianggap belum selesai (timer client-side JS yang tidak bisa
+        ditiru HTTP), hasilnya Cooldown/Failed dengan bukti di log —
+        task ini lalu dilaporkan BLOCKED, bukan dipaksakan.
+        """
+        try:
+            r = self.session.get(f"{DOMAIN}/dashboard", headers=self._headers(),
+                                 timeout=25)
+        except requests.RequestException as e:
+            self.emit(f"Faucet: gagal baca info ({e})")
+            return None
+        if not (200 <= r.status_code < 300):
+            return None
+        plain = strip_ws(strip_tags(r.text))
+        timer = re.search(r"Timer:\s*(\d+)\s*s", plain, re.I)
+        if not timer:
+            return None
+        reward_m = re.search(r"Reward:\s*(\d+(?:\.\d+)?)\s*sats", plain, re.I)
+        ad_href = extract_link_href(r.text, "View Ad")
+        form = find_form(r.text, "Claim Reward")
+        return {
+            "timer_seconds": int(timer.group(1)),
+            "reward_sats": float(reward_m.group(1)) if reward_m else None,
+            "ad_url": resolve_url(DOMAIN, ad_href) if ad_href else None,
+            "claim_action": ((f"{DOMAIN}/dashboard" if not form["action"]
+                              else resolve_url(DOMAIN, form["action"]))
+                             if form else None),
+            "claim_inputs": form["inputs"] if form else {},
+        }
+
+    def visit_ad_url(self, ad_url):
+        """Kunjungi URL iklan (langkah 1 alur Faucet) — ikuti redirect.
+        True kalau HTTP 2xx."""
+        try:
+            r = self.session.get(ad_url, headers=self._headers(), timeout=25)
+            return 200 <= r.status_code < 300
+        except requests.RequestException as e:
+            self.emit(f"Faucet: gagal buka iklan ({e})")
+            return False
+
+    def submit_faucet_claim(self, info):
+        """POST form "Claim Reward" (langkah 3 alur Faucet). -> ("claimed",
+        reported, detail) | ("cooldown", detail, None)
+        | ("form_not_recognized", snippet, None) | ("failed", alasan, None).
+        Form tidak dikenali -> TIDAK ADA POST yang dikirim."""
+        action = info.get("claim_action")
+        inputs = info.get("claim_inputs") or {}
+        if not action or not inputs:
+            snippet = "Form klaim Faucet tidak ditemukan di halaman dashboard."
+            self.emit(snippet)
+            return ("form_not_recognized", snippet, None)
+        try:
+            res = self.session.post(action, data=dict(inputs),
+                                    headers=self._headers(),
+                                    allow_redirects=True, timeout=25)
+        except requests.RequestException as e:
+            return ("failed", f"Faucet exception: {e}", None)
+        answer = strip_ws(strip_tags(res.text))
+        lower = answer.lower()
+        if ("already claimed" in lower or "come back" in lower
+                or "try again later" in lower or "wait" in lower):
+            return ("cooldown", answer[:200], None)
+        if "success" in lower or "claimed" in lower or "reward" in lower:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*sats", answer, re.I)
+            reward = float(m.group(1)) if m else None
+            return ("claimed", reward, answer[:200])
+        snippet = answer[:300]
+        self.emit(f"Respons klaim Faucet tidak dikenali: {snippet}")
+        return ("failed", f"Respons klaim Faucet tidak dikenali: {snippet}", None)
+
 
 # --------------------------------------------------------------------------
 # Verifikasi reward — porting RewardVerifier.kt (aturan SAMA PERSIS)
@@ -705,6 +1072,35 @@ def verify_reward(reported, balance_before, balance_after, raw_status):
     if balance_after - balance_before >= reported - EPSILON:
         return "VERIFIED"
     return "UNVERIFIED"
+
+
+def verify_task_reward(reported, balance_before, balance_after):
+    """Verifikasi reward task (Wheel/Hack/Faucet) dari DELTA SALDO —
+    porting ClaimEngine.kt verifyTaskReward (aturan SAMA PERSIS dengan
+    APK v2.0.4). Task tidak punya endpoint status terpisah seperti
+    adslab_status.php, jadi delta saldo satu-satunya sumber kebenaran.
+
+    -> (reported_untuk_record, verification):
+    - reported <= 0 ("Try again") -> (0.0, "ZERO_REWARD").
+    - reported > 0 -> VERIFIED kalau delta >= reported - epsilon,
+      kalau tidak UNVERIFIED.
+    - reported None (halaman tidak menyebut angka) -> VERIFIED kalau
+      delta > epsilon (reported = delta, angka dari saldo itu sendiri),
+      kalau tidak UNVERIFIED.
+    - Saldo tidak terbaca -> UNVERIFIED (kecuali reported <= 0).
+    """
+    if reported is not None and reported <= 0.0:
+        return (0.0, "ZERO_REWARD")
+    if balance_before is None or balance_after is None:
+        return (reported if reported is not None else 0.0, "UNVERIFIED")
+    delta = balance_after - balance_before
+    if reported is not None:
+        if delta >= reported - EPSILON:
+            return (reported, "VERIFIED")
+        return (reported, "UNVERIFIED")
+    if delta > EPSILON:
+        return (delta, "VERIFIED")
+    return (0.0, "UNVERIFIED")
 
 
 def backoff_delay_min(cycle):
@@ -741,6 +1137,11 @@ class Engine:
         self._apply_history_aggregates()
         self.client = None
         self.thread = None
+        # Task lain (v2): guard cooldown Hack + interval Faucet di memori,
+        # hasil terakhir per task untuk dashboard / JSON (widget APK).
+        self.next_hack_at = None  # epoch detik; None = belum diketahui
+        self.last_faucet_attempt = None  # epoch detik
+        self.last_extra = {}  # task -> {"outcome", "detail", "time"}
 
     # -- log & state ------------------------------------------------------
 
@@ -935,13 +1336,14 @@ class Engine:
         return ("fail", "Timeout nunggu konfirmasi")
 
     def _make_record(self, uuid, reported, balance_before, balance_after,
-                     raw_status, verification, error):
+                     raw_status, verification, error, task="unlimited"):
         return {
             "uuid": uuid,
             "timestamp": time.time(),
             "time": datetime.now(timezone.utc).astimezone().strftime(
                 "%Y-%m-%d %H:%M:%S"),
             "solver": self.solver_name,
+            "task": task,
             "reported_reward": reported,
             "balance_before": balance_before,
             "balance_after": balance_after,
@@ -949,6 +1351,185 @@ class Engine:
             "raw_status": raw_status,
             "error": error,
         }
+
+    # -- task lain: Wheel / Hack / Faucet (v2 — porting ClaimEngine.kt) --
+
+    def _set_last_extra(self, task, outcome, detail):
+        with self.lock:
+            self.last_extra[task] = {
+                "outcome": outcome,
+                "detail": detail,
+                "time": datetime.now(timezone.utc).astimezone().strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+            }
+
+    def _finish_task(self, task, uuid, reported, balance_before,
+                     balance_after, verification, raw_status, error):
+        """Catat hasil satu task ke history (seperti klaim Unlimited tapi
+        dengan field task). Klaim VERIFIED menambah penghitung sesi, sama
+        seperti klaim Unlimited (porting finishTaskClaim APK)."""
+        record = self._make_record(
+            uuid=uuid, reported=reported, balance_before=balance_before,
+            balance_after=balance_after, raw_status=raw_status,
+            verification=verification, error=error, task=task)
+        self._record_claim(record)
+        return record
+
+    def run_wheel_once(self):
+        """Satu putaran Fortune Wheel (spin x1, hanya kalau poin >= 1).
+        -> ("done", record) | ("skipped", alasan) | ("failed", alasan)
+           | ("blocked", alasan)."""
+        self.emit("Wheel: cek poin spin...")
+        points = self.client.fetch_wheel_points()
+        if points is None:
+            return ("failed", "Wheel: halaman tidak bisa dibaca.")
+        if points < 1:
+            self.emit(f"Wheel: {points} poin, lewati (butuh 1 poin).")
+            return ("skipped", "Wheel: 0 poin, lewati")
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        uuid = f"wheel-{int(time.time() * 1000)}"
+        kind, value, detail = self.client.spin_wheel(1)
+        if kind == "no_points":
+            return ("skipped", "Wheel: poin habis saat spin.")
+        if kind == "form_not_recognized":
+            self.emit("Wheel: form tidak dikenali, tidak ada spin.")
+            return ("blocked", f"Form Wheel tidak dikenali: {value[:120]}")
+        if kind == "failed":
+            return ("failed", value)
+        balance_after = self.client.fetch_balance()
+        self._set_balance(balance_after)
+        reported, verification = verify_task_reward(
+            value, balance_before, balance_after)
+        record = self._finish_task(
+            "wheel", uuid, reported, balance_before, balance_after,
+            verification, f"wheel spin: {(detail or '')[:120]}",
+            None if verification == "VERIFIED"
+            else "Wheel: reward tidak terverifikasi dari saldo.")
+        self.emit(f"Wheel: spin selesai — {verification}, "
+                  f"+{format_sats(reported)} sats.")
+        return ("done", record)
+
+    def run_hack_once(self):
+        """Satu percobaan Hack Blockchain (hanya kalau tidak cooldown).
+        -> ("done", record) | ("skipped", alasan) | ("failed", alasan)
+           | ("blocked", alasan)."""
+        now = time.time()
+        if self.next_hack_at is not None and now < self.next_hack_at:
+            return ("skipped", "Hack: masih cooldown.")
+        self.emit("Hack: cek status cooldown...")
+        status, value = self.client.fetch_hack_status()
+        if status == "locked":
+            if value is not None:
+                self.next_hack_at = now + value
+            self.emit("Hack: masih cooldown, lewati.")
+            return ("skipped",
+                    f"Hack: masih cooldown ({value if value is not None else '?'} detik).")
+        if status == "unknown":
+            return ("failed", f"Hack: {value[:120]}")
+        # open
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        uuid = f"hack-{int(time.time() * 1000)}"
+        kind, value, detail = self.client.run_hack()
+        if kind == "locked":
+            if value is not None:
+                self.next_hack_at = time.time() + value
+            return ("skipped", "Hack: masih cooldown.")
+        if kind == "captcha":
+            self.emit(f"Hack: minta captcha ({value}) — tidak ditebak, dilewati.")
+            return ("blocked", f"Hack minta captcha ({value}).")
+        if kind == "form_not_recognized":
+            self.emit("Hack: form tidak dikenali, tidak ada hack.")
+            return ("blocked", f"Form Hack tidak dikenali: {value[:120]}")
+        if kind == "failed":
+            return ("failed", value)
+        balance_after = self.client.fetch_balance()
+        self._set_balance(balance_after)
+        reported, verification = verify_task_reward(
+            value, balance_before, balance_after)
+        record = self._finish_task(
+            "hack", uuid, reported, balance_before, balance_after,
+            verification, f"hack: {(detail or '')[:120]}",
+            None if verification == "VERIFIED"
+            else "Hack: reward tidak terverifikasi dari saldo.")
+        self.emit(f"Hack: selesai — {verification}, "
+                  f"+{format_sats(reported)} sats.")
+        return ("done", record)
+
+    def run_faucet_once(self):
+        """Satu putaran Faucet Biasa (View Ad -> tunggu timer -> klaim).
+        -> ("done", record) | ("skipped", alasan) | ("failed", alasan)
+           | ("blocked", alasan)."""
+        now = time.time()
+        if (self.last_faucet_attempt is not None
+                and now - self.last_faucet_attempt < FAUCET_MIN_INTERVAL_S):
+            return ("skipped", "Faucet: baru dicoba, tunggu jeda 60 detik.")
+        self.emit("Faucet: baca info Watch videos...")
+        info = self.client.fetch_faucet_info()
+        if info is None:
+            return ("failed", "Faucet: info tidak terbaca dari dashboard.")
+        self.last_faucet_attempt = time.time()
+        ad_url = info.get("ad_url")
+        if not ad_url:
+            return ("blocked", "Faucet: link View Ad tidak ditemukan.")
+        self.emit(f"Faucet: buka iklan, tunggu timer "
+                  f"{info['timer_seconds']} detik...")
+        if not self.client.visit_ad_url(ad_url):
+            return ("failed", "Faucet: gagal buka iklan.")
+        # Timer + buffer 2 detik (seperti APK v2.0.4).
+        if not self._sleep_interruptible(info["timer_seconds"] + 2):
+            return ("skipped", "Faucet: dihentikan saat menunggu timer.")
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        uuid = f"faucet-{int(time.time() * 1000)}"
+        kind, value, detail = self.client.submit_faucet_claim(info)
+        if kind == "cooldown":
+            return ("skipped", f"Faucet: {(value or '')[:120]}")
+        if kind == "form_not_recognized":
+            self.emit("Faucet: form klaim tidak dikenali.")
+            return ("blocked", "Form klaim Faucet tidak dikenali.")
+        if kind == "failed":
+            return ("failed", value)
+        balance_after = self.client.fetch_balance()
+        self._set_balance(balance_after)
+        # Reward yang dilaporkan respons; kalau tidak ada, pakai reward
+        # yang tertera di halaman (0.2628 sats).
+        reported, verification = verify_task_reward(
+            value if value is not None else info.get("reward_sats"),
+            balance_before, balance_after)
+        record = self._finish_task(
+            "faucet", uuid, reported, balance_before, balance_after,
+            verification, f"faucet: {(detail or '')[:120]}",
+            None if verification == "VERIFIED"
+            else "Faucet: reward tidak terverifikasi dari saldo.")
+        self.emit(f"Faucet: klaim selesai — {verification}, "
+                  f"+{format_sats(reported)} sats.")
+        return ("done", record)
+
+    def run_extra_tasks_once(self):
+        """Jalankan ketiga task lain sekali (Wheel -> Hack -> Faucet),
+        masing-masing dilindungi try/except supaya satu task yang crash
+        tidak mematikan loop klaim. TIDAK pernah menyentuh
+        consecutive_fails (kegagalan task bukan kegagalan klaim Unlimited)
+        dan TIDAK pernah menyentuh /withdrawal. Dimatikan kalau
+        EXTRA_TASKS=0 (default nyala)."""
+        if not Config.extra_tasks:
+            return []
+        results = []
+        for task, fn in (("wheel", self.run_wheel_once),
+                         ("hack", self.run_hack_once),
+                         ("faucet", self.run_faucet_once)):
+            try:
+                outcome, payload = fn()
+            except Exception as e:
+                self.emit(f"{task.capitalize()} crash: {e}")
+                outcome, payload = "failed", f"{task.capitalize()} crash: {e}"
+            detail = (payload.get("raw_status", "") if outcome == "done"
+                      else str(payload))
+            self._set_last_extra(task, outcome, detail)
+            results.append((task, outcome, payload))
+        return results
 
     # -- loop utama -------------------------------------------------------
 
@@ -978,7 +1559,8 @@ class Engine:
         if not Config.configured():
             self._set_phase("idle")
             self.emit("Engine idle: isi SATOSHION_EMAIL dan SOLVER_API_KEY "
-                      "di Environment Variables Render, lalu restart service.")
+                      "di Environment Variables (dashboard hosting), lalu "
+                      "restart service.")
             while not self.stop_event.is_set():
                 time.sleep(60)
             return
@@ -1043,6 +1625,10 @@ class Engine:
                     self.emit(f"PAID +{format_sats(record['reported_reward'])} sats "
                               "— belum terverifikasi (saldo tidak bertambah "
                               "sesuai laporan).")
+                # v2: setelah klaim Unlimited sukses (sesi terbukti hidup),
+                # jalankan task lain sekali (Wheel -> Hack -> Faucet).
+                # Gagalnya task TIDAK menambah consecutive_fails.
+                self.run_extra_tasks_once()
                 delay = random.randint(SUCCESS_DELAY_MIN_S, SUCCESS_DELAY_MAX_S)
                 self.emit(f"Jeda {delay} detik sebelum klaim berikutnya...")
                 self.emit(f"Durasi klaim: {claim_s:.1f} dtk total.")
@@ -1103,6 +1689,9 @@ class Engine:
                 "backoff_until": self.backoff_until,
                 "last_claim": self.last_claim,
                 "recent_log": list(self.log_lines)[-15:],
+                # Task lain (v2) — dipakai widget APK: toggle + hasil terakhir.
+                "extra_tasks_enabled": Config.extra_tasks,
+                "extra_tasks": dict(self.last_extra),
             }
 
 
@@ -1133,8 +1722,25 @@ def _start_engine_once():
     ensure_engine_started()
 
 
+def _status_authorized():
+    """True kalau endpoint status boleh diakses: tanpa STATUS_TOKEN semua
+    boleh (backward compatible); kalau token diisi, request harus membawa
+    header X-Status-Token atau query ?token= yang sama. Token TIDAK
+    PERNAH ditulis ke log (bandingkan dengan hmac.compare_digest)."""
+    token = Config.status_token
+    if not token:
+        return True
+    provided = (request.headers.get("X-Status-Token")
+                or request.args.get("token"))
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, token)
+
+
 @app.route("/", methods=["GET"])
 def health():
+    if not _status_authorized():
+        return jsonify({"error": "unauthorized"}), 401
     snap = engine.snapshot()
     return jsonify({
         "service": "satoshion-autoclaim-server",
@@ -1171,7 +1777,7 @@ pre{{background:#050914;border:1px solid #1c2f52;border-radius:10px;padding:12px
 a{{color:#40c4ff}}
 </style></head><body><div class="wrap">
 <h1>CryptoRetjeh <span>Satoshion Auto-Claim</span> — Server</h1>
-<p class="sub">Render gratis &middot; refresh otomatis 30 detik &middot; kontrol: Suspend/Resume service di dashboard Render</p>
+<p class="sub">Server gratis &middot; refresh otomatis 30 detik &middot; kontrol: Suspend/Resume service di dashboard</p>
 <div class="card"><h2>STATUS ENGINE</h2>
 <p><span class="pill {phase_class}">{status}</span></p>
 <p style="margin-top:10px">Saldo: <span class="big">{balance} <small>SATS</small></span></p>
@@ -1186,8 +1792,9 @@ a{{color:#40c4ff}}
 <div class="stat"><div class="v">{backoff}</div><div class="k">Backoff (siklus)</div></div>
 </div>
 <div class="card"><h2>KLAIM TERAKHIR</h2>{last_claim_html}</div>
+<div class="card"><h2>TASK LAIN (WHEEL / HACK / FAUCET)</h2>{extra_tasks_html}</div>
 <div class="card"><h2>LOG TERAKHIR</h2><pre>{log_html}</pre></div>
-<p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier Render tidur setelah 15 menit tanpa traffic: pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
+<p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier tidur kalau idle (Render 15 menit tanpa traffic masuk; Railway 5–10 menit tanpa traffic keluar): pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
 </div></body></html>"""
 
 
@@ -1198,6 +1805,10 @@ def _esc(text):
 
 @app.route("/status", methods=["GET"])
 def status_page():
+    if not _status_authorized():
+        return ("<h1>401 Unauthorized</h1>"
+                "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
+                401, {"Content-Type": "text/html; charset=utf-8"})
     snap = engine.snapshot()
     phase = snap["status"]
     phase_class = phase if phase in ("running", "waiting", "backoff", "idle", "login") else "idle"
@@ -1207,6 +1818,7 @@ def status_page():
         vcls = "ok" if v == "VERIFIED" else ("warn" if v in ("UNVERIFIED", "ZERO_REWARD") else "bad")
         last_claim_html = (
             f"<table><tr><th>Waktu</th><td>{_esc(last.get('time', '-'))}</td></tr>"
+            f"<tr><th>Task</th><td>{_esc(last.get('task', 'unlimited'))}</td></tr>"
             f"<tr><th>Reward laporan</th><td>{format_sats(last.get('reported_reward'))} SATS</td></tr>"
             f"<tr><th>Verifikasi</th><td class=\"{vcls}\">{_esc(v)}</td></tr>"
             f"<tr><th>Status mentah</th><td>{_esc(last.get('raw_status', '-'))}</td></tr>"
@@ -1216,6 +1828,25 @@ def status_page():
     else:
         last_claim_html = "<p class=\"note\">Belum ada klaim.</p>"
         last_time = "-"
+    extra = snap.get("extra_tasks") or {}
+    if snap.get("extra_tasks_enabled"):
+        rows = ""
+        for tid, label in (("wheel", "Fortune Wheel"),
+                           ("hack", "Hack Blockchain"),
+                           ("faucet", "Faucet Biasa")):
+            info = extra.get(tid)
+            if info:
+                rows += (f"<tr><th>{label}</th><td>{_esc(info['outcome'].upper())}</td>"
+                         f"<td>{_esc(info['detail'])}</td><td>{_esc(info['time'])}</td></tr>")
+            else:
+                rows += (f"<tr><th>{label}</th><td>—</td>"
+                         f"<td>Belum jalan</td><td>—</td></tr>")
+        extra_tasks_html = ("<table><tr><th>Task</th><th>Status</th>"
+                            "<th>Detail</th><th>Waktu</th></tr>"
+                            f"{rows}</table>")
+    else:
+        extra_tasks_html = ("<p class=\"note\">Task lain dimatikan "
+                            "(EXTRA_TASKS=0).</p>")
     html = STATUS_HTML.format(
         phase_class=phase_class,
         status=_esc(phase.upper()),
@@ -1231,6 +1862,7 @@ def status_page():
         consec=snap["consecutive_fails"],
         backoff=snap["backoff_cycle"],
         last_claim_html=last_claim_html,
+        extra_tasks_html=extra_tasks_html,
         log_html=_esc("\n".join(snap["recent_log"]) or "(log kosong)"),
     )
     return html, 200, {"Content-Type": "text/html; charset=utf-8"}
