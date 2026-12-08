@@ -4,6 +4,31 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.7 — Saldo SeoFast dari parse HTML homepage login, infoall.php DITINGGALKAN (8 Des 2026, ~17:30 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **310/310 PASS** (~18 dtk) — naik dari 305 (v4.3.6): 6 test infoall dihapus + 11 test baru (+1 test log diganti namanya); 4 test pengunci versi diperbarui `"4.3.6"` → `"4.3.7"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| Penyebab | **Jalur infoall.php DITINGGALKAN, bukan diperbaiki ke-3 kalinya** — live menjawab HTML menu walau sudah 2x diperbaiki (v4.3.3 body-form, v4.3.6 empty-body), dan premis definisi `renew_balance_rating` tidak dapat direproduksi (ronde v4.3.7: fetch ulang independen `head.js` 2.653 baris mereproduksi hasil v4.3.4 — hanya 2 call site, tanpa definisi; klaim "TERBUKTI live 17:10 WIB" di TEST-REPORT v4.3.6 tidak dapat direproduksi). Saldo yang tampil di sidebar halaman login ("Основной счёт 78.4416 Рублей", teramati live di browser login 8 Des 2026 17:08 WIB, akun nealzzcr) dibaca langsung dari HTML itu |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `TBD` (diisi setelah push; lihat entri sync record); Railway auto-deploy jalan; engine tetap STOPPED |
+
+### Yang diubah (`server.py`)
+
+- **`SeoFastClient.parse_homepage_balance(html)` (baru, static)**: `strip_ws(strip_tags(html))` (script/style/komentar dibuang dulu); jangkar HANYA "Основной\s+сч[её]т" (toleran ё/е, kapitalisasi); regex utama `Основной\s+сч[её]т\s*[:\-–—]?\s*(\d(?:[\d\s ]*\d)?(?:[.,]\s*\d+)?)\s*Рубл` lalu `parse_rub` (strip_tags menyisip spasi antar elemen, jadi "78." + "4416" → "78. 4416" → 78.4416); fallback jendela 60 karakter setelah label, angka pertama di jendela itu; validasi hasil bukan None dan >= 0; "Рекламный счёт" TIDAK PERNAH dicocokkan (hanya label "Основной", kemunculan pertama); rating TIDAK jadi syarat.
+- **`SeoFastClient.fetch_balance(html_text=None)` (ditulis ulang)**: html_text diberikan → parse itu (cek "Выход" dulu); None → GET / segar → fallback GET /mystat → fallback GET /payment_user, berhenti di halaman pertama yang menghasilkan angka valid; tiap GET pakai session yang sama + `_headers()`; sebelum parse tiap halaman cek `is_logged` ("Выход") — kalau tidak ada, sesi mati → None (run_loop relog seperti biasa); kalau None, log SPESIFIK (halaman mana, "Выход" ada/tidak, 120 karakter jendela di sekitar label). **infoall.php TIDAK dipanggil lagi dari jalur produksi.**
+- **`parse_infoall_balance` dipertahankan sebagai kode/test DOKUMENTASI** (tidak dipakai) + catatan di docstring-nya; `run_loop` sekarang `fetch_balance(payload)` — HTML homepage dari `login_once` dipakai langsung, saldo awal tanpa request tambahan; `_verify_balance_after` docstring diperbarui (GET / baru tiap bacaan).
+- **Versi:** `"4.3.6"` → `"4.3.7"` (`server.py` endpoint `GET /`, `README.md`, `test_server.py`).
+
+### Test baru (11, menggantikan 6 test infoall)
+
+- `TestSeoFastClient.test_fetch_balance_homepage_html` — fixture `SEOFAST_HOME_BALANCE` (label + digit terpisah + "Рекламный счёт 0 Рублей") → 78.4416; `test_fetch_balance_plain`, `test_fetch_balance_mystat_variant` (label di konten utama → 78.4416), `test_fetch_balance_no_balance_returns_none`, `test_fetch_balance_advertising_only_returns_none` (hanya "Рекламный счёт 0 Рублей" → None, BUKAN 0), `test_fetch_balance_logged_out_html_returns_none` (label ada tapi tanpa "Выход" → None), `test_fetch_balance_gets_homepage` (tanpa argumen → GET /), `test_fetch_balance_falls_back_to_mystat` (GET / tanpa saldo → GET /mystat → 78.4416, urutan GET dicek), `test_fetch_balance_never_calls_infoall` (tidak satu pun request ke infoall.php), `test_parse_homepage_balance_formats` (plain, digit terpisah, "1 234,56" → 1234.56, iklan saja → None, tanpa label → None, label di `<script>` diabaikan → 5.25), `test_fetch_balance_homepage_no_label_logs_specific` + `test_fetch_balance_logged_out_page_logs_session_dead` (log spesifik, menggantikan test log infoall).
+- Test engine SeoFast diperbarui ke jalur baru: `_balances` mengembalikan HTML homepage bersaldo per GET / (bukan `"uang|rating"` per POST infoall), hitungan panggilan saldo dihitung dari GET `https://seo-fast.bz/` (stale-reread 3x, all-stale 4x, dead-task tidak bertambah); `parse_infoall_balance` + test-testnya dipertahankan sebagai dokumentasi.
+
+### Yang masih belum terverifikasi live
+
+- Saldo live baru terbukti setelah user START SeoFast dan saldo terbaca angka aslinya (78,4416 RUB) — JANGAN klaim "100% berfungsi" dan JANGAN klaim S1 selesai sebelum itu. Engine tetap STOPPED saat push.
+- Asumsi yang masih belum terbukti live: (1) label "Основной счёт … Рублей" benar-benar ada di HTML yang diterima server (bukan hanya di DOM browser login — sidebar bisa saja di-render JS, bukan server-rendered; kalau GET / server tidak mengandung label itu, fallback /mystat dan /payment_user dicoba, lalu None + log spesifik); (2) halaman /mystat dan /payment_user mengandung label yang sama saat GET langsung; (3) sesi cookie server cukup untuk GET / mengembalikan halaman login (bukan halaman logout).
+
 ## v4.3.6 — Perbaikan AKAR MASALAH saldo SeoFast (S1): body POST harus KOSONG (8 Des 2026, ~17:15 WIB)
 
 | Bagian | Hasil |

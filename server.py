@@ -58,8 +58,9 @@ Python yang jalan di Render free tier:
     X-App-Token): login POST ajax/ajax_login.php {sf: l_entrance
     (token per-halaman, dibaca dari /login — JANGAN hardcode),
     logusername, logpassword, ...} -> sukses kalau respons '0';
-    saldo POST infoall.php?echo_info_us=ok -> "uang|rating" (RUB
-    desimal); Surfing start POST /site_surfing/ajax/
+    saldo dibaca dari parse HTML halaman login ("Основной счёт …
+    Рублей" di sidebar, v4.3.7 — infoall.php DITINGGALKAN: live
+    menjawab HTML menu walau sudah 2x diperbaiki, v4.3.3 & v4.3.6);
     ajax_surfing_all.php {sf: viewing_surfing, id} -> GET URL
     advertiser -> tunggu timer 10-60 detik -> verifikasi delta saldo
     (test_pay DICOMMENT-OUT di frontend — kredit kemungkinan
@@ -189,7 +190,8 @@ KRONAZ_CRANE_ACCESS_REQUIRED_DEFAULT = 3  # frontend: aktivasi kran
 # JALUR DESKTOP (js publik: login.js, head.js, work_jump_youtube.js)
 # — JANGAN pakai /webapp/ (403 "hanya dari aplikasi", butuh
 # X-App-Token yang cara hitungnya tidak ada di strings APK).
-# Saldo RUB desimal ("uang|rating" dari infoall.php). Timer surfing
+# Saldo RUB desimal (parse HTML homepage "Основной счёт", v4.3.7;
+# infoall.php DITINGGALKAN). Timer surfing
 # publik 10-60 detik (REPORT.md /tmp/seofast-inv).
 SEOFAST_HOST = "https://seo-fast.bz"
 # UA desktop (situs desktop; UA Android TIDAK dipakai di sini).
@@ -1940,6 +1942,11 @@ class SeoFastClient:
     @staticmethod
     def parse_infoall_balance(raw):
         """Parser respons infoall.php -> (nilai_RUB_atau_None, alasan).
+        DOKUMENTASI SAJA sejak v4.3.7: TIDAK dipakai jalur produksi
+        (fetch_balance baca saldo dari parse HTML homepage) —
+        dipertahankan supaya riwayat format "uang|rating" yang
+        pernah diklaim terverifikasi tetap terdokumentasi + testnya
+        tetap jalan sebagai dokumentasi.
         Format yang DIHARAPKAN: "uang|rating" (angka pertama = saldo
         RUB, dipisah "|"). Format ini TERVERIFIKASI dari frontend
         publik: renew_balance_rating DIDEFINISIKAN di /js/head.js
@@ -1969,44 +1976,103 @@ class SeoFastClient:
             return (None, "unknown_format")
         return (value, "ok")
 
-    def fetch_balance(self):
-        """POST infoall.php?echo_info_us=ok -> "uang|rating" (format
-        TERVERIFIKASI dari renew_balance_rating di /js/head.js, live
-        8 Des 2026 17:10 WIB — lihat parse_infoall_balance).
-        Bentuk request PERSIS frontend: parameter echo_info_us=ok
-        HANYA di query string, body KOSONG (data=b"", Content-Length
-        0), header jQuery $.post (X-Requested-With, Referer, cookie
-        sesi, Accept */*). v4.3.3 mengirim param JUGA di BODY form
-        (data={"echo_info_us": "ok"}) — bentuk itu SALAH dan live
-        dijawab HTML menu; v4.3.6 menghapus body. GET mengembalikan
-        halaman kosong — HARUS POST. Respons HTML / format tak
-        dikenal -> None + log SPESIFIK (bukan "tidak terbaca"
-        generik). -> RUB desimal, atau None kalau tidak terbaca."""
-        try:
-            headers = self._ajax_headers(f"{SEOFAST_HOST}/")
-            headers["Accept"] = "*/*"  # jQuery $.post, bukan JSON
-            r = self.session.post(
-                f"{SEOFAST_HOST}/infoall.php?echo_info_us=ok",
-                data=b"",
-                headers=headers,
-                timeout=25)
-        except requests.RequestException:
+    @staticmethod
+    def parse_homepage_balance(html):
+        """Saldo RUB dari HTML halaman login (server-rendered) ->
+        float, atau None kalau tidak terbaca.
+
+        v4.3.7 — infoall.php DITINGGALKAN: live menjawab HTML menu
+        walau sudah 2x diperbaiki (v4.3.3 body-form, v4.3.6
+        empty-body), dan premis definisi renew_balance_rating
+        tidak dapat direproduksi (ronde v4.3.7). Saldo yang tampil
+        di sidebar halaman login ("Основной счёт 78.4416 Рублей",
+        teramati live di browser login 8 Des 2026 17:08 WIB)
+        dibaca langsung dari HTML itu.
+        Aturan: strip script/style/komentar + tag (strip_tags
+        mengganti tiap tag dengan satu spasi, jadi "78." + "4416"
+        di elemen terpisah menjadi "78. 4416" — parse_rub
+        menghapus spasi sebelum konversi); jangkar HANYA pada
+        "Основной счёт" (toleran ё/е, kapitalisasi) — JANGAN
+        pernah cocokkan "Рекламный счёт" (akun iklan, 0 RUB);
+        kemunculan pertama bila label muncul >1x; hasil
+        parse_rub harus bukan None dan >= 0; angka blok "total
+        earned/withdrawn" TIDAK pernah diambil (bukan label ini).
+        Rating TIDAK jadi syarat — saldo jalan tanpa rating."""
+        text = strip_ws(strip_tags(html))
+        if not text:
             return None
-        if not (200 <= r.status_code < 300):
+        label = re.search(r"Основной\s+сч[её]т", text, re.I)
+        if not label:
             return None
-        raw = (r.text or "").strip()
-        value, reason = self.parse_infoall_balance(raw)
-        if reason == "html":
-            self.emit("Saldo infoall.php tidak terbaca: respons berupa "
-                      "HTML (menu) — server tidak mengenali permintaan "
-                      "infoall.php / sesi mati, bukan format uang|rating.")
-        elif reason == "unknown_format":
-            self.emit("Saldo infoall.php tidak terbaca: format tidak "
-                      f"dikenali: {raw[:120]}")
-        elif value is not None:
-            self.emit(f"Saldo mentah infoall.php: {raw[:120]} -> "
-                      f"{value} RUB")
-        return value
+        number = r"\d(?:[\d\s\u00a0]*\d)?(?:[.,]\s*\d+)?"
+        m = re.search(
+            r"Основной\s+сч[её]т\s*[:\-–—]?\s*"
+            f"({number})\\s*Рубл",
+            text, re.I)
+        if m:
+            value = parse_rub(m.group(1))
+            if value is not None and value >= 0:
+                return value
+        window = text[label.end():label.end() + 60]
+        m2 = re.search(number, window)
+        if m2:
+            value = parse_rub(m2.group(0))
+            if value is not None and value >= 0:
+                return value
+        return None
+
+    def fetch_balance(self, html_text=None):
+        """Saldo RUB dari parse HTML halaman login, atau None.
+        v4.3.7 — JANGAN pakai infoall.php lagi (lihat
+        parse_homepage_balance). Kalau html_text diberikan, parse
+        itu; kalau None, GET / segar -> fallback GET /mystat ->
+        fallback GET /payment_user; berhenti di halaman pertama
+        yang menghasilkan angka valid. Tiap GET pakai session yang
+        sama + _headers(). Sebelum parse tiap halaman, cek
+        is_logged ("Выход"): kalau tidak ada, sesi mati -> None
+        (run_loop relog seperti biasa). Rating TIDAK jadi syarat.
+        Kalau None, log SPESIFIK (halaman mana, apakah "Выход"
+        ada, 120 karakter pertama jendela di sekitar label) —
+        jangan menebak angka dari tempat lain."""
+        if html_text is not None:
+            if not self.is_logged(html_text):
+                self.emit("Saldo SeoFast tidak terbaca: HTML yang "
+                          "diberikan bukan halaman login (tidak ada "
+                          "'Выход' — sesi mati).")
+                return None
+            value = self.parse_homepage_balance(html_text)
+            if value is None:
+                self.emit("Saldo SeoFast tidak terbaca: label "
+                          "'Основной счёт' tidak ditemukan / tidak "
+                          "ada angka valid di HTML yang diberikan.")
+            return value
+        for path in ("/", "/mystat", "/payment_user"):
+            try:
+                r = self.session.get(f"{SEOFAST_HOST}{path}",
+                                     headers=self._headers(), timeout=25)
+            except requests.RequestException:
+                continue
+            if not (200 <= r.status_code < 300):
+                continue
+            page = r.text or ""
+            if not self.is_logged(page):
+                self.emit(f"Saldo SeoFast tidak terbaca: {path} tanpa "
+                          "'Выход' — sesi mati.")
+                return None
+            value = self.parse_homepage_balance(page)
+            if value is not None:
+                return value
+            text = strip_ws(strip_tags(page))
+            m = re.search(r"Основной\s+сч[её]т", text, re.I)
+            if m:
+                window = text[max(0, m.start() - 20):m.end() + 120]
+                self.emit(f"Saldo SeoFast tidak terbaca di {path}: "
+                          f"'Выход' ada, jendela label: {window[:120]!r}")
+            else:
+                self.emit(f"Saldo SeoFast tidak terbaca di {path}: "
+                          "'Выход' ada, label 'Основной счёт' tidak "
+                          f"ditemukan; awal halaman: {text[:120]!r}")
+        return None
 
     # -- daftar tugas (halaman kerja, server-rendered) ------------------
     # Halaman: /work_surfing (berisi baris Surfing DAN Transitions —
@@ -6633,8 +6699,8 @@ class SeoFastEngine:
 
     def _verify_balance_after(self, balance_before, reported):
         """Saldo sesudah task + baca-ulang kalau bacaan pertama basi
-        (lihat reread_balance_after). POST infoall.php baru tiap
-        bacaan. -> balance_after (atau None)."""
+        (lihat reread_balance_after). GET / baru tiap
+        bacaan (v4.3.7 — bukan lagi POST infoall.php). -> balance_after (atau None)."""
         balance_after, rereads = reread_balance_after(
             self.client.fetch_balance, balance_before, reported,
             self._sleep_interruptible)
@@ -7159,13 +7225,13 @@ class SeoFastEngine:
                     self.consecutive_fails = 0
                     logged_in = True
                     self._set_phase("running")
-                    bal = self.client.fetch_balance()
+                    bal = self.client.fetch_balance(payload)
                     self._set_balance(bal)
                     if bal is not None:
                         self.emit(f"Saldo SeoFast saat ini: {bal} RUB")
                     else:
                         self.emit("Saldo SeoFast tidak terbaca setelah "
-                                  "login (infoall.php) — klaim tetap "
+                                  "login (parse HTML homepage) — klaim tetap "
                                   "jalan tapi TIDAK BISA terverifikasi "
                                   "(UNVERIFIED) sampai saldo terbaca.")
 
@@ -7371,7 +7437,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.6",
+        "version": "4.3.7",
         **snap,
     })
 

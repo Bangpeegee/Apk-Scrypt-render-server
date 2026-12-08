@@ -498,7 +498,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.6")
+        self.assertEqual(data["version"], "4.3.7")
 
 
 class TestHealth(unittest.TestCase):
@@ -2223,7 +2223,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.6")
+        self.assertEqual(data["version"], "4.3.7")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3948,7 +3948,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.6")
+        self.assertEqual(data["version"], "4.3.7")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -4281,6 +4281,15 @@ SEOFAST_LOGIN_PAGE_CAPTCHA = (
 
 SEOFAST_HOME_LOGGED_IN = "<html><body><a onclick=\"exit_us(1)\">Выход</a></body></html>"
 SEOFAST_HOME_LOGGED_OUT = "<html><body><a href='/login'>Вход</a></body></html>"
+# v4.3.7: homepage login dengan saldo di sidebar — label "Основной
+# счёт" + digit terpisah di elemen ("78." dan "4416") + akun iklan
+# "Рекламный счёт 0 Рублей" (saldo live nealzzcr, teramati di
+# browser login 8 Des 2026 17:08 WIB).
+SEOFAST_HOME_BALANCE = (
+    "<html><body><a onclick=\"exit_us(1)\">Выход</a>"
+    "<div>Вывести средства</div><div>Основной счёт</div>"
+    "<div><span>78.</span><span>4416</span> Рублей</div>"
+    "<div>Рекламный счёт 0 Рублей</div></body></html>")
 
 SEOFAST_SURFING_ROWS = (
     "<table>"
@@ -4522,72 +4531,131 @@ class TestSeoFastClient(unittest.TestCase):
         self.assertEqual(kind, "ok")
         self.assertEqual(calls["login_posts"], 0)
 
-    def test_fetch_balance(self):
-        def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse("10.50|1234")
-            return FakeResponse("not found", 404)
-
-        client = self._client(handler)
-        self.assertEqual(client.fetch_balance(), 10.50)
-
-    def test_fetch_balance_unreadable(self):
-        def handler(method, url, **kwargs):
-            return FakeResponse("")
-
-        client = self._client(handler)
-        self.assertIsNone(client.fetch_balance())
-
-    def test_fetch_balance_sends_empty_body_like_frontend(self):
-        """v4.3.6: PERSIS renew_balance_rating di /js/head.js —
-        $.post('infoall.php?echo_info_us=ok', ...) tanpa data: param
-        HANYA di query string, body KOSONG (Content-Length 0), Accept
-        */*. v4.3.3 mengirim data={"echo_info_us": "ok"} di body —
-        bentuk itu SALAH dan live dijawab HTML menu."""
-        seen = {}
-
-        def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                seen["data"] = kwargs.get("data")
-                seen["headers"] = kwargs.get("headers") or {}
-                return FakeResponse("10.50|1234")
-            return FakeResponse("not found", 404)
-
-        client = self._client(handler)
-        self.assertEqual(client.fetch_balance(), 10.50)
-        # Body kosong: b"" (bukan dict form, bukan None).
-        self.assertEqual(seen.get("data"), b"")
-        self.assertEqual(seen["headers"].get("Accept"), "*/*")
+    def test_fetch_balance_homepage_html(self):
+        """v4.3.7: saldo dari parse HTML homepage login — label
+        "Основной счёт" + digit terpisah di elemen ("78." dan
+        "4416") + "Рекламный счёт 0 Рублей" di sebelahnya -> 78.4416
+        (bukan 0)."""
+        client = self._client(lambda m, u, **k: FakeResponse("x"))
         self.assertEqual(
-            seen["headers"].get("X-Requested-With"), "XMLHttpRequest")
+            client.fetch_balance(SEOFAST_HOME_BALANCE), 78.4416)
 
-    def test_fetch_balance_live_saldo_format(self):
-        """v4.3.6: respons live "78.4416|2196" (saldo akun utama
-        nealzzcr, teramati di browser login 8 Des 2026 17:10 WIB)
-        -> 78.4416 RUB."""
+    def test_fetch_balance_plain(self):
+        client = self._client(lambda m, u, **k: FakeResponse("x"))
+        self.assertEqual(client.fetch_balance(
+            "<html><body><a>Выход</a>"
+            "Основной счёт 78.4416 Рублей</body></html>"), 78.4416)
+
+    def test_fetch_balance_mystat_variant(self):
+        """v4.3.7: varian /mystat — label yang sama di konten utama
+        -> 78.4416."""
+        client = self._client(lambda m, u, **k: FakeResponse("x"))
+        self.assertEqual(client.fetch_balance(
+            "<html><body><a>Выход</a><h1>Основной счёт 78.4416 "
+            "Рублей</h1></body></html>"), 78.4416)
+
+    def test_fetch_balance_no_balance_returns_none(self):
+        client = self._client(lambda m, u, **k: FakeResponse("x"))
+        self.assertIsNone(client.fetch_balance(
+            "<html><body><a>Выход</a><div>Главная</div></body></html>"))
+
+    def test_fetch_balance_advertising_only_returns_none(self):
+        """v4.3.7: HANYA "Рекламный счёт 0 Рублей" (tanpa
+        "Основной") -> None, BUKAN 0."""
+        client = self._client(lambda m, u, **k: FakeResponse("x"))
+        self.assertIsNone(client.fetch_balance(
+            "<html><body><a>Выход</a>"
+            "Рекламный счёт 0 Рублей</body></html>"))
+
+    def test_fetch_balance_logged_out_html_returns_none(self):
+        """v4.3.7: HTML berisi label saldo tapi TANPA "Выход"
+        (sesi mati) -> None, jangan parse angka halaman logout."""
+        client = self._client(lambda m, u, **k: FakeResponse("x"))
+        self.assertIsNone(client.fetch_balance(
+            "<html><body>Основной счёт 78.4416 Рублей</body></html>"))
+
+    def test_fetch_balance_gets_homepage(self):
+        """v4.3.7: tanpa argumen -> GET / segar, parse HTML-nya."""
         def handler(method, url, **kwargs):
-            return FakeResponse("78.4416|2196")
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(SEOFAST_HOME_BALANCE)
+            return FakeResponse("not found", 404)
 
         client = self._client(handler)
         self.assertEqual(client.fetch_balance(), 78.4416)
 
-    def test_fetch_balance_html_menu_returns_none(self):
-        """v4.3.6: respons HTML menu (server tidak mengenali
-        permintaan / sesi mati) -> None, bukan angka tebakan."""
+    def test_fetch_balance_falls_back_to_mystat(self):
+        """v4.3.7: GET / login tapi tanpa saldo -> fallback GET
+        /mystat -> 78.4416; berhenti di halaman pertama yang
+        menghasilkan angka valid."""
+        seen = []
+
         def handler(method, url, **kwargs):
-            return FakeResponse(
-                "<ul class='menu_line_bot'><li>Главная</li></ul>")
+            seen.append(url)
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(SEOFAST_HOME_LOGGED_IN)
+            if url == "https://seo-fast.bz/mystat":
+                return FakeResponse(
+                    "<html><body><a>Выход</a>Основной счёт "
+                    "78.4416 Рублей</body></html>")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        self.assertEqual(client.fetch_balance(), 78.4416)
+        self.assertEqual(seen, ["https://seo-fast.bz/",
+                                "https://seo-fast.bz/mystat"])
+
+    def test_fetch_balance_never_calls_infoall(self):
+        """v4.3.7: infoall.php KELUAR dari jalur fetch_balance —
+        tidak satu pun request ke infoall.php, walau saldo gagal."""
+        seen = []
+
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(SEOFAST_HOME_LOGGED_IN)
+            return FakeResponse("not found", 404)
 
         client = self._client(handler)
         self.assertIsNone(client.fetch_balance())
+        self.assertFalse(any("infoall.php" in u for u in seen), seen)
 
-    def test_fetch_balance_empty_response_returns_none(self):
-        """v4.3.6: respons kosong -> None."""
+    def test_parse_homepage_balance_formats(self):
+        parse = SeoFastClient.parse_homepage_balance
+        self.assertEqual(parse(
+            "<html><body>Выход Основной счёт 78.4416 Рублей"
+            "</body></html>"), 78.4416)
+        # Digit terpisah ("78." + "4416") -> strip_tags sisip spasi.
+        self.assertEqual(parse(
+            "<html><body>Выход Основной счёт <span>78.</span>"
+            "<span>4416</span> Рублей</body></html>"), 78.4416)
+        self.assertEqual(parse(
+            "<html><body>Выход Основной счёт 1 234,56 Рублей"
+            "</body></html>"), 1234.56)
+        self.assertIsNone(parse(
+            "<html><body>Выход Рекламный счёт 0 Рублей</body></html>"))
+        self.assertIsNone(parse(
+            "<html><body>Выход <div>Главная</div></body></html>"))
+        # Label di dalam <script> TIDAK dihitung (sudah dibuang).
+        self.assertEqual(parse(
+            "<html><head><script>var x='Основной счёт 999 Рублей';"
+            "</script></head><body>Выход Основной счёт 5.25 Рублей"
+            "</body></html>"), 5.25)
+
+    def test_fetch_balance_homepage_no_label_logs_specific(self):
+        """v4.3.7: GET / login tapi tanpa label saldo -> None + log
+        spesifik (halaman mana, "Выход" ada, label tidak ditemukan)
+        — bukan "tidak terbaca" generik."""
+        seen = []
+
         def handler(method, url, **kwargs):
-            return FakeResponse("")
+            return FakeResponse(SEOFAST_HOME_LOGGED_IN)
 
-        client = self._client(handler)
+        client = SeoFastClient(seen.append,
+                               session=FakeSession(handler))
         self.assertIsNone(client.fetch_balance())
+        self.assertTrue(any("/" in m and "Выход" in m and "label" in m
+                            for m in seen), seen)
 
     def test_parse_infoall_balance_formats(self):
         self.assertEqual(SeoFastClient.parse_infoall_balance("10.50|1234"),
@@ -4604,10 +4672,10 @@ class TestSeoFastClient(unittest.TestCase):
         self.assertEqual(SeoFastClient.parse_infoall_balance("abc"),
                          (None, "unknown_format"))
 
-    def test_fetch_balance_html_menu_returns_none_with_specific_log(self):
-        """Kasus live 8 Des 2026 16:10 WIB: infoall.php menjawab HTML
-        menu (<ul class='menu_line_bot'>) — jangan crash, jangan
-        tebak angka, laporkan spesifik (HTML/menu, bukan generik)."""
+    def test_fetch_balance_logged_out_page_logs_session_dead(self):
+        """v4.3.7: GET / mengembalikan HTML menu TANPA "Выход"
+        (sesi mati) -> None + log spesifik sesi mati (bukan
+        "tidak terbaca" generik)."""
         seen = []
 
         def handler(method, url, **kwargs):
@@ -4617,8 +4685,8 @@ class TestSeoFastClient(unittest.TestCase):
         client = SeoFastClient(seen.append,
                                session=FakeSession(handler))
         self.assertIsNone(client.fetch_balance())
-        self.assertTrue(any("HTML" in m and "menu" in m for m in seen),
-                        seen)
+        self.assertTrue(any("Выход" in m and "sesi mati" in m
+                            for m in seen), seen)
         self.assertFalse(any("tidak terbaca: format" in m for m in seen))
 
     def test_parse_infoall_balance_html_menu(self):
@@ -4771,14 +4839,21 @@ class _SeoFastEngineCase(unittest.TestCase):
         eng._sleep_interruptible = lambda s: True
         return eng
 
+    @staticmethod
+    def _home_balance_html(value):
+        """Homepage login dengan saldo `value` RUB (v4.3.7)."""
+        return ("<html><body><a>Выход</a>Основной счёт "
+                f"{value} Рублей</body></html>")
+
     def _balances(self, values):
-        """Handler infoall.php yang mengembalikan saldo berurutan."""
+        """Handler GET / yang mengembalikan saldo berurutan (v4.3.7:
+        tiap bacaan saldo = 1 GET / segar, parse HTML homepage)."""
         state = {"i": 0}
 
         def balance():
             value = values[min(state["i"], len(values) - 1)]
             state["i"] += 1
-            return FakeResponse(f"{value}|0")
+            return FakeResponse(self._home_balance_html(value))
 
         return balance
 
@@ -4786,7 +4861,7 @@ class _SeoFastEngineCase(unittest.TestCase):
                        mails_rows=SEOFAST_MAILS_ROWS,
                        youtube_rows=SEOFAST_YOUTUBE_ROWS):
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+            if url == "https://seo-fast.bz/":
                 return balance()
             if url == "https://seo-fast.bz/work_surfing":
                 return FakeResponse(surfing_rows)
@@ -4850,8 +4925,8 @@ class TestSeoFastSurfing(_SeoFastEngineCase):
         self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
 
     def test_surf_stale_first_balance_reread_verified(self):
-        # v4.3.1: bacaan infoall.php pertama sesudah view basi
-        # (tetap 10.50) — engine membaca ulang dari POST baru, bacaan
+        # v4.3.1: bacaan GET / pertama sesudah view basi
+        # (tetap 10.50) — engine membaca ulang dari GET / baru, bacaan
         # segar 10.53 menunjukkan delta 0.03 -> VERIFIED.
         balance = self._balances((10.50, 10.50, 10.53))
         eng = self._engine(self._lists_handler(balance))
@@ -4861,9 +4936,9 @@ class TestSeoFastSurfing(_SeoFastEngineCase):
         self.assertEqual((outcome, n), ("ok", 1))
         self.assertEqual(eng.total_verified_claims, 1)
         self.assertAlmostEqual(eng.total_verified_rub, 0.03)
-        infoall_calls = [c for c in eng.client.session.calls
-                         if "infoall.php" in c[1]]
-        self.assertEqual(len(infoall_calls), 3)  # sebelum + 2x sesudah
+        home_calls = [c for c in eng.client.session.calls
+                         if c[1] == "https://seo-fast.bz/"]
+        self.assertEqual(len(home_calls), 3)  # sebelum + 2x sesudah
 
     def test_surf_all_balance_reads_stale_stays_unverified(self):
         # v4.3.1: semua bacaan tetap 10.50 (1 sebelum + 1 sesudah + 2
@@ -4875,9 +4950,9 @@ class TestSeoFastSurfing(_SeoFastEngineCase):
         self.assertEqual(outcome, "failed")
         self.assertEqual(eng.total_verified_claims, 0)
         self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
-        infoall_calls = [c for c in eng.client.session.calls
-                         if "infoall.php" in c[1]]
-        self.assertEqual(len(infoall_calls), 4)
+        home_calls = [c for c in eng.client.session.calls
+                         if c[1] == "https://seo-fast.bz/"]
+        self.assertEqual(len(home_calls), 4)
 
     def test_surf_empty_list(self):
         eng = self._engine(self._lists_handler(
@@ -4891,8 +4966,8 @@ class TestSeoFastSurfing(_SeoFastEngineCase):
 
     def test_surf_captcha_blocks(self):
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse("10.50|0")
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(self._home_balance_html(10.50))
             if url == "https://seo-fast.bz/work_surfing":
                 return FakeResponse(SEOFAST_SURFING_ROWS)
             if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
@@ -4911,13 +4986,16 @@ class TestSeoFastDeadTasks(_SeoFastEngineCase):
     {success:false}, mis. Surfing #335388) -> task MATI, dilewati
     di siklus berikut; semua-mati -> ("empty", 0), bukan "failed"."""
 
-    def _rejected_handler(self, balance="10.50|0"):
-        """infoall.php -> saldo; start Surfing -> penolakan live
-        #335388; URL lain 404."""
+    def _rejected_handler(self, balance=None):
+        """GET / (HTML homepage bersaldo) -> saldo; start Surfing -> penolakan live
+        #335388; URL lain 404. `balance`: HTML homepage (default:
+        saldo 10.50 RUB) — test_session_alive_but_balance_html
+        mengoper HTML menu tanpa saldo."""
 
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse(balance)
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(
+                    balance or self._home_balance_html(10.50))
             if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
                 return FakeResponse(json.dumps(
                     {"success": False, "error": True,
@@ -4940,14 +5018,14 @@ class TestSeoFastDeadTasks(_SeoFastEngineCase):
         self.assertEqual((outcome, n), ("empty", 0))
         self.assertIn("surfing:335388", eng.dead_tasks)
         self.assertEqual(len(self._start_calls(eng)), 1)
-        infoall_1 = [c for c in eng.client.session.calls
-                     if "infoall.php" in c[1]]
+        home_1 = [c for c in eng.client.session.calls
+                     if c[1] == "https://seo-fast.bz/"]
         outcome, n = eng.run_surfing_once(lists)
         self.assertEqual((outcome, n), ("empty", 0))
         self.assertEqual(len(self._start_calls(eng)), 1)
-        infoall_2 = [c for c in eng.client.session.calls
-                     if "infoall.php" in c[1]]
-        self.assertEqual(len(infoall_2), len(infoall_1))
+        home_2 = [c for c in eng.client.session.calls
+                     if c[1] == "https://seo-fast.bz/"]
+        self.assertEqual(len(home_2), len(home_1))
         self.assertIn("semua task ditolak server",
                       eng.last_tasks["surfing"]["detail"])
 
@@ -4997,7 +5075,7 @@ class TestSeoFastDeadTasks(_SeoFastEngineCase):
         balance = self._balances((10.50, 10.53, 10.56, 10.56))
 
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+            if url == "https://seo-fast.bz/":
                 return balance()
             if url == "https://example.com/ad":
                 return FakeResponse("<html>iklan</html>")
@@ -5025,7 +5103,7 @@ class TestSeoFastDeadTasks(_SeoFastEngineCase):
 
     def test_session_alive_but_balance_html(self):
         """(iii) Sesi HIDUP (start menjawab JSON terstruktur) tapi
-        saldo infoall.php HTML -> BUKAN "sesi mati": engine menandai
+        saldo homepage HTML tanpa saldo -> BUKAN "sesi mati": engine menandai
         task MATI (bukan relog/blocked), saldo tetap None."""
         eng = self._engine(self._rejected_handler(
             balance="<ul class='menu_line_bot'><li>menu</li></ul>"))
@@ -5039,8 +5117,8 @@ class TestSeoFastDeadTasks(_SeoFastEngineCase):
 
     def test_mails_rejected_start_marks_dead(self):
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse("5.00|0")
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(self._home_balance_html(5.00))
             if url.endswith("/site_mails/ajax/ajax_mails_all.php"):
                 return FakeResponse(json.dumps(
                     {"success": False, "error": True,
@@ -5062,8 +5140,8 @@ class TestSeoFastDeadTasks(_SeoFastEngineCase):
 
     def test_transitions_rejected_start_marks_dead(self):
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse("10.50|0")
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(self._home_balance_html(10.50))
             if url.endswith("viewing_transitions.php"):
                 return FakeResponse(json.dumps(
                     {"success": False, "error": True,
@@ -5079,8 +5157,8 @@ class TestSeoFastDeadTasks(_SeoFastEngineCase):
 
     def test_youtube_rejected_start_marks_dead(self):
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse("10.50|0")
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(self._home_balance_html(10.50))
             if url.endswith("/site_youtube/ajax/ajax_youtube_nobd.php"):
                 return FakeResponse(json.dumps(
                     {"success": False, "error": True,
@@ -5135,8 +5213,8 @@ class TestSeoFastTransitions(_SeoFastEngineCase):
 
     def test_transitions_claim_rejected_no_verified(self):
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse("10.50|0")
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(self._home_balance_html(10.50))
             if url == "https://seo-fast.bz/work_surfing":
                 return FakeResponse(SEOFAST_SURFING_ROWS)
             if url.endswith("viewing_transitions.php"):
@@ -5174,8 +5252,8 @@ class TestSeoFastYouTube(_SeoFastEngineCase):
 
     def test_youtube_claim_fails_no_verified(self):
         def handler(method, url, **kwargs):
-            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
-                return FakeResponse("10.50|0")
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(self._home_balance_html(10.50))
             if url.endswith("/site_youtube/ajax/ajax_youtube_nobd.php"):
                 return FakeResponse(json.dumps({
                     "success": True, "url": "https://example.com/video",
@@ -5346,7 +5424,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.6")
+        self.assertEqual(data["version"], "4.3.7")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
