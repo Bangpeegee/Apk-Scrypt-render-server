@@ -21,7 +21,7 @@ ulang dari `seo-fast.bz` secara read-only (tanpa login) 8 Des 2026
 | Unit test (mock penuh, tanpa klaim sungguhan) | **285/285 PASS** (~19 dtk) — naik dari 280 (v4.3.2) setelah **5 test baru** SeoFast; 4 test pengunci versi diperbarui `"4.3.2"` → `"4.3.3"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
 | Saldo SeoFast live | **BELUM** — perbaikan menunggu deploy v4.3.3 + tekan Start SeoFast; format `"uang|rating"` masih belum terverifikasi live |
 | Start Surfing live | **BELUM** — request terverifikasi identik dengan frontend; penolakan #335388 adalah keputusan server, alasannya (task tidak valid / akun dibatasi / lainnya) tidak bisa dibuktikan tanpa akses server situs |
-| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `<SHA>` ("Server v4.3.3: ..."), diverifikasi remote (`server.py` berisi `"4.3.3"`); Railway auto-deploy jalan; engine tetap STOPPED |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `1b718039be8f7e922c5c3f2e185f517d997b92d0` ("Server v4.3.3: perbaikan baca saldo SeoFast (param infoall.php di body form + parser spesifik) + penolakan start Surfing dilaporkan apa adanya"), diverifikasi remote (`server.py` berisi `"4.3.3"` + `parse_infoall_balance`); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
 
