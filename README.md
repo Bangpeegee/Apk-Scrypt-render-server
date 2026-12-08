@@ -303,7 +303,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 - Field **`health`** top-level mempertimbangkan **ketiga** engine
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.3"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.4"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -359,7 +359,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
 | Jenis | Aturan |
 |---|---|
 | **Login** | GET `/login` dulu untuk mengambil token `l_entrance` (inline `<script>`: `var l_entrance = $.trim('...')`) — token ini **berubah tiap muat halaman, JANGAN hardcode** — plus `val_entrance` (evercookie `entrance`). Lalu POST `ajax/ajax_login.php` `{sf: l_entrance, logusername, logpassword, entrance_session, capcha_mat, info_monitor, cashe_pl, video_gpu, c_choice: 2, captcha}` (persis `login('1')` di `login.js`). **Sukses kalau respons body persis `'0'`**, lalu verifikasi sesi lewat GET `/` (ada tautan `Выход`). Kalau respons kosong / bukan `'0'` → login gagal (pesan error situs ditampilkan). Situs terbukti menjawab login gagal **~25 detik dengan HTTP 200 body kosong** (tarpit — teramati 8 Des 2026 via curl), jadi timeout POST login di-set **45 detik** (bukan 25). Kalau halaman `/login` menampilkan widget SmartCaptcha (`<div id='captcha-container'>`) → **BLOCKED dengan alasan spesifik** (lihat baris Captcha). |
-| **Saldo** | POST `infoall.php?echo_info_us=ok` dengan parameter `echo_info_us=ok` **di body form** (sejak v4.3.3; sebelumnya hanya di query string dengan body kosong — kombinasi yang tidak pernah dipakai frontend dan live dijawab HTML menu) → format yang diharapkan `"uang|rating"` dipisah `\|`. **KOREKSI v4.3.3:** klaim lama "persis `renew_balance_rating` di `head.js`" **SALAH** — fetch ulang `head.js` 8 Des 2026 membuktikan fungsi itu hanya *dipanggil* di `head.js` (definisinya di tempat lain) dan `echo_info_us` **tidak ada** di `head.js`; format `"uang|rating"` **belum terverifikasi live**. Kalau respons berupa HTML (mis. `<ul class='menu_line_bot'>`) → saldo `None` + log spesifik "respons berupa HTML (menu) — server tidak mengenali permintaan / sesi mati", bukan "tidak terbaca" generik. Satuan **RUB desimal** (format Rusia: `0.03`, `1.000`, `1,5`, `1 234,56` — parser `parse_rub`). |
+| **Saldo** | POST `infoall.php?echo_info_us=ok` dengan parameter `echo_info_us=ok` **di body form** (sejak v4.3.3; sebelumnya hanya di query string dengan body kosong — kombinasi yang tidak pernah dipakai frontend dan live dijawab HTML menu) → format yang diharapkan `"uang|rating"` dipisah `\|`. **KOREKSI v4.3.3:** klaim lama "persis `renew_balance_rating` di `head.js`" **SALAH** — fetch ulang `head.js` 8 Des 2026 membuktikan fungsi itu hanya *dipanggil* di `head.js` (definisinya di tempat lain) dan `echo_info_us` **tidak ada** di `head.js`; format `"uang|rating"` **belum terverifikasi live**. Kalau respons berupa HTML (mis. `<ul class='menu_line_bot'>`) → saldo `None` + log spesifik "respons berupa HTML (menu) — server tidak mengenali permintaan / sesi mati", bukan "tidak terbaca" generik. Satuan **RUB desimal** (format Rusia: `0.03`, `1.000`, `1,5`, `1 234,56` — parser `parse_rub`). **v4.3.4 (S1 BLOKIR):** diagnostik ulang 8 Des 2026 ~16:25 WIB (fetch publik `head.js` 2.653 baris + `online.js` 68 baris + `work_jump_youtube.js` 278 baris) mengonfirmasi `renew_balance_rating` TIDAK didefinisikan di file JS publik mana pun dan `echo_info_us` 0 kemunculan di `head.js` — pemanggilan `echo_info_us` TIDAK dihapus dan TIDAK ditebak ulang; definisi fungsi saldo masih butuh live check halaman login + header HTML (tugas parent agent). |
 | **Surfing** | Baris daftar dikenali dari `start_surfing_go('id')` (+ harga `0.03 руб.` + timer `60 сек.` di baris yang sama) → POST `/site_surfing/ajax/ajax_surfing_all.php` `{sf: viewing_surfing, id}` → `{success, button}` dengan URL advertiser → **GET URL advertiser** (server bisa menolak kredit kalau URL tidak pernah dimuat) → tunggu timer **10–60 detik** (dari baris daftar; default 60 kalau tidak tertulis) → verifikasi via **delta saldo**. **TIDAK ADA endpoint klaim**: `test_pay` di `start_surfing_result` **DICOMMENT-OUT** di frontend — kredit kemungkinan server-side saat visit. Kalau tidak ada kredit setelah timer → **belum terverifikasi, bukan sukses**. Penolakan start oleh server (mis. `{"success": false, "error": true, "text": "Что-то пошло не так [1]"}` — teramati live 8 Des 2026, Surfing #335388) ditampilkan **apa adanya**; request start terverifikasi identik dengan `head.js` (fetch ulang 8 Des 2026), jadi penolakan itu keputusan server, bukan request salah format. |
 | **Surat** | Baris daftar dari `start_mails_go('id')` → POST `/site_mails/ajax/ajax_mails_all.php` `{sf: viewing_mails, id}` → `{success, button}` → tunggu 3 detik → verifikasi via delta saldo. **TIDAK ADA panggilan klaim** (frontend hanya tampil "Спасибо за просмотр") — kredit tampaknya saat baca. Paling sederhana. |
 | **Transitions** | Baris daftar dari `start_transitions('id')` (satu halaman dengan Surfing) → POST `viewing_transitions.php` `{sf: start_transitions, id}` → `{success, button}` → GET URL → tunggu timer → klaim POST `/site_transitions/ajax/ajax_transitions_all.php` `{sf: test_pay, id}` → **`data == '0'` = DIBAYAR (logika terbalik, hati-hati)** → tetap verifikasi via delta saldo. |
@@ -411,7 +411,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **keempat** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  ATAU SeoFast. `version` sekarang `"4.3.3"`.
+  ATAU SeoFast. `version` sekarang `"4.3.4"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -444,6 +444,15 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   terverifikasi) — sama seperti Satoshion/Aviso/Kronaz. Gagal
   (HTTP bukan 2xx / transport) tidak memblokir login. Atribusi
   server tidak bisa diverifikasi dari client.
+- **Dead-task SeoFast (v4.3.4)** — task yang start-nya ditolak server
+  (JSON `{success:false}`, mis. Surfing #335388) ditandai MATI
+  (`dead_tasks`, tampil di snapshot + health issue dengan `first_seen`)
+  dan dilewati sampai TTL 24 jam / hilang dari daftar 3 siklus
+  berturut-turut; pass tanpa verifikasi + task mati → jeda 10 menit
+  (bukan 30–60 detik); semua task mati → status `empty` ("semua task
+  ditolak server"), bukan `failed`. S1 saldo **BLOKIR**: definisi
+  `renew_balance_rating` tidak ditemukan di JS publik — `fetch_balance`
+  tidak diubah.
 
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
@@ -800,7 +809,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   **`"aviso"`**, **`"kronaz"`**, dan **`"seofast"`** dengan snapshot
   masing-masing engine (lihat bagian Engine Aviso / Engine Kronaz /
   Engine SeoFast). Field lama
-  tidak berubah; `version` sekarang `"4.3.3"`.
+  tidak berubah; `version` sekarang `"4.3.4"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau
@@ -823,7 +832,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
   SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz) + v4.3.2
   (kunjungan pra-login SeoFast) + v4.3.3 (perbaikan baca saldo
-  SeoFast + penolakan start Surfing dilaporkan apa adanya).** Sisi APK (Aviso
+  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR).** Sisi APK (Aviso
   sebagai bot #2, v2.1.0) masih dibangun terpisah; bot kelima dan
   seterusnya menunggu script dari user.
 

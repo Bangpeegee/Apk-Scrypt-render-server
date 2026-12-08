@@ -485,7 +485,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.3")
+        self.assertEqual(data["version"], "4.3.4")
 
 
 class TestHealth(unittest.TestCase):
@@ -2136,7 +2136,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.3")
+        self.assertEqual(data["version"], "4.3.4")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3861,7 +3861,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.3")
+        self.assertEqual(data["version"], "4.3.4")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -4525,13 +4525,15 @@ class TestSeoFastClient(unittest.TestCase):
                          ("ok", "https://example.com/ad"))
 
     def test_surfing_start_rejected(self):
+        """v4.3.4: penolakan terstruktur ({success:false}) -> kind
+        "rejected" (bukan "err") supaya engine menandai task MATI."""
         def handler(method, url, **kwargs):
             return FakeResponse(json.dumps(
                 {"success": False, "text": "Лимит просмотров"}))
 
         client = self._client(handler)
         kind, msg = client.surfing_start("475292")
-        self.assertEqual(kind, "err")
+        self.assertEqual(kind, "rejected")
         self.assertIn("Лимит", msg)
 
     def test_surfing_start_server_refusal_verbatim(self):
@@ -4548,7 +4550,7 @@ class TestSeoFastClient(unittest.TestCase):
 
         client = self._client(handler)
         kind, msg = client.surfing_start("335388")
-        self.assertEqual(kind, "err")
+        self.assertEqual(kind, "rejected")
         self.assertEqual(msg, "Что-то пошло не так [1]")
 
     def test_mails_start_ok_no_claim_endpoint(self):
@@ -4780,6 +4782,195 @@ class TestSeoFastSurfing(_SeoFastEngineCase):
                               "timer_s": 60}]}
         outcome, _ = eng.run_surfing_once(lists)
         self.assertEqual(outcome, "captcha")
+
+
+class TestSeoFastDeadTasks(_SeoFastEngineCase):
+    """Dead-task v4.3.4: start ditolak server (JSON terstruktur
+    {success:false}, mis. Surfing #335388) -> task MATI, dilewati
+    di siklus berikut; semua-mati -> ("empty", 0), bukan "failed"."""
+
+    def _rejected_handler(self, balance="10.50|0"):
+        """infoall.php -> saldo; start Surfing -> penolakan live
+        #335388; URL lain 404."""
+
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse(balance)
+            if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
+                return FakeResponse(json.dumps(
+                    {"success": False, "error": True,
+                     "text": "Что-то пошло не так [1]"}))
+            return FakeResponse("not found", 404)
+
+        return handler
+
+    def _start_calls(self, eng):
+        return [c for c in eng.client.session.calls
+                if c[1].endswith("/site_surfing/ajax/ajax_surfing_all.php")]
+
+    def test_rejected_start_marks_dead_second_cycle_skips(self):
+        """(i) start ditolak 2 siklus -> siklus ke-2 task di-skip
+        (0 POST start baru, 0 bacaan saldo baru)."""
+        eng = self._engine(self._rejected_handler())
+        lists = {"surfing": [{"id": "335388", "price_rub": 0.03,
+                              "timer_s": 60}]}
+        outcome, n = eng.run_surfing_once(lists)
+        self.assertEqual((outcome, n), ("empty", 0))
+        self.assertIn("surfing:335388", eng.dead_tasks)
+        self.assertEqual(len(self._start_calls(eng)), 1)
+        infoall_1 = [c for c in eng.client.session.calls
+                     if "infoall.php" in c[1]]
+        outcome, n = eng.run_surfing_once(lists)
+        self.assertEqual((outcome, n), ("empty", 0))
+        self.assertEqual(len(self._start_calls(eng)), 1)
+        infoall_2 = [c for c in eng.client.session.calls
+                     if "infoall.php" in c[1]]
+        self.assertEqual(len(infoall_2), len(infoall_1))
+        self.assertIn("semua task ditolak server",
+                      eng.last_tasks["surfing"]["detail"])
+
+    def test_dead_task_pruned_after_3_missed_cycles(self):
+        eng = self._engine(self._rejected_handler())
+        lists = {"surfing": [{"id": "335388", "price_rub": 0.03,
+                              "timer_s": 60}]}
+        eng.run_surfing_once(lists)
+        self.assertIn("surfing:335388", eng.dead_tasks)
+        other = [{"id": "999999", "price_rub": 0.03, "timer_s": 60}]
+        for _ in range(2):
+            live, skipped = eng._filter_dead_tasks("surfing", other)
+            self.assertEqual(live, other)
+            self.assertIn("surfing:335388", eng.dead_tasks)
+        eng._filter_dead_tasks("surfing", other)
+        self.assertNotIn("surfing:335388", eng.dead_tasks)
+
+    def test_dead_task_pruned_after_ttl(self):
+        eng = self._engine(self._rejected_handler())
+        eng._mark_dead_task("surfing", "335388", "x")
+        eng.dead_tasks["surfing:335388"]["first_seen_ts"] = (
+            time.time() - 25 * 3600)
+        live, skipped = eng._filter_dead_tasks(
+            "surfing", [{"id": "335388"}])
+        self.assertEqual(live, [{"id": "335388"}])
+        self.assertNotIn("surfing:335388", eng.dead_tasks)
+
+    def test_dead_task_in_snapshot_and_health(self):
+        eng = self._engine(self._rejected_handler())
+        eng._mark_dead_task("surfing", "335388",
+                            "Что-то пошло не так [1]")
+        snap = eng.snapshot()
+        entry = snap["dead_tasks"]["surfing:335388"]
+        self.assertEqual(entry["task_id"], "335388")
+        self.assertEqual(entry["attempts"], 1)
+        self.assertNotIn("first_seen_ts", entry)
+        self.assertEqual(snap["health"], "degraded")
+        dead_issues = [i for i in snap["issues"]
+                       if i["outcome"] == "dead"]
+        self.assertEqual(len(dead_issues), 1)
+        self.assertEqual(dead_issues[0]["time"], entry["first_seen"])
+        self.assertIn("335388", dead_issues[0]["detail"])
+
+    def test_mixed_dead_and_verified_returns_ok(self):
+        """Satu task mati + satu terverifikasi -> ("ok", 1); task
+        mati disebut di detail, tidak menghentikan task lain."""
+        balance = self._balances((10.50, 10.53, 10.56, 10.56))
+
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return balance()
+            if url == "https://example.com/ad":
+                return FakeResponse("<html>iklan</html>")
+            if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
+                data = kwargs.get("data") or {}
+                if data.get("id") == "335388":
+                    return FakeResponse(json.dumps(
+                        {"success": False, "error": True,
+                         "text": "Что-то пошло не так [1]"}))
+                return FakeResponse(json.dumps({
+                    "success": True,
+                    "button": '<a href="https://example.com/ad">Go</a>'}))
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists = {"surfing": [{"id": "335388", "price_rub": 0.03,
+                              "timer_s": 60},
+                             {"id": "475292", "price_rub": 0.03,
+                              "timer_s": 60}]}
+        outcome, n = eng.run_surfing_once(lists)
+        self.assertEqual((outcome, n), ("ok", 1))
+        self.assertIn("surfing:335388", eng.dead_tasks)
+        self.assertIn("task mati",
+                      eng.last_tasks["surfing"]["detail"])
+
+    def test_session_alive_but_balance_html(self):
+        """(iii) Sesi HIDUP (start menjawab JSON terstruktur) tapi
+        saldo infoall.php HTML -> BUKAN "sesi mati": engine menandai
+        task MATI (bukan relog/blocked), saldo tetap None."""
+        eng = self._engine(self._rejected_handler(
+            balance="<ul class='menu_line_bot'><li>menu</li></ul>"))
+        lists = {"surfing": [{"id": "335388", "price_rub": 0.03,
+                              "timer_s": 60}]}
+        outcome, _ = eng.run_surfing_once(lists)
+        self.assertEqual(outcome, "empty")
+        self.assertIsNone(eng.balance)
+        self.assertIn("surfing:335388", eng.dead_tasks)
+        self.assertIsNone(eng.blocked_reason)
+
+    def test_mails_rejected_start_marks_dead(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse("5.00|0")
+            if url.endswith("/site_mails/ajax/ajax_mails_all.php"):
+                return FakeResponse(json.dumps(
+                    {"success": False, "error": True,
+                     "text": "Что-то пошло не так [1]"}))
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists = {"mails": [{"id": "881", "price_rub": 0.02}]}
+        outcome, _ = eng.run_mails_once(lists)
+        self.assertEqual(outcome, "empty")
+        self.assertIn("mails:881", eng.dead_tasks)
+        before = len([c for c in eng.client.session.calls
+                      if "ajax_mails_all" in c[1]])
+        outcome, _ = eng.run_mails_once(lists)
+        self.assertEqual(outcome, "empty")
+        after = len([c for c in eng.client.session.calls
+                     if "ajax_mails_all" in c[1]])
+        self.assertEqual(after, before)
+
+    def test_transitions_rejected_start_marks_dead(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse("10.50|0")
+            if url.endswith("viewing_transitions.php"):
+                return FakeResponse(json.dumps(
+                    {"success": False, "error": True,
+                     "text": "Что-то пошло не так [1]"}))
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists = {"transitions": [{"id": "131410", "price_rub": 0.03,
+                                  "timer_s": 60}]}
+        outcome, _ = eng.run_transitions_once(lists)
+        self.assertEqual(outcome, "empty")
+        self.assertIn("transitions:131410", eng.dead_tasks)
+
+    def test_youtube_rejected_start_marks_dead(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse("10.50|0")
+            if url.endswith("/site_youtube/ajax/ajax_youtube_nobd.php"):
+                return FakeResponse(json.dumps(
+                    {"success": False, "error": True,
+                     "text": "Что-то пошло не так [1]"}))
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists = {"youtube": [{"id": "5683171", "time_s": 30,
+                              "hash": "h1", "type_viev": "1"}]}
+        outcome, _ = eng.run_youtube_once(lists)
+        self.assertEqual(outcome, "empty")
+        self.assertIn("youtube:5683171", eng.dead_tasks)
 
 
 class TestSeoFastMails(_SeoFastEngineCase):
@@ -5033,7 +5224,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.3")
+        self.assertEqual(data["version"], "4.3.4")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")

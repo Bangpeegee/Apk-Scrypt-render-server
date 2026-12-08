@@ -203,6 +203,15 @@ SEOFAST_SURF_TIMER_MIN_S = 10  # timer publik surfing (detik)
 SEOFAST_SURF_TIMER_MAX_S = 60
 SEOFAST_YOUTUBE_TIMER_MAX_S = 300  # pengaman: jangan tunggu > 5 mnt
 SEOFAST_MAILS_WAIT_S = 3  # jeda baca surat sebelum cek saldo
+# Dead-task (v4.3.4): task yang start-nya DITOLAK server (JSON
+# terstruktur {success:false}, mis. Surfing #335388 "Что-то пошло
+# не так [1]") dilewati — jangan dicoba lagi tiap siklus. Dihapus
+# kalau id hilang dari daftar 3 siklus berturut-turut, atau maks
+# 24 jam sejak pertama ditolak. Pass tanpa verifikasi + task mati
+# -> jeda panjang sebelum siklus berikut (bukan 30-60 detik).
+SEOFAST_DEAD_TASK_TTL_S = 24 * 3600
+SEOFAST_DEAD_TASK_MISS_CYCLES = 3
+SEOFAST_DEAD_PASS_SLEEP_S = 600
 # Fingerprint login (online.js): info_monitor = resolusi layar,
 # cashe_pl = plugin browser (NONE kalau tidak ada), video_gpu =
 # renderer WebGL (error_br1 kalau WebGL tidak ada). Nilai desktop
@@ -2210,7 +2219,13 @@ class SeoFastClient:
         tanpa "[1]" di alur klaim lama yang sudah dicomment-out) —
         jadi penolakan itu keputusan server (task/akun), BUKAN
         request yang salah format; teksnya ditampilkan apa adanya.
-        -> ("ok", url) | ("captcha", alasan) | ("err", alasan)."""
+        Penolakan terstruktur ({success:false}) -> ("rejected",
+        teks) — BUKAN ("err", ...) — supaya engine bisa menandai
+        task ini MATI (dead-task, v4.3.4) dan tidak mencoba lagi
+        tiap siklus; ("err", ...) hanya untuk error transport /
+        respons bukan JSON.
+        -> ("ok", url) | ("captcha", alasan) | ("rejected", alasan)
+        | ("err", alasan)."""
         data, err = self._ajax_json(
             f"{SEOFAST_HOST}/site_surfing/ajax/ajax_surfing_all.php",
             {"sf": "viewing_surfing", "id": str(task_id)},
@@ -2220,8 +2235,8 @@ class SeoFastClient:
         if err is not None:
             return ("err", err)
         if not data.get("success"):
-            return ("err", clean_txt(str(data.get("text") or
-                                        "start Surfing ditolak"))[:200])
+            return ("rejected", clean_txt(str(data.get("text") or
+                                            "start Surfing ditolak"))[:200])
         url = self._button_url(data.get("button") or "")
         if not url:
             return ("err", "start Surfing OK tapi tanpa URL advertiser")
@@ -2233,8 +2248,10 @@ class SeoFastClient:
         {success, button}. TIDAK ADA panggilan klaim sesudahnya
         (frontend hanya tampil "Спасибо за просмотр") — kredit
         tampaknya saat baca.
+        Penolakan terstruktur ({success:false}) -> ("rejected",
+        teks) — task MATI (dead-task, v4.3.4), bukan ("err", ...).
         -> ("ok", url_atau_None) | ("captcha", alasan)
-        | ("err", alasan)."""
+        | ("rejected", alasan) | ("err", alasan)."""
         data, err = self._ajax_json(
             f"{SEOFAST_HOST}/site_mails/ajax/ajax_mails_all.php",
             {"sf": "viewing_mails", "id": str(task_id)},
@@ -2244,15 +2261,18 @@ class SeoFastClient:
         if err is not None:
             return ("err", err)
         if not data.get("success"):
-            return ("err", clean_txt(str(data.get("text") or
-                                        "start Surat ditolak"))[:200])
+            return ("rejected", clean_txt(str(data.get("text") or
+                                            "start Surat ditolak"))[:200])
         return ("ok", self._button_url(data.get("button") or ""))
 
     def transitions_start(self, task_id):
         """POST viewing_transitions.php {sf: start_transitions, id}
         (head.js: start_transitions) -> {success, button} dengan
         URL advertiser.
-        -> ("ok", url) | ("captcha", alasan) | ("err", alasan)."""
+        Penolakan terstruktur ({success:false}) -> ("rejected",
+        teks) — task MATI (dead-task, v4.3.4), bukan ("err", ...).
+        -> ("ok", url) | ("captcha", alasan) | ("rejected", alasan)
+        | ("err", alasan)."""
         data, err = self._ajax_json(
             f"{SEOFAST_HOST}/viewing_transitions.php",
             {"sf": "start_transitions", "id": str(task_id)},
@@ -2263,8 +2283,8 @@ class SeoFastClient:
         if err is not None:
             return ("err", err)
         if not data.get("success"):
-            return ("err", clean_txt(str(data.get("text") or
-                                        "start Transitions ditolak"))[:200])
+            return ("rejected", clean_txt(str(data.get("text") or
+                                            "start Transitions ditolak"))[:200])
         url = self._button_url(data.get("button") or "")
         if not url:
             return ("err",
@@ -2296,8 +2316,10 @@ class SeoFastClient:
         type_viev} (work_jump_youtube.js: func_js['go-jump']) ->
         {success, url, hash}. Hash di respons dipakai untuk klaim
         (bisa berbeda dari hash daftar — pakai yang dari respons).
+        Penolakan terstruktur ({success:false}) -> ("rejected",
+        teks) — task MATI (dead-task, v4.3.4), bukan ("err", ...).
         -> ("ok", (url, hash)) | ("captcha", alasan)
-        | ("err", alasan)."""
+        | ("rejected", alasan) | ("err", alasan)."""
         data, err = self._ajax_json(
             f"{SEOFAST_HOST}/site_youtube/ajax/ajax_youtube_nobd.php",
             {"sf": "start_youtube_view_y", "id": str(task_id),
@@ -2309,8 +2331,8 @@ class SeoFastClient:
         if err is not None:
             return ("err", err)
         if not data.get("success"):
-            return ("err", clean_txt(str(data.get("text") or
-                                        "start YouTube ditolak"))[:200])
+            return ("rejected", clean_txt(str(data.get("text") or
+                                            "start YouTube ditolak"))[:200])
         url = data.get("url") or ""
         claim_hash = data.get("hash") or task_hash
         if not url:
@@ -6347,6 +6369,15 @@ class SeoFastEngine:
         self.blocked_task = None  # "seofast-login" | "seofast-surfing" | ...
         # Klaim terverifikasi per jenis (surfing/mails/transitions/youtube).
         self.task_counts = {}
+        # Dead-task (v4.3.4): "kind:id" -> {kind, task_id, reason,
+        # first_seen, first_seen_ts, attempts, miss_cycles}. Task
+        # yang start-nya ditolak server (JSON terstruktur
+        # {success:false}) dilewati sampai TTL 24 jam atau id hilang
+        # dari daftar 3 siklus berturut-turut.
+        self.dead_tasks = {}
+        # Task mati (baru ditolak / dilewati filter) dalam siklus
+        # berjalan — dipakai run_loop untuk jeda panjang (S3).
+        self.dead_hits_this_cycle = 0
 
     # -- log & state ------------------------------------------------------
 
@@ -6566,6 +6597,77 @@ class SeoFastEngine:
         return ("unverified",
                 f"{label}: reward tidak terverifikasi ({ver})")
 
+    # -- dead-task (v4.3.4) ------------------------------------------------
+    # Akar masalah (8 Des 2026): task yang start-nya ditolak server
+    # (JSON terstruktur {success:false, error:true}, mis. Surfing
+    # #335388 "Что-то пошло не так [1]") dicoba lagi tiap siklus
+    # selamanya — daftar di-fetch ulang segar tiap siklus, hasil
+    # "failed" diabaikan run_loop, backoff tidak pernah terpicu
+    # (gagal per-task tidak menambah consecutive_fails), dan tiap
+    # retry membakar satu bacaan saldo yang pasti gagal
+    # (fetch_balance() sebelum start). Solusi: tandai MATI saat
+    # penolakan terstruktur pertama, lewati dari daftar.
+
+    @staticmethod
+    def _dead_key(kind, task_id):
+        return f"{kind}:{task_id}"
+
+    def _mark_dead_task(self, kind, task_id, reason):
+        """Catat task MATI (start ditolak server). -> entri dict.
+        attempts naik tiap penolakan baru; first_seen TIDAK berubah
+        (TTL 24 jam dihitung dari penolakan pertama)."""
+        key = self._dead_key(kind, str(task_id))
+        now = time.time()
+        with self.lock:
+            entry = self.dead_tasks.get(key)
+            if entry is None:
+                entry = {
+                    "kind": kind,
+                    "task_id": str(task_id),
+                    "reason": (reason or "")[:200],
+                    "first_seen": datetime.now(timezone.utc).astimezone().strftime(
+                        "%Y-%m-%d %H:%M:%S"),
+                    "first_seen_ts": now,
+                    "attempts": 0,
+                    "miss_cycles": 0,
+                }
+                self.dead_tasks[key] = entry
+            entry["attempts"] += 1
+            entry["reason"] = (reason or "")[:200]
+            self.dead_hits_this_cycle += 1
+        self.emit(f"SeoFast {kind} #{task_id}: start ditolak server — "
+                  f"task MATI, dilewati sampai TTL/miss habis "
+                  f"(alasan: {reason}).")
+        return entry
+
+    def _filter_dead_tasks(self, kind, tasks):
+        """Buang task mati dari daftar + prune entri kedaluwarsa.
+        Entri dihapus kalau id hilang dari daftar 3 siklus
+        berturut-turut (miss_cycles) ATAU TTL 24 jam habis.
+        -> (live_tasks, n_skipped_dead)."""
+        now = time.time()
+        with self.lock:
+            current = {str(t.get("id")) for t in (tasks or [])}
+            for key in [k for k, e in self.dead_tasks.items()
+                        if e["kind"] == kind]:
+                entry = self.dead_tasks[key]
+                if entry["task_id"] in current:
+                    entry["miss_cycles"] = 0
+                else:
+                    entry["miss_cycles"] += 1
+                if (entry["miss_cycles"]
+                        >= SEOFAST_DEAD_TASK_MISS_CYCLES
+                        or now - entry["first_seen_ts"]
+                        >= SEOFAST_DEAD_TASK_TTL_S):
+                    del self.dead_tasks[key]
+            live = [t for t in (tasks or [])
+                    if self._dead_key(kind, t.get("id"))
+                    not in self.dead_tasks]
+            skipped = len(tasks or []) - len(live)
+            if skipped:
+                self.dead_hits_this_cycle += skipped
+        return live, skipped
+
     def _run_surf_view(self, task):
         """Satu view Surfing (head.js: start_surfing_go +
         start_surfing_result): start -> GET URL advertiser -> tunggu
@@ -6581,6 +6683,10 @@ class SeoFastEngine:
         kind, url = self.client.surfing_start(tid)
         if kind == "captcha":
             return (False, "captcha")
+        if kind == "rejected":
+            # Penolakan terstruktur server -> task MATI (v4.3.4).
+            self._mark_dead_task("surfing", tid, url)
+            return (False, f"dead: start ditolak server ({url})")
         if kind != "ok":
             return (False, f"start gagal: {url}")
         if not self.client.open_url(url):
@@ -6599,18 +6705,29 @@ class SeoFastEngine:
 
     def run_surfing_once(self, lists):
         """Satu putaran Surfing: tiap task di daftar view+verifikasi.
-        Gagal satu task TIDAK menghentikan task lain.
+        Gagal satu task TIDAK menghentikan task lain. Task MATI
+        (start ditolak server) difilter sebelum loop (v4.3.4).
         -> ("ok", n) | ("empty", 0) | ("failed", alasan)
-        | ("captcha", alasan) | ("stop", 0)."""
+        | ("captcha", alasan) | ("stop", 0). "empty" juga dipakai
+        kalau SEMUA task mati (ditolak server) — bukan "failed",
+        supaya tidak menambah noise tiap siklus."""
         tasks = (lists or {}).get("surfing") or []
         if not tasks:
             self._set_last_task("surfing", "empty",
                                 "Surfing: tidak ada task tersedia.",
                                 self._task_stats("surfing"))
             return ("empty", 0)
+        live, skipped_dead = self._filter_dead_tasks("surfing", tasks)
+        if not live:
+            detail = ("Surfing: semua task ditolak server "
+                      f"({skipped_dead} task mati dilewati).")
+            self._set_last_task("surfing", "empty", detail,
+                                self._task_stats("surfing"))
+            return ("empty", 0)
         verified = 0
         failed = 0
-        for task in tasks:
+        dead = skipped_dead
+        for task in live:
             if self.stop_event.is_set():
                 return ("stop", 0)
             ok, detail = self._run_surf_view(task)
@@ -6620,17 +6737,28 @@ class SeoFastEngine:
                 return ("captcha", "Surfing: tantangan captcha")
             elif detail == "stop":
                 return ("stop", 0)
+            elif detail.startswith("dead:"):
+                dead += 1
+                self.emit(f"Surfing #{task['id']}: {detail}.")
             else:
                 failed += 1
                 self.emit(f"Surfing #{task['id']}: gagal ({detail}).")
         if verified:
             detail = (f"Surfing: {verified} task terverifikasi"
-                      + (f", {failed} gagal" if failed else ""))
+                      + (f", {failed} gagal" if failed else "")
+                      + (f", {dead} task mati" if dead else ""))
             self._set_last_task("surfing", "ok", detail,
                                 self._task_stats("surfing"))
             return ("ok", verified)
+        if dead and not failed:
+            detail = (f"Surfing: semua task ditolak server "
+                      f"({dead} task mati).")
+            self._set_last_task("surfing", "empty", detail,
+                                self._task_stats("surfing"))
+            return ("empty", 0)
         detail = (f"Surfing: {failed} task gagal, tidak ada yang "
-                  "terverifikasi.")
+                  "terverifikasi."
+                  + (f" {dead} task mati." if dead else ""))
         self._set_last_task("surfing", "failed", detail,
                             self._task_stats("surfing"))
         return ("failed", detail)
@@ -6647,6 +6775,9 @@ class SeoFastEngine:
         kind, url = self.client.mails_start(tid)
         if kind == "captcha":
             return (False, "captcha")
+        if kind == "rejected":
+            self._mark_dead_task("mails", tid, url)
+            return (False, f"dead: start ditolak server ({url})")
         if kind != "ok":
             return (False, f"start gagal: {url}")
         if url:
@@ -6659,17 +6790,28 @@ class SeoFastEngine:
         return (ok == "verified", detail)
 
     def run_mails_once(self, lists):
-        """Satu putaran Surat. -> ("ok", n) | ("empty", 0)
-        | ("failed", alasan) | ("captcha", alasan) | ("stop", 0)."""
+        """Satu putaran Surat. Task MATI (start ditolak server)
+        difilter sebelum loop (v4.3.4).
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan)
+        | ("captcha", alasan) | ("stop", 0). "empty" juga dipakai
+        kalau SEMUA surat mati (ditolak server) — bukan "failed"."""
         tasks = (lists or {}).get("mails") or []
         if not tasks:
             self._set_last_task("mails", "empty",
                                 "Surat: tidak ada surat tersedia.",
                                 self._task_stats("mails"))
             return ("empty", 0)
+        live, skipped_dead = self._filter_dead_tasks("mails", tasks)
+        if not live:
+            detail = ("Surat: semua task ditolak server "
+                      f"({skipped_dead} task mati dilewati).")
+            self._set_last_task("mails", "empty", detail,
+                                self._task_stats("mails"))
+            return ("empty", 0)
         verified = 0
         failed = 0
-        for task in tasks:
+        dead = skipped_dead
+        for task in live:
             if self.stop_event.is_set():
                 return ("stop", 0)
             ok, detail = self._run_mail_view(task)
@@ -6679,17 +6821,28 @@ class SeoFastEngine:
                 return ("captcha", "Surat: tantangan captcha")
             elif detail == "stop":
                 return ("stop", 0)
+            elif detail.startswith("dead:"):
+                dead += 1
+                self.emit(f"Surat #{task['id']}: {detail}.")
             else:
                 failed += 1
                 self.emit(f"Surat #{task['id']}: gagal ({detail}).")
         if verified:
             detail = (f"Surat: {verified} surat terverifikasi"
-                      + (f", {failed} gagal" if failed else ""))
+                      + (f", {failed} gagal" if failed else "")
+                      + (f", {dead} task mati" if dead else ""))
             self._set_last_task("mails", "ok", detail,
                                 self._task_stats("mails"))
             return ("ok", verified)
+        if dead and not failed:
+            detail = (f"Surat: semua task ditolak server "
+                      f"({dead} task mati).")
+            self._set_last_task("mails", "empty", detail,
+                                self._task_stats("mails"))
+            return ("empty", 0)
         detail = (f"Surat: {failed} surat gagal, tidak ada yang "
-                  "terverifikasi.")
+                  "terverifikasi."
+                  + (f" {dead} task mati." if dead else ""))
         self._set_last_task("mails", "failed", detail,
                             self._task_stats("mails"))
         return ("failed", detail)
@@ -6705,6 +6858,9 @@ class SeoFastEngine:
         kind, url = self.client.transitions_start(tid)
         if kind == "captcha":
             return (False, "captcha")
+        if kind == "rejected":
+            self._mark_dead_task("transitions", tid, url)
+            return (False, f"dead: start ditolak server ({url})")
         if kind != "ok":
             return (False, f"start gagal: {url}")
         if not self.client.open_url(url):
@@ -6734,17 +6890,28 @@ class SeoFastEngine:
         return (ok == "verified", detail)
 
     def run_transitions_once(self, lists):
-        """Satu putaran Transitions. -> ("ok", n) | ("empty", 0)
-        | ("failed", alasan) | ("captcha", alasan) | ("stop", 0)."""
+        """Satu putaran Transitions. Task MATI (start ditolak server)
+        difilter sebelum loop (v4.3.4).
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan)
+        | ("captcha", alasan) | ("stop", 0). "empty" juga dipakai
+        kalau SEMUA task mati (ditolak server) — bukan "failed"."""
         tasks = (lists or {}).get("transitions") or []
         if not tasks:
             self._set_last_task("transitions", "empty",
                                 "Transitions: tidak ada task tersedia.",
                                 self._task_stats("transitions"))
             return ("empty", 0)
+        live, skipped_dead = self._filter_dead_tasks("transitions", tasks)
+        if not live:
+            detail = ("Transitions: semua task ditolak server "
+                      f"({skipped_dead} task mati dilewati).")
+            self._set_last_task("transitions", "empty", detail,
+                                self._task_stats("transitions"))
+            return ("empty", 0)
         verified = 0
         failed = 0
-        for task in tasks:
+        dead = skipped_dead
+        for task in live:
             if self.stop_event.is_set():
                 return ("stop", 0)
             ok, detail = self._run_transitions_view(task)
@@ -6754,17 +6921,28 @@ class SeoFastEngine:
                 return ("captcha", "Transitions: tantangan captcha")
             elif detail == "stop":
                 return ("stop", 0)
+            elif detail.startswith("dead:"):
+                dead += 1
+                self.emit(f"Transitions #{task['id']}: {detail}.")
             else:
                 failed += 1
                 self.emit(f"Transitions #{task['id']}: gagal ({detail}).")
         if verified:
             detail = (f"Transitions: {verified} task terverifikasi"
-                      + (f", {failed} gagal" if failed else ""))
+                      + (f", {failed} gagal" if failed else "")
+                      + (f", {dead} task mati" if dead else ""))
             self._set_last_task("transitions", "ok", detail,
                                 self._task_stats("transitions"))
             return ("ok", verified)
+        if dead and not failed:
+            detail = (f"Transitions: semua task ditolak server "
+                      f"({dead} task mati).")
+            self._set_last_task("transitions", "empty", detail,
+                                self._task_stats("transitions"))
+            return ("empty", 0)
         detail = (f"Transitions: {failed} task gagal, tidak ada yang "
-                  "terverifikasi.")
+                  "terverifikasi."
+                  + (f" {dead} task mati." if dead else ""))
         self._set_last_task("transitions", "failed", detail,
                             self._task_stats("transitions"))
         return ("failed", detail)
@@ -6781,6 +6959,9 @@ class SeoFastEngine:
             tid, task.get("hash") or "", task.get("type_viev") or "")
         if kind == "captcha":
             return (False, "captcha")
+        if kind == "rejected":
+            self._mark_dead_task("youtube", tid, payload)
+            return (False, f"dead: start ditolak server ({payload})")
         if kind != "ok":
             return (False, f"start gagal: {payload}")
         url, claim_hash = payload
@@ -6807,17 +6988,28 @@ class SeoFastEngine:
         return (ok == "verified", detail)
 
     def run_youtube_once(self, lists):
-        """Satu putaran YouTube. -> ("ok", n) | ("empty", 0)
-        | ("failed", alasan) | ("captcha", alasan) | ("stop", 0)."""
+        """Satu putaran YouTube. Task MATI (start ditolak server)
+        difilter sebelum loop (v4.3.4).
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan)
+        | ("captcha", alasan) | ("stop", 0). "empty" juga dipakai
+        kalau SEMUA video mati (ditolak server) — bukan "failed"."""
         tasks = (lists or {}).get("youtube") or []
         if not tasks:
             self._set_last_task("youtube", "empty",
                                 "YouTube: tidak ada video tersedia.",
                                 self._task_stats("youtube"))
             return ("empty", 0)
+        live, skipped_dead = self._filter_dead_tasks("youtube", tasks)
+        if not live:
+            detail = ("YouTube: semua task ditolak server "
+                      f"({skipped_dead} task mati dilewati).")
+            self._set_last_task("youtube", "empty", detail,
+                                self._task_stats("youtube"))
+            return ("empty", 0)
         verified = 0
         failed = 0
-        for task in tasks:
+        dead = skipped_dead
+        for task in live:
             if self.stop_event.is_set():
                 return ("stop", 0)
             ok, detail = self._run_youtube_view(task)
@@ -6827,17 +7019,28 @@ class SeoFastEngine:
                 return ("captcha", "YouTube: tantangan captcha")
             elif detail == "stop":
                 return ("stop", 0)
+            elif detail.startswith("dead:"):
+                dead += 1
+                self.emit(f"YouTube #{task['id']}: {detail}.")
             else:
                 failed += 1
                 self.emit(f"YouTube #{task['id']}: gagal ({detail}).")
         if verified:
             detail = (f"YouTube: {verified} video terverifikasi"
-                      + (f", {failed} gagal" if failed else ""))
+                      + (f", {failed} gagal" if failed else "")
+                      + (f", {dead} task mati" if dead else ""))
             self._set_last_task("youtube", "ok", detail,
                                 self._task_stats("youtube"))
             return ("ok", verified)
+        if dead and not failed:
+            detail = (f"YouTube: semua task ditolak server "
+                      f"({dead} task mati).")
+            self._set_last_task("youtube", "empty", detail,
+                                self._task_stats("youtube"))
+            return ("empty", 0)
         detail = (f"YouTube: {failed} video gagal, tidak ada yang "
-                  "terverifikasi.")
+                  "terverifikasi."
+                  + (f" {dead} task mati." if dead else ""))
         self._set_last_task("youtube", "failed", detail,
                             self._task_stats("youtube"))
         return ("failed", detail)
@@ -6849,7 +7052,9 @@ class SeoFastEngine:
         mati -> login ulang. Captcha (Yandex SmartCaptcha) ->
         BLOCKED, loop berhenti (bukan spam). Gagal satu jenis TIDAK
         menambah consecutive_fails utama (hanya login yang
-        dihitung)."""
+        dihitung). Pass tanpa verifikasi SAMA SEKALI + ada task mati
+        (v4.3.4) -> jeda 10 menit, bukan 30-60 detik — supaya task
+        yang ditolak server tidak diputar tanpa akhir."""
         self._refresh_config()
         if not self.configured:
             self._set_phase("idle")
@@ -6909,6 +7114,8 @@ class SeoFastEngine:
                         break
                     continue
 
+                self.dead_hits_this_cycle = 0
+                results = []
                 for runner, task_id in (
                         (self.run_surfing_once, "seofast-surfing"),
                         (self.run_mails_once, "seofast-mails"),
@@ -6917,6 +7124,7 @@ class SeoFastEngine:
                     if self.stop_event.is_set():
                         break
                     result = runner(lists)
+                    results.append(result)
                     if result[0] == "captcha":
                         self._enter_blocked(
                             f"{result[1]} — Yandex SmartCaptcha tidak "
@@ -6928,7 +7136,19 @@ class SeoFastEngine:
                         break
                 if self.stop_event.is_set():
                     break
-                if not self._sleep_interruptible(random.randint(30, 60)):
+                # S3 (v4.3.4): pass tanpa verifikasi + task mati ->
+                # jeda panjang (10 menit), bukan 30-60 detik.
+                any_verified = any(r[0] == "ok" for r in results)
+                if not any_verified and self.dead_hits_this_cycle:
+                    self.emit(
+                        "SeoFast: pass tanpa verifikasi + "
+                        f"{self.dead_hits_this_cycle} task mati — jeda "
+                        f"{SEOFAST_DEAD_PASS_SLEEP_S // 60} menit "
+                        "sebelum siklus berikut.")
+                    if not self._sleep_interruptible(
+                            SEOFAST_DEAD_PASS_SLEEP_S):
+                        break
+                elif not self._sleep_interruptible(random.randint(30, 60)):
                     break
         finally:
             self.running = False
@@ -6957,6 +7177,18 @@ class SeoFastEngine:
                     "detail": info.get("detail", ""),
                     "time": info.get("time", ""),
                 })
+        # Dead-task (v4.3.4): tiap task mati = satu issue dengan
+        # first_seen (waktu penolakan pertama server).
+        for key in sorted(self.dead_tasks):
+            entry = self.dead_tasks[key]
+            issues.append({
+                "task": f"seofast-{entry['kind']}",
+                "outcome": "dead",
+                "detail": (f"Task #{entry['task_id']} ditolak server "
+                           f"({entry['reason']}) — dilewati; percobaan "
+                           f"ditolak: {entry['attempts']}."),
+                "time": entry["first_seen"],
+            })
         return ("degraded" if issues else "ok", issues)
 
     def snapshot(self):
@@ -6983,6 +7215,10 @@ class SeoFastEngine:
                 "verified_last_24h_rub": round(self.verified_last_24h(), 4),
                 "total_failed": self.total_failed,
                 "consecutive_fails": self.consecutive_fails,
+                "dead_tasks": {
+                    k: {kk: vv for kk, vv in v.items()
+                        if kk != "first_seen_ts"}
+                    for k, v in self.dead_tasks.items()},
                 "backoff_cycle": self.backoff_cycle,
                 "backoff_until": self.backoff_until,
                 "last_claim": self.last_claim,
@@ -7067,7 +7303,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.3",
+        "version": "4.3.4",
         **snap,
     })
 

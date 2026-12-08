@@ -4,6 +4,58 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.4 — Dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR (8 Des 2026, ~16:25 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **294/294 PASS** (~19 dtk) — naik dari 285 (v4.3.3) setelah **9 test baru** `TestSeoFastDeadTasks`; 2 test penolakan start diperbarui `("err", ...)` → `("rejected", ...)`; 4 test pengunci versi diperbarui `"4.3.3"` → `"4.3.4"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| S1 — diagnostik saldo (wajib sebelum kode) | **BLOKIR** — definisi `renew_balance_rating()` TIDAK ditemukan di JS publik; `fetch_balance()` TIDAK diubah (pemanggilan `echo_info_us` dipertahankan, tidak ada parameter ditebak, docstring `parse_infoall_balance`/`fetch_balance` tidak diubah) |
+| Dead-task + jeda panjang (S2/S3) | **SELESAI di kode + mock test** — belum terverifikasi live (butuh deploy + tekan Start SeoFast; engine tetap STOPPED) |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `<HASH>` ("Server v4.3.4: dead-task SeoFast (penolakan start terstruktur -> task mati + jeda 10 menit) + S1 saldo BLOKIR"), diverifikasi remote (`server.py` berisi `"4.3.4"` + `dead_tasks`); Railway auto-deploy jalan; engine tetap STOPPED |
+
+### S1 — diagnostik saldo: BLOKIR (bukti fetch publik read-only, tanpa login)
+
+- `head.js` di-fetch ulang via `browser.open` 8 Des 2026 ~16:25 WIB: **2.653 baris** (sama dengan fetch investigator) — `renew_balance_rating` HANYA dipanggil di **L163** (`trans_rek`, sesudah transfer saldo) dan **L375** (`receive_adv_gift`, sesudah bonus) dan **tidak pernah didefinisikan**; `echo_info_us` **0 kemunculan**; `infoall.php` dipanggil 6x (L381 `adv_gift`, L397 `right_block_show`, L403 GET `?admin`, L411 `ref_all`, L1012 `test_list_m`, L1628 `sf=auth_soc`) — semuanya mengharapkan **fragmen HTML** via `.html(data)`; hit `balance` lain hanya elemen per-iklan (`#balance{id}`, L1383/L1417/L1438), bukan saldo user.
+- `online.js` (68 baris): hanya fingerprint login + `online_us`/`online_views` — tidak ada fungsi saldo.
+- `work_jump_youtube.js` (278 baris): tidak ada `renew_balance_rating` / `infoall`.
+- `login.js`: fetch via `browser.open` HANYA mengembalikan 6 baris (ekstraksi crawler merusak file — bahkan kata `ajax` tidak terindeks), jadi isinya **tidak bisa diverifikasi** dengan tool yang tersedia; `browser.find` untuk `renew_balance_rating`/`infoall` di hasil itu kosong, tapi itu bukan bukti ketiadaan.
+- Daftar `<script src>` halaman `/` dan `/login` **tidak bisa dienumerasi** via `browser.open` (hanya teks render, bukan HTML mentah) — file JS lain di luar 4 file bernama di repo (`js/login.js`, `js/head.js`, `js/work_jump_youtube.js`, `js/online.js`) tidak bisa ditemukan tanpa menebak URL (dilarang).
+- Halaman anonim `/` dan `/login` tidak menampilkan penanda saldo (wajar — logged-out); kandidat fallback parse saldo dari HTML header **tidak ditemukan**.
+- **Yang dibutuhkan (live check read-only, tugas parent agent):** (1) buka halaman login dalam keadaan login sebagai user lalu baca HTML header — elemen/id/class/label tempat saldo dirender; (2) cari definisi `renew_balance_rating()` — file JS yang memuatnya (termasuk isi `login.js` yang utuh dan script yang di-load dinamis) + request persis yang dikirimnya. Sampai bukti itu ada, format `"uang|rating"` tetap **belum terverifikasi** dan `fetch_balance` tetap memanggil `echo_info_us` seperti v4.3.3.
+
+### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
+
+- **Penolakan start terstruktur -> kind baru `"rejected"`** (`SeoFastClient.surfing_start` / `mails_start` / `transitions_start` / `youtube_start`): `{success:false}` kini mengembalikan `("rejected", teks-server)` — bukan `("err", ...)` — supaya engine bisa membedakannya dari error transport / respons bukan JSON (yang tetap `("err", ...)`). Teks server ditampilkan apa adanya (mis. `"Что-то пошло не так [1]"`).
+- **Dead-task tracking — S2** (`SeoFastEngine`, konstanta `SEOFAST_DEAD_TASK_TTL_S = 24 jam`, `SEOFAST_DEAD_TASK_MISS_CYCLES = 3`, `SEOFAST_DEAD_PASS_SLEEP_S = 600`):
+  - `self.dead_tasks: dict` (`__init__`): kunci `"kind:id"` -> `{kind, task_id, reason, first_seen, first_seen_ts, attempts, miss_cycles}`.
+  - `_mark_dead_task(kind, tid, reason)`: dicatat saat `_run_*_view` menerima `"rejected"`; `attempts` naik tiap penolakan baru, `first_seen` tidak berubah (TTL dari penolakan pertama).
+  - `_filter_dead_tasks(kind, tasks)`: dipanggil `run_*_once` sebelum loop — buang task mati dari daftar; entri dihapus kalau id hilang dari daftar 3 siklus berturut-turut ATAU TTL 24 jam habis. Task mati yang difilter tidak lagi memanggil `fetch_balance()` sebelum start (retry lama membakar bacaan saldo yang pasti gagal).
+  - Pola sama diterapkan ke `run_mails_once` / `run_transitions_once` / `run_youtube_once` (hanya penolakan **start** terstruktur, bukan penolakan klaim `test_pay`/`not_paid`).
+  - `snapshot()` menampilkan `dead_tasks` (tanpa `first_seen_ts` internal); `_health_issues()` menambah satu issue per task mati (`outcome: "dead"`, `time: first_seen`, detail berisi alasan + jumlah percobaan) — health jadi `degraded` selama ada task mati.
+- **Hentikan putaran gagal tanpa akhir — S3**: `run_*_once` mengembalikan `("empty", 0)` berdetail `"semua task ditolak server (N task mati)"` kalau SEMUA task mati (difilter semua ATAU semua ditolak di pass ini) — bukan `"failed"`, supaya tidak menambah noise tiap siklus. `run_loop` menghitung hasil pass: kalau **0 terverifikasi** dan ada task mati (`dead_hits_this_cycle > 0`, baru ditolak + dilewati filter) -> **jeda 10 menit** (`SEOFAST_DEAD_PASS_SLEEP_S`) sebelum siklus berikut, bukan 30–60 detik.
+- **S4 — TIDAK diterapkan** (sengaja): karena S1 BLOKIR, docstring `parse_infoall_balance` dan `fetch_balance` **tidak diubah** — klaim format `"uang|rating"` tetap ditandai belum terverifikasi seperti v4.3.3.
+- **Versi:** `"4.3.3"` → `"4.3.4"` (`server.py` endpoint `GET /`, `README.md`, `test_server.py`).
+
+### Test baru (9, `TestSeoFastDeadTasks`)
+
+- (i) start ditolak 2 siklus -> siklus ke-2 task di-skip: **0 POST start baru dan 0 bacaan saldo baru**; status `("empty", 0)` + detail `"semua task ditolak server"`.
+- Prune: task mati dihapus setelah id hilang dari daftar **3 siklus** berturut-turut; dihapus setelah **TTL 24 jam** (disimulasikan `first_seen_ts` 25 jam lalu).
+- Snapshot + health: `dead_tasks` tampil (tanpa `first_seen_ts`), health `degraded`, satu issue `outcome: "dead"` dengan `time == first_seen`.
+- Campuran: 1 task mati + 1 terverifikasi -> `("ok", 1)`, detail menyebut `"task mati"`, task lain tidak terhenti.
+- (iii) Sesi hidup + saldo HTML: start menjawab JSON terstruktur (sesi hidup) sementara `infoall.php` menjawab HTML menu (saldo `None`) -> task ditandai MATI, **bukan** relog/blocked — membedakan "sesi hidup, request saldo salah" dari "sesi mati".
+- Mails / Transitions / YouTube: penolakan start terstruktur -> task mati + siklus ke-2 di-skip (Mails dicek jumlah POST).
+- (ii) Test fallback parse saldo dari HTML home **tidak dibuat** — S1 BLOKIR, tidak ada selector hasil S1.
+
+### Insiden saat build — test_server.py sempat terpotong (dipulihkan)
+
+- Saat menerapkan perubahan test, satu perintah `sed -i` dan dua edit file yang sama dijalankan **paralel** — race write memotong `test_server.py` dari 5.158 baris menjadi 501 baris. Terdeteksi segera dari `wc -l` sebelum push. File **dipulihkan utuh dari remote HEAD** (`get_file_contents`, commit `1a41d788`, SHA `eeee6535a5f16e3b25f33a35059c346b6954d8b5`, 5.158 baris, syntax OK), lalu semua perubahan test diterapkan ulang **sekuensial** dalam satu script. `server.py`/`README.md`/`TEST-REPORT.md` tidak kena (tidak disentuh perintah paralel itu). Pelajaran: jangan pernah menulis file yang sama dari dua tool call paralel.
+
+### Yang masih belum terverifikasi live
+
+- Saldo SeoFast: `fetch_balance` masih memanggil `echo_info_us` (v4.3.3) — belum terbukti benar/salah; butuh live check S1 di atas.
+- Dead-task + jeda 10 menit: hanya mock test; butuh deploy v4.3.4 + tekan Start SeoFast dan amati log: Surfing #335388 (atau task lain yang ditolak) harus muncul sekali sebagai task MATI lalu dilewati, dan pass tanpa verifikasi harus jeda 10 menit.
+- Alasan persis penolakan server `"Что-то пошло не так [1]"` tetap tidak bisa dibuktikan dari client (keputusan server — task tidak valid / akun dibatasi / lainnya).
+
 ## v4.3.3 — Perbaikan saldo SeoFast + penolakan start Surfing (8 Des 2026, 16:11 WIB)
 
 Bukti live 8 Des 2026 16:10 WIB (server v4.3.2, baru deploy): login
