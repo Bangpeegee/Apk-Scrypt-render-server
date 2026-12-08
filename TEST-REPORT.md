@@ -4,6 +4,29 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.4.4 — ROLLBACK ke Railpack: Docker GAGAL total (8 Des 2026, ~23:26 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **390/390 PASS** (lihat di bawah — jumlah test sama; hanya pengunci versi `\"4.4.3\"` → `\"4.4.4\"` di 5 tempat + pesan blocked WMRFast `Docker` → `Railpack`; logika engine tidak berubah) |
+| Sumber | Screenshot log Railway user (156414_127_shlf.jpg, 23:23 WIB): error gunicorn `"'$PORT' bukan nomor port yang valid"` MASIH muncul sampai 23:20:40 WIB (99 error) — dan deployment yang tampil MASIH SAMA (`87d54b20`, 23:09 WIB). Artinya Railway BELUM memulai deployment baru untuk v4.4.3 — perbaikan entrypoint tidak pernah ter-deploy. Dugaan kuat: Railway meng-override CMD Docker dengan start command lama yang tersimpan (`railpack.json` + `Procfile` sama-sama berisi `--bind 0.0.0.0:$PORT` yang dijalankan tanpa shell), jadi perbaikan entrypoint tidak pernah terpakai. Server down sejak 22:57 WIB. |
+| Pendekatan (KEPUTUSAN) | **ROLLBACK ke Railpack.** `Dockerfile` + `entrypoint.sh` DIHAPUS dari repo; `requirements.txt` kembali seperti v4.4.1 (tanpa `opencv-python-headless` + `pytesseract`); Railway kembali memakai Railpack yang terbukti jalan berminggu-minggu (startCommand yang sama mengekspansi `$PORT` lewat shell). Kode OCR (`solve_captcha_tesseract`, lazy import) TETAP ADA di `server.py` — tanpa cv2 ia mengembalikan `available=False` dan server TIDAK crash. |
+| Versi | `\"4.4.3\"` → `\"4.4.4\"` (`server.py` endpoint `GET /`, `README.md` 4 penanda versi, `test_server.py` 5 pengunci versi). |
+| Konsekuensi jujur | **WMRFast server kembali MENUNGGU CAPTCHA** seperti v4.4.0/v4.4.1 — Tesseract TIDAK tersedia di build Railpack. Ini kembali ke state sebelum Docker, BUKAN kegagalan baru. Klaim nyata WMRFast tetap belum pernah jalan dari server. |
+
+### Yang diubah (`server.py`, `test_server.py`, `requirements.txt`, `README.md` + HAPUS `Dockerfile`, `entrypoint.sh`)
+
+- **`Dockerfile`, `entrypoint.sh` (DIHAPUS):** dihapus dari repo (delete via GitHub API, diverifikasi baca balik — file benar-benar hilang dari remote).
+- **`server.py`:** entri changelog v4.4.4 di docstring + `\"version\": \"4.4.4\"`; pesan blocked WMRFast `Docker` → `Railpack`; komentar WMRFast diperbarui (rollback).
+- **`test_server.py`:** 5 pengunci versi `\"4.4.4\"`; test pesan blocked `Docker` → `Railpack`.
+- **`requirements.txt`:** kembali ke Flask + requests + gunicorn saja.
+- **`README.md`:** 4 penanda `version` sekarang `\"4.4.4\"`; bagian deploy kembali ke Railpack + catatan rollback di bagian WMRFast.
+
+### Yang masih belum terverifikasi live
+
+- **Deploy v4.4.4 harus dibuktikan live: `GET /` kembali HTTP 200 dengan `\"version\": \"4.4.4\"`, lalu START Kronaz + Aviso di /status (Aviso mungkin minta PIN baru) dan START WMRFast — ekspektasi: WMRFast MENUNGGU CAPTCHA (Tesseract tidak tersedia di Railpack), BUKAN error.**
+- **PERINGATAN DEPLOY: setiap deploy Railway me-restart semua engine — Aviso + Kronaz yang sedang jalan akan berhenti dan perlu START lagi di /status setelah deploy ini (Aviso mungkin minta PIN baru).**
+
 ## v4.4.3 — HOTFIX deploy: entrypoint.sh untuk $PORT (8 Des 2026, ~23:10 WIB)
 
 | Bagian | Hasil |

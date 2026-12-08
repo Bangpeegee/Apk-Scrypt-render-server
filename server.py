@@ -146,6 +146,25 @@ Python yang jalan di Render free tier:
     (exec gunicorn --bind "0.0.0.0:${PORT:-8000}" --workers 1
     --timeout 120) + Dockerfile CMD exec-form ["/entrypoint.sh"].
     Isi engine tidak berubah.
+  - v4.4.4 (ROLLBACK ke Railpack, 8 Des 2026 ~23:26 WIB): Docker
+    GAGAL total — deployment baru v4.4.3 bahkan tidak pernah
+    dimulai (deployment ID tetap 87d54b20 dari 23:09 WIB; error
+    '$PORT' terus muncul di log sampai 23:20:40 WIB, 99 error).
+    Dugaan kuat: Railway meng-override CMD Docker dengan start
+    command lama yang tersimpan (railpack.json + Procfile sama-sama
+    berisi "--bind 0.0.0.0:$PORT" yang dijalankan tanpa shell),
+    jadi perbaikan entrypoint tidak pernah terpakai. Rollback:
+    Dockerfile + entrypoint.sh DIHAPUS, requirements kembali
+    seperti v4.4.1 (tanpa opencv/pytesseract), Railway kembali
+    memakai Railpack yang terbukti jalan (startCommand yang sama
+    mengekspansi $PORT lewat shell). Konsekuensi JUJUR: OCR
+    Tesseract TIDAK tersedia di Railpack — WMRFast server kembali
+    MENUNGGU CAPTCHA seperti v4.4.0/v4.4.1 (bukan kegagalan baru,
+    melainkan kembali ke state sebelum Docker). Kode OCR
+    (solve_captcha_tesseract, lazy import) TETAP ADA di server.py
+    supaya bisa dipakai lagi kalau suatu saat pindah ke Docker
+    yang benar — tanpa cv2, ia mengembalikan available=False dan
+    login berhenti dengan alasan jelas, server TIDAK crash.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -303,10 +322,12 @@ SEOFAST_REFERRAL_CODE = "3212676"
 # generate_mt_token) — key ini BUKAN kredensial, melainkan konstanta
 # telemetri dari script; jangan disamakan dengan API key.
 # Captcha login: angka 5 digit (newcaptcha2.php) yang di-solve
-# script secara lokal pakai OpenCV+Tesseract — v4.4.2: server
+# script secara lokal pakai OpenCV+Tesseract — v4.4.2 server sempat
 # memakai Tesseract lokal yang sama (Docker + tesseract-ocr 5.3),
-# jadi login lanjut ke login_ajax.php + login.php; gagal baca
-# maks 5x -> MENUNGGU CAPTCHA.
+# tapi Docker GAGAL deploy di Railway dan di-rollback ke Railpack
+# (v4.4.4): di Railpack Tesseract TIDAK tersedia, jadi login kembali
+# berhenti di MENUNGGU CAPTCHA seperti v4.4.0/v4.4.1; gagal baca
+# maks 5x -> MENUNGGU CAPTCHA (kalau OCR tersedia).
 # OTP email subnet baru: parser parameter ajax_user3.php ada
 # (parse_subnet_otp_params), tapi tidak bisa teramati sebelum
 # captcha teratasi — engine berhenti di MENUNGGU OTP.
@@ -515,11 +536,12 @@ class Config:
     # WMRFast (v4.4.0) — kredensial HANYA lewat env var.
     # WMRFAST_USERNAME / WMRFAST_PASSWORD: akun wmrfast.com user
     # (diisi sendiri di Railway; username disamarkan di log/JSON).
-    # Captcha angka 5 digit login (newcaptcha2.php): v4.4.2 solve
-    # LOKAL pakai Tesseract (Docker + tesseract-ocr) — login
+    # Captcha angka 5 digit login (newcaptcha2.php): v4.4.2 sempat
+    # solve LOKAL pakai Tesseract (Docker + tesseract-ocr) — login
     # dilanjutkan ke login_ajax.php + login.php; gagal baca maks
-    # 5x -> MENUNGGU CAPTCHA. Kalau image server tanpa Tesseract,
-    # login berhenti di MENUNGGU CAPTCHA dengan alasan jelas.
+    # 5x -> MENUNGGU CAPTCHA. v4.4.4 ROLLBACK ke Railpack: Tesseract
+    # TIDAK tersedia, login berhenti di MENUNGGU CAPTCHA dengan
+    # alasan jelas (kode OCR tetap ada, lazy import).
     # WMRFAST_ENABLED: "1" = engine WMRFast jalan otomatis setelah
     # deploy; default "0" = STOPPED (mode aman — start manual lewat
     # POST /wmrfast/control atau tombol di /status).
@@ -2869,7 +2891,8 @@ class WmrfastClient:
         # PROBE OCR v4.4.1 — TIDAK LAGI dipakai login sejak v4.4.2
         # (dibiarkan demi kompatibilitas pemanggil lama).
         # ocr: callable (img_bytes, emit) -> (code|None, diag);
-        # default solve_captcha_tesseract (Tesseract lokal, Docker).
+        # default solve_captcha_tesseract (Tesseract lokal; TIDAK
+        # tersedia di build Railpack v4.4.4 — rollback Docker).
         # Di-inject test untuk mock OCR tanpa binary Tesseract.
         self.emit = emit
         self.session = session if session is not None else requests.Session()
@@ -3081,8 +3104,10 @@ class WmrfastClient:
                                    "situs berubah")
                 continue
             # Captcha angka 5 digit SELALU diminta script di titik
-            # ini. v4.4.2: solve LOKAL pakai Tesseract (Docker +
-            # tesseract-ocr) — porting solve_captcha script persis.
+            # ini. v4.4.2 sempat solve LOKAL pakai Tesseract (Docker +
+            # tesseract-ocr) — porting solve_captcha script persis;
+            # v4.4.4 rollback ke Railpack: Tesseract tidak tersedia,
+            # login berhenti di MENUNGGU CAPTCHA dengan alasan jelas.
             # Hasil HARUS persis 5 digit sebelum di-submit (kode 4
             # digit pasti ditolak server "noh"); gagal baca -> ambil
             # captcha baru di percobaan berikutnya (maks 5x).
@@ -3103,9 +3128,10 @@ class WmrfastClient:
             if not diag.get("available"):
                 return ("captcha",
                         "MENUNGGU CAPTCHA — OCR lokal (Tesseract) "
-                        "tidak tersedia di image server ini. Butuh "
-                        "deploy Docker + tesseract-ocr (v4.4.2); "
-                        "captcha angka 5 digit TIDAK PERNAH ditebak.")
+                        "tidak tersedia di build Railpack server ini "
+                        "(rollback v4.4.4 — Docker gagal deploy di "
+                        "Railway); captcha angka 5 digit TIDAK PERNAH "
+                        "ditebak.")
             shape = diag.get("shape")
             shape_s = (f"{shape[0]}x{shape[1]}" if shape
                        else "?")
@@ -9023,8 +9049,10 @@ class WmrfastEngine:
                       "WMRFAST_PASSWORD di Environment Variables "
                       "Railway, lalu tekan Start.")
             return
-        # v4.4.2: OCR captcha lokal (Tesseract, Docker) — TIDAK
-        # pakai solver Skipcha/Waryono lagi untuk WMRFast.
+        # v4.4.2 sempat OCR captcha lokal (Tesseract, Docker) —
+        # TIDAK pakai solver Skipcha/Waryono lagi untuk WMRFast.
+        # v4.4.4 ROLLBACK ke Railpack: Tesseract tidak tersedia,
+        # login berhenti di MENUNGGU CAPTCHA (kode OCR tetap ada).
         self.client = WmrfastClient(self.emit)
         self.running = True
         self._set_phase("running")
@@ -9262,7 +9290,7 @@ def health():
     snap["wmrfast"] = wmrfast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.4.3",
+        "version": "4.4.4",
         **snap,
     })
 
