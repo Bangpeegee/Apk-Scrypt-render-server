@@ -484,7 +484,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.0")
+        self.assertEqual(data["version"], "4.3.1")
 
 
 class TestHealth(unittest.TestCase):
@@ -1933,7 +1933,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.0")
+        self.assertEqual(data["version"], "4.3.1")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -2713,25 +2713,53 @@ class TestKronazCranePrepare(unittest.TestCase):
         self.assertIn("ERROR_ZERO_BALANCE", reason)
 
     def test_crane_locked_when_not_activated(self):
-        """Gate aktivasi: completed < required -> 'locked', jangan
-        spam claim."""
+        """v4.3.1 (PERUBAHAN PERILAKU — gate hard-block DIHAPUS):
+        gate bilang belum aktif (1/3) TAPI klaim TETAP dicoba, karena
+        gate terbukti salah baca (klaim manual user 8 Des 2026
+        berhasil padahal gate 0/1). Di sini klaim sukses -> outcome
+        "ok" + VERIFIED, bukan "locked" tanpa klaim."""
         now_ms = int(time.time() * 1000)
+        state = {"me_calls": 0, "crane_gets": 0}
 
         def handler(method, url, **kwargs):
-            if url == "https://kronaz.com/api/crane" and method == "GET":
+            if url == "https://kronaz.com/api/me":
+                state["me_calls"] += 1
+                bal = 10000 if state["me_calls"] == 1 else 10250
                 return FakeResponse(json.dumps(
-                    _kronaz_crane_state(now_ms, now_ms - 60000,
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/crane" and method == "GET":
+                state["crane_gets"] += 1
+                if state["crane_gets"] == 1:
+                    return FakeResponse(json.dumps(
+                        _kronaz_crane_state(now_ms, now_ms - 60000,
+                                            access_completed=1,
+                                            access_required=3)))
+                return FakeResponse(json.dumps(
+                    _kronaz_crane_state(now_ms, now_ms + 120000,
+                                        last_id=55,
                                         access_completed=1,
                                         access_required=3)))
+            if url == "https://kronaz.com/api/crane/prepare":
+                return FakeResponse(json.dumps({"required": False}))
+            if url == "https://kronaz.com/api/crane/claim":
+                return FakeResponse(json.dumps(
+                    {"claim": {"id": 55, "reward": 2500,
+                               "flight": json.dumps({"land": now_ms})},
+                     "now": now_ms}))
+            if url == "https://kronaz.com/api/crane/finish":
+                return FakeResponse("OK")
             return FakeResponse("not found", 404)
 
         eng = self._engine(handler)
-        outcome, reason = eng.run_crane_once()
-        self.assertEqual(outcome, "locked")
-        self.assertIn("1/3", reason)
+        outcome, _ = eng.run_crane_once()
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(eng.total_verified_claims, 1)
         claims = [c for c in eng.client.session.calls
                   if c[1].endswith("/api/crane/claim")]
-        self.assertEqual(claims, [])
+        self.assertEqual(len(claims), 1)
+        # Isi gate mentah dicatat ke log (bukan diam-diam dilewat).
+        self.assertTrue(any("gate aktivasi 1/3" in line
+                            for line in eng.log_lines))
 
     def test_verify_404_falls_back_to_captcha_token(self):
         """Verify 404 (endpoint tidak ada) -> fallback captchaToken
@@ -2775,6 +2803,214 @@ class TestKronazCranePrepare(unittest.TestCase):
         self.assertFalse(server.valid_turnstile_token("pendek"))
         self.assertFalse(server.valid_turnstile_token("ERROR_X" * 30))
         self.assertFalse(server.valid_turnstile_token("a" * 99))
+
+
+class TestKronazCrane431(unittest.TestCase):
+    """v4.3.1 — perbaikan Crane: gate tidak lagi hard-block (klaim
+    tetap dicoba walau gate bilang terkunci), penolakan klaim karena
+    aktivasi -> "locked" (bukan spam 6x), finish di-retry 4x juga pada
+    error/transport/HTTP-error, finish gagal TIDAK PERNAH sukses."""
+
+    def _engine(self, handler):
+        eng = server.KronazEngine()
+        eng.client = server.KronazClient(lambda m: None,
+                                         session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        eng._sleep_with_keepalive = lambda s: True
+        return eng
+
+    def _handler(self, access_completed=3, access_required=3,
+                 claim_error=None, finish_mode="ok",
+                 balance_after=10250, land_offset_ms=0):
+        """Fake Crane lengkap. finish_mode: "ok" | "http404" |
+        "transport" (RequestException) | "error_json" | "still_falling".
+        Mengembalikan (handler, state) — state berisi hitungan calls."""
+        now_ms = int(time.time() * 1000)
+        state = {"me_calls": 0, "crane_gets": 0, "finish_calls": 0,
+                 "claim_calls": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                state["me_calls"] += 1
+                bal = 10000 if state["me_calls"] == 1 else balance_after
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/crane" and method == "GET":
+                state["crane_gets"] += 1
+                if state["crane_gets"] == 1:
+                    return FakeResponse(json.dumps(
+                        _kronaz_crane_state(
+                            now_ms, now_ms - 60000,
+                            access_completed=access_completed,
+                            access_required=access_required)))
+                return FakeResponse(json.dumps(
+                    _kronaz_crane_state(
+                        now_ms, now_ms + 120000, last_id=55,
+                        access_completed=access_completed,
+                        access_required=access_required)))
+            if url == "https://kronaz.com/api/crane/prepare":
+                return FakeResponse(json.dumps({"required": False}))
+            if url == "https://kronaz.com/api/crane/claim":
+                state["claim_calls"] += 1
+                if claim_error is not None:
+                    return FakeResponse(
+                        json.dumps({"error": claim_error}))
+                return FakeResponse(json.dumps(
+                    {"claim": {"id": 55, "reward": 2500,
+                               "flight": json.dumps(
+                                   {"land": now_ms + land_offset_ms})},
+                     "now": now_ms}))
+            if url == "https://kronaz.com/api/crane/finish":
+                state["finish_calls"] += 1
+                if finish_mode == "http404":
+                    return FakeResponse("not found", 404)
+                if finish_mode == "transport":
+                    raise server.requests.RequestException("putus")
+                if finish_mode == "error_json":
+                    return FakeResponse(json.dumps({"error": "busy"}))
+                if finish_mode == "still_falling":
+                    return FakeResponse("ещё продолжается")
+                return FakeResponse("OK")
+            return FakeResponse("not found", 404)
+
+        return handler, state
+
+    def test_gate_locked_still_claims(self):
+        """(a) Gate bilang terkunci (0/3, kasus live 8 Des 2026) TAPI
+        klaim tetap dicoba -> finish -> VERIFIED."""
+        handler, state = self._handler(access_completed=0,
+                                       access_required=3)
+        eng = self._engine(handler)
+        outcome, _ = eng.run_crane_once()
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(state["claim_calls"], 1)
+        self.assertEqual(state["finish_calls"], 1)
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertTrue(any("gate aktivasi 0/3" in line
+                            for line in eng.log_lines))
+
+    def test_claim_activation_error_is_locked(self):
+        """(b) Server menolak klaim dengan error aktivasi -> outcome
+        "locked", klaim dicoba SEKALI (bukan 6x), finish tidak jalan."""
+        handler, state = self._handler(
+            access_completed=0, access_required=3,
+            claim_error="Активация крана: выполните задания")
+        eng = self._engine(handler)
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "locked")
+        self.assertIn("belum aktif", reason)
+        self.assertEqual(state["claim_calls"], 1)
+        self.assertEqual(state["finish_calls"], 0)
+
+    def test_claim_activation_error_variants(self):
+        """Helper is_activation_error: aktivasi/access/tugas (ID) dan
+        Активация/задание (RU) -> True; error biasa -> False."""
+        is_act = server.KronazClient.is_activation_error
+        self.assertTrue(is_act({"error": "Crane belum aktif"}))
+        self.assertTrue(is_act({"error": "Активация крана"}))
+        self.assertTrue(is_act({"error": "selesaikan 1 tugas dulu"}))
+        self.assertTrue(is_act({"error": "access denied: crane"}))
+        self.assertTrue(is_act({"error": "выполните задания"}))
+        self.assertFalse(is_act({"error": "busy, try later"}))
+        self.assertFalse(is_act({"_transport": "putus"}))
+        self.assertFalse(is_act({"ok": True}))
+
+    def test_full_flow_land_wait_finish_verified(self):
+        """(c) Alur penuh: claim -> tunggu land (3 dtk ke depan) ->
+        finish -> delta VERIFIED."""
+        handler, state = self._handler(land_offset_ms=3000)
+        eng = self._engine(handler)
+        sleeps = []
+        eng._sleep_with_keepalive = lambda s: sleeps.append(s) or True
+        outcome, _ = eng.run_crane_once()
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.0025)
+        # Tunggu jatuh benar-benar dijalani (land + 0,8 dtk).
+        self.assertTrue(any(s >= 3.8 for s in sleeps),
+                        f"tunggu jatuh tidak dijalani: {sleeps}")
+
+    def test_finish_http404_is_failed_not_success(self):
+        """(d) Finish 404 (4x) -> FAILED, bukan sukses — WALAU state
+        cocok (last.id == claimId, reward > 0) DAN delta saldo naik.
+        Counter verified TIDAK naik, record "FAILED"."""
+        handler, state = self._handler(finish_mode="http404")
+        eng = self._engine(handler)
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("finish gagal", reason)
+        self.assertIn("404", reason)
+        self.assertEqual(state["finish_calls"], 4)
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "FAILED")
+
+    def test_finish_error_json_retried_4x_failed(self):
+        """(d2) Finish balas JSON {"error": ...} (HTTP 200) -> di-retry
+        4x lalu FAILED, bukan sukses."""
+        handler, state = self._handler(finish_mode="error_json")
+        eng = self._engine(handler)
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("finish gagal", reason)
+        self.assertEqual(state["finish_calls"], 4)
+        self.assertEqual(eng.total_verified_claims, 0)
+
+    def test_finish_still_falling_4x_then_failed(self):
+        """(d3) Finish selalu "ещё продолжается" 4x -> FAILED dengan
+        alasan spesifik (bukan sukses, bukan "gagal" generik)."""
+        handler, state = self._handler(finish_mode="still_falling")
+        eng = self._engine(handler)
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("masih jatuh", reason)
+        self.assertEqual(state["finish_calls"], 4)
+        self.assertEqual(eng.total_verified_claims, 0)
+
+    def test_finish_transport_error_retried_4x(self):
+        """(e) Finish error transport (koneksi putus) -> di-retry
+        sampai 4x, lalu FAILED (bukan `break` di percobaan pertama)."""
+        handler, state = self._handler(finish_mode="transport")
+        eng = self._engine(handler)
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("finish gagal", reason)
+        self.assertEqual(state["finish_calls"], 4)
+        self.assertEqual(eng.total_verified_claims, 0)
+
+    def test_finish_error_classifier(self):
+        """Unit helper finish_error: sukses -> None; masih jatuh /
+        error / transport / HTTP-error -> string alasan."""
+        fe = server.KronazClient.finish_error
+        self.assertIsNone(fe("OK"))
+        self.assertIsNone(fe("Успешно"))
+        self.assertIsNone(fe({"ok": True}))
+        self.assertIsNotNone(fe("ещё продолжается"))
+        self.assertIsNotNone(fe("Падение"))
+        self.assertIsNotNone(fe('{"error": "busy"}'))
+        self.assertIsNotNone(fe({"error": "busy"}))
+        self.assertIsNotNone(fe({"_transport": "putus", "_code": 0}))
+        err404 = fe({"_raw": "not found", "_code": 404})
+        self.assertIn("404", err404)
+
+    def test_fall_wait_seconds_and_bad_land(self):
+        """Audit fall_wait_s v4.3.1: land dalam DETIK dikali 1000;
+        land string aneh tidak crash (default 2 dtk)."""
+        # now_ms di batas detik persis supaya konversi detik -> ms
+        # eksak (kalau tidak, trunkasi //1000 menggeser ~1 detik).
+        now_ms = int(time.time()) * 1000
+        claim_sec = {"flight": json.dumps(
+            {"land": now_ms // 1000 + 3})}
+        self.assertAlmostEqual(
+            server.KronazClient.fall_wait_s(claim_sec, now_ms), 3.0,
+            places=1)
+        claim_bad = {"flight": json.dumps({"land": "abc"})}
+        self.assertEqual(
+            server.KronazClient.fall_wait_s(claim_bad, now_ms), 2.0)
+        claim_str = {"flight": json.dumps(
+            {"land": str(now_ms + 5000)})}
+        self.assertAlmostEqual(
+            server.KronazClient.fall_wait_s(claim_str, now_ms), 5.0,
+            places=1)
 
 
 class TestKronazSurfing(unittest.TestCase):
@@ -3349,7 +3585,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.0")
+        self.assertEqual(data["version"], "4.3.1")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -4367,7 +4603,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.0")
+        self.assertEqual(data["version"], "4.3.1")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")

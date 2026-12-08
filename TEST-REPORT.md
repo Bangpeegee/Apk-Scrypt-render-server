@@ -4,6 +4,85 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.1 — Perbaikan Kronaz Crane, bot #3 (8 Des 2026, 15:07–15:15 WIB)
+
+Perintah user 15:07 WIB ("Kronaz perbaiki dong"): Crane engine tetap
+LOCKED dan 0 klaim terverifikasi, padahal klaim manual user di
+kronaz.com/crane 14:47 WIB BERHASIL dan saldo naik 0,14 → 0,16 RUB.
+File yang diunggah user (`Kronaz_102_m80w.zip`) berisi bot.php v1 yang
+IDENTIK dengan referensi `KRONAZ-BOT-REFERENCE.php` — alurnya
+(claim → tunggu land → finish → verifikasi) sudah dipakai sebagai
+pembanding. **Koreksi atas diagnosis awal:** finish SUDAH ADA di
+server (bukan "tidak ada finish") — yang diperbaiki adalah celah di
+jalur gate + finish. Engine SeoFast (bot #4, v4.3.0) TIDAK disentuh.
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **260/260 PASS** (4,1–4,7 dtk) — naik dari 250 (v4.3.0); **10 test baru** (9 di `TestKronazCrane431` + 1 update perilaku gate), 4 asersi versi lama `"4.3.0"` diperbarui ke `"4.3.1"`; SeoFast tidak regresi (semua test SeoFast lolos) |
+| Klaim Crane sungguhan pasca-perbaikan | **BELUM** — butuh deploy v4.3.1 + tekan Start Kronaz dengan kredensial asli; gate 0/1, efek finish, dan perilaku gate setelah 1 tugas Jobs diselesaikan user masih belum terverifikasi live |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `<COMMIT>` ("Server v4.3.1: Perbaikan Kronaz Crane ..."), diverifikasi remote (`server.py` berisi `"4.3.1"` + `finish_error` + `is_activation_error`); Railway auto-deploy jalan; engine tetap STOPPED |
+
+### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
+
+- **Gate tidak lagi hard-block** (`KronazEngine.run_crane_once`):
+  `completed < required` tidak lagi `return ("locked", ...)` tanpa
+  mencoba klaim. Isi gate mentah (`access` JSON + `completed/required`)
+  dicatat ke log, lalu klaim TETAP dicoba (prepare → verify → claim).
+  LOCKED hanya kalau server MENOLAK klaim dengan error aktivasi —
+  `KronazClient.is_activation_error` (baru): pesan mengandung
+  aktivasi / access / Активация / tugas (atau padanan Rusia
+  `активац`/`задани`/`не актив`) → outcome `("locked", ...)` langsung
+  (klaim dicoba 1x, bukan 6x; run_loop cek ulang 10 menit lagi).
+- **Finish — audit + perbaikan** (`KronazClient._request_raw`,
+  `KronazClient.finish_error` (baru), `run_crane_once`):
+  `_request_raw` tidak lagi menelan error transport/HTTP jadi string
+  kosong (transport → `{"_transport": ...}`, HTTP ≥ 400 →
+  `{"_raw": ..., "_code": ...}` — satu-satunya pemakai adalah
+  `crane_finish`). Loop finish retry sampai 4x JUGA pada
+  error/transport/HTTP-error (bukan cuma "ещё продолжается"/"Падение"),
+  jeda 0,7 detik. Sukses HANYA kalau finish OK + `last.id == claimId`
+  DAN reward > 0 + delta saldo VERIFIED; finish gagal → `("failed",
+  "Crane: finish gagal: ...")` dengan alasan spesifik. **Celah
+  counter yang ditemukan saat audit:** jalur gagal lama memanggil
+  `_record_task(..., "FAILED" if not done else ver, ...)` — kalau
+  finish gagal tapi state cocok + delta naik, `ver` = "VERIFIED" dan
+  `_record_task` menaikkan `total_verified_claims`; sekarang jalur
+  gagal selalu "FAILED" kalau `finish_error` bukan None.
+- **Audit `fall_wait_s` + `claimed_state`**: `land` dibaca lenient
+  via `parse_decimal_lenient` (bukan `int()` mentah — crash kalau
+  land string aneh); land dalam DETIK (epoch ~1,7e9) dikali 1000
+  supaya tidak dihitung sudah lewat (finish terlalu dini).
+- **Versi:** `"4.3.0"` → `"4.3.1"` (`server.py`, endpoint `GET /`).
+
+### Test baru (10)
+
+- `TestKronazCrane431` (9): (a) gate 0/3 tapi klaim tetap dicoba →
+  finish → VERIFIED; (b) klaim ditolak error aktivasi
+  ("Активация крана: выполните задания") → "locked", klaim 1x,
+  finish 0x; varian `is_activation_error` (ID + RU, positif +
+  negatif); (c) alur penuh claim → tunggu land 3 dtk → finish →
+  delta VERIFIED; (d) finish HTTP 404 4x → FAILED (walau state cocok
+  + delta naik), counter verified 0, record "FAILED"; finish JSON
+  `{"error": ...}` 4x → FAILED; finish selalu "ещё продолжается" 4x
+  → FAILED "masih jatuh"; (e) finish error transport 4x → FAILED;
+  unit `finish_error`; unit `fall_wait_s` (land detik + land string
+  aneh). (f) `test_crane_locked_when_not_activated` (lama)
+  DIPERBARUI ke perilaku baru v4.3.1 — test ini mengunci perilaku
+  hard-block yang dihapus, jadi diubah (bukan dihapus): gate 1/3 +
+  klaim sukses → "ok" + VERIFIED + log gate mentah.
+
+### Yang masih belum terverifikasi live
+
+- Klaim Crane nyata pasca-perbaikan (gate 0/1 → klaim → finish →
+  VERIFIED) — butuh Start Kronaz di Railway setelah deploy.
+- Efek finish yang sebenarnya di situs (apakah reward dikreditkan
+  oleh finish, bukan oleh claim).
+- Perilaku gate setelah user menyelesaikan 1 tugas Jobs (apakah
+  `access.completed` jadi 1/3 atau tetap 0/1).
+- Pesan error aktivasi persis dari server saat klaim ditolak (teks
+  Rusia yang sesungguhnya — pemetaan kata kunci diuji dari contoh
+  "Активация крана: выполните задания").
+
 ## v4.3 — Engine SeoFast, bot #4 (8 Des 2026, 14:37–14:55 WIB)
 
 SeoFast (seo-fast.bz, PTC Rusia keluarga Aviso/Kronaz) diintegrasikan

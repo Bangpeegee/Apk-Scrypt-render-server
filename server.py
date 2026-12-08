@@ -2821,7 +2821,13 @@ class KronazClient:
 
     def _request_raw(self, method, url, payload=None, referer=None):
         """HTTP -> TEKS mentah (finish Crane mengembalikan string,
-        bukan JSON — seperti script: cek "ещё продолжается")."""
+        bukan JSON — seperti script: cek "ещё продолжается").
+
+        v4.3.1: error transport / HTTP-error TIDAK LAGI ditelan jadi
+        string kosong (itu membuat loop finish mengira respons sukses
+        lalu `break` — celah finish). Transport -> {"_transport": ...,
+        "_code": 0}; HTTP >= 400 -> {"_raw": teks, "_code": status}.
+        Satu-satunya pemakai adalah crane_finish."""
         try:
             if method == "POST":
                 r = self.session.post(
@@ -2830,9 +2836,12 @@ class KronazClient:
             else:
                 r = self.session.get(url, headers=self._headers(referer),
                                      timeout=30)
-        except requests.RequestException:
-            return ""
-        return r.text or ""
+        except requests.RequestException as e:
+            return {"_transport": str(e), "_code": 0}
+        text = r.text or ""
+        if r.status_code >= 400:
+            return {"_raw": text[:400], "_code": r.status_code}
+        return text
 
     def api(self, path, data=None, referer=None):
         """GET kalau data None, POST JSON kalau tidak (persis script:
@@ -3033,6 +3042,58 @@ class KronazClient:
             {"claimId": claim_id}, f"{KRONAZ_HOST}/crane")
 
     @staticmethod
+    def finish_error(resp):
+        """Klasifikasi respons POST /api/crane/finish (v4.3.1) ->
+        None kalau SUKSES, atau string alasan kalau harus di-retry /
+        dilaporkan gagal: "masih jatuh", error JSON/HTTP, transport.
+        Loop finish memakai ini supaya error/transport ikut di-retry
+        sampai 4x (seperti script v2), bukan `break` di percobaan
+        pertama."""
+        if isinstance(resp, dict):
+            if resp.get("_transport"):
+                return KronazClient._err_text(resp)
+            code = resp.get("_code") or 0
+            if code and code >= 400:
+                return (f"HTTP {code}: "
+                        f"{KronazClient._err_text(resp)}")
+            if resp.get("error"):
+                return KronazClient._err_text(resp)
+            return None
+        text = resp if isinstance(resp, str) else ""
+        # JSON string berisi {"error": ...} (finish mengembalikan
+        # string JSON-encoded, seperti script v2).
+        try:
+            parsed = json.loads(text) if text else None
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return KronazClient._err_text(parsed)
+        if "ещё продолжается" in text or "Падение" in text:
+            return "Crane masih jatuh (ещё продолжается)"
+        low = text.lower()
+        if any(k in low for k in ("error", "ошибк", "не удалось",
+                                  "failed")):
+            return KronazClient._err_text(resp)
+        return None
+
+    @staticmethod
+    def is_activation_error(resp):
+        """Apakah penolakan klaim berarti Crane belum aktif (bukan
+        error sementara)? True kalau pesan mengandung aktivasi /
+        access / Активация / tugas (atau padanan Rusianya). Dipakai
+        loop claim v4.3.1: penolakan semacam ini -> outcome "locked"
+        (cek ulang 10 menit lagi), bukan spam retry 6x."""
+        if isinstance(resp, dict):
+            text = str(resp.get("error") or resp.get("message")
+                       or resp.get("_raw") or "")
+        else:
+            text = str(resp or "")
+        low = text.lower()
+        return any(k in low for k in (
+            "aktivasi", "активац", "access", "tugas", "задани",
+            "не актив", "crane belum aktif"))
+
+    @staticmethod
     def crane_access(state):
         """Gate aktivasi Crane (frontend: dialog "Активация крана"):
         state["access"] = {required, completed}. -> (required,
@@ -3079,9 +3140,15 @@ class KronazClient:
             now = int(state.get("now") or time.time() * 1000)
         except (TypeError, ValueError):
             now = int(time.time() * 1000)
+        # v4.3.1: land dibaca lenient (bukan int() mentah — crash
+        # kalau land string aneh) + samakan detik -> ms.
+        land_val = parse_decimal_lenient(flight.get("land"))
+        land_ms = int(land_val) if land_val else 0
+        if land_ms and land_ms < 1e12:
+            land_ms *= 1000
         return {
             "reward_rub": cls.micro_to_rub(last.get("reward")),
-            "land": int(flight.get("land") or 0),
+            "land": land_ms,
             "rescued": int(last.get("rescued") or 0),
             "next_at": int(last.get("next_at") or 0),
             "now": now,
@@ -3278,15 +3345,23 @@ class KronazClient:
     def fall_wait_s(claim, now_ms=None):
         """Berapa detik menunggu sampai Crane jatuh (land - now),
         dibatasi KRONAZ_FALL_WAIT_MAX_S; kalau land tidak ada -> 2 dtk
-        (default script)."""
+        (default script).
+
+        v4.3.1 (audit): land dibaca lenient via parse_decimal_lenient
+        (int() mentah crash kalau land string aneh seperti "12.5"
+        atau "abc"); land dalam DETIK (epoch ~1,7e9) dikali 1000
+        supaya tidak dihitung sudah lewat (need 0 -> finish terlalu
+        dini). land ms (epoch ~1,7e12) dipakai apa adanya."""
         if not isinstance(claim, dict):
             return 2.0
         flight = KronazClient._parse_flight(claim.get("flight"))
-        land = int(flight.get("land") or 0)
+        land = parse_decimal_lenient(flight.get("land"))
         if not land:
             return 2.0
         if now_ms is None:
             now_ms = int(time.time() * 1000)
+        if land < 1e12:
+            land = land * 1000.0
         need = max(0.0, (land - now_ms) / 1000.0)
         return min(need, float(KRONAZ_FALL_WAIT_MAX_S))
 
@@ -5000,10 +5075,13 @@ class KronazEngine:
     def run_crane_once(self):
         """Satu ronde Crane (alur FRONTEND — crane-ui.mjs +
         crane-captcha-ui.mjs, bukan script v2 mentah): state -> gate
-        aktivasi -> tunggu cooldown -> prepare -> (solve Turnstile via
-        Waryono kalau required + verify) -> claim {captcha:{id}} ->
-        tunggu jatuh -> finish -> verifikasi (last.id == claimId DAN
-        reward > 0, aturan v2) + delta saldo.
+        aktivasi (DICATAT saja, v4.3.1: tidak lagi hard-block — klaim
+        tetap dicoba; LOCKED hanya kalau server menolak klaim dengan
+        error aktivasi) -> tunggu cooldown -> prepare -> (solve
+        Turnstile via Waryono kalau required + verify) -> claim
+        {captcha:{id}} -> tunggu jatuh -> finish (retry 4x juga pada
+        error/transport) -> verifikasi (finish OK + last.id == claimId
+        DAN reward > 0, aturan v2) + delta saldo.
         -> ("ok", jeda_pasca_ronde) | ("wait", detik) | ("failed", alasan)
         | ("relog", 0) | ("blocked", alasan) | ("waiting", alasan)
         | ("locked", alasan) | ("stop", 0)."""
@@ -5020,11 +5098,20 @@ class KronazEngine:
             return ("blocked", "Crane: tantangan captcha di /api/crane")
 
         required, completed = KronazClient.crane_access(state)
+        # v4.3.1: gate TIDAK LAGI hard-block. Bukti 8 Des 2026: klaim
+        # manual user di kronaz.com/crane BERHASIL padahal gate bilang
+        # 0/1 tugas (gate kemungkinan menghitung tugas Jobs, bukan
+        # klaim Crane — atau field gate salah dibaca). Isi gate mentah
+        # dicatat ke log, lalu klaim TETAP dicoba. LOCKED hanya kalau
+        # server MENOLAK klaim dengan error aktivasi (lihat loop claim
+        # di bawah) — dan itu pun cek ulang 10 menit lagi, bukan spam.
         if completed < required:
-            return ("locked",
-                    f"Crane belum aktif: {completed}/{required} tugas — "
-                    "selesaikan tugas dulu (aktivasi kran), bukan spam "
-                    "claim.")
+            raw_access = (state or {}).get("access")
+            self.emit(
+                f"Crane: gate aktivasi {completed}/{required} "
+                f"(access mentah: "
+                f"{json.dumps(raw_access, ensure_ascii=False)}) — "
+                "tetap coba klaim, gate pernah salah baca.")
 
         cooldown = KronazClient.cooldown_s(state)
         if cooldown > 0.5:
@@ -5121,6 +5208,14 @@ class KronazEngine:
                     and isinstance(claim_resp.get("claim"), dict)):
                 break
             last_err = KronazClient._err_text(claim_resp)
+            # v4.3.1: server menolak klaim karena Crane belum aktif ->
+            # outcome "locked" (run_loop cek ulang 10 menit lagi),
+            # JANGAN spam retry 6x.
+            if KronazClient.is_activation_error(claim_resp):
+                return ("locked",
+                        f"Crane belum aktif — server menolak klaim: "
+                        f"{last_err} (gate: {completed}/{required} "
+                        "tugas). Selesaikan tugas dulu.")
             if attempt < KRONAZ_MAX_CLAIM_TRIES - 1:
                 if not self._sleep_interruptible(1.5):
                     return ("stop", 0)
@@ -5155,25 +5250,32 @@ class KronazEngine:
         if not self._sleep_with_keepalive(need + KRONAZ_FALL_WAIT_EXTRA_S):
             return ("stop", 0)
 
-        # Finish (coba sampai 4x; "ещё продолжается"/"Падение" =
-        # masih jatuh — tunggu 0,7 detik lalu ulang).
+        # Finish (coba sampai 4x — seperti script v2). v4.3.1: retry
+        # JUGA pada error/transport/HTTP-error, bukan cuma saat
+        # "masih jatuh" — loop lama `break` pada respons lain apa pun
+        # termasuk error, jadi finish gagal di percobaan pertama
+        # langsung lolos ke verifikasi. Jeda 0,7 detik antar percobaan.
         finish_raw = ""
+        finish_error = None
         for attempt in range(KRONAZ_MAX_FINISH_TRIES):
             if self.stop_event.is_set():
                 return ("stop", 0)
             finish_raw = self.client.crane_finish(cid)
-            text = (finish_raw if isinstance(finish_raw, str)
-                    else json.dumps(finish_raw, ensure_ascii=False))
-            if "ещё продолжается" in text or "Падение" in text:
+            finish_error = KronazClient.finish_error(finish_raw)
+            if finish_error is None:
+                break
+            if attempt < KRONAZ_MAX_FINISH_TRIES - 1:
                 if not self._sleep_interruptible(0.7):
                     return ("stop", 0)
-                continue
-            break
-        if KronazClient._looks_like_captcha(
-                finish_raw if isinstance(finish_raw, str) else ""):
+        finish_text = (finish_raw if isinstance(finish_raw, str)
+                       else json.dumps(finish_raw, ensure_ascii=False))
+        if KronazClient._looks_like_captcha(finish_text):
             return ("blocked", "Crane: tantangan captcha saat finish")
 
         # Verifikasi v2: last.id == claimId DAN reward > 0 (+ delta).
+        # v4.3.1: finish gagal (finish_error bukan None) TIDAK PERNAH
+        # dihitung sukses — sukses HANYA kalau finish OK + state cocok
+        # + delta saldo terverifikasi.
         st = KronazClient.claimed_state(self.client.crane_state(), cid)
         balance_after = KronazClient.balance_rub(self.client.me())
         self._set_balance(balance_after)
@@ -5181,7 +5283,7 @@ class KronazEngine:
         rep = st["reward_rub"] if st else reported
         ver_reported, ver = verify_task_reward(rep, balance_before,
                                                balance_after)
-        if done and ver == "VERIFIED":
+        if finish_error is None and done and ver == "VERIFIED":
             self.waiting_reason = None
             self._record_task("crane", ver_reported, balance_before,
                               balance_after, ver,
@@ -5189,12 +5291,23 @@ class KronazEngine:
             self.emit(f"Crane: selesai — VERIFIED, "
                       f"+{ver_reported} RUB.")
             return ("ok", self._crane_post_wait())
-        reason = (f"finish gagal: {KronazClient._err_text(finish_raw)}"
-                  if not done else
-                  "reward tidak terverifikasi dari saldo")
+        if finish_error is not None:
+            reason = f"finish gagal: {finish_error}"
+        elif not done:
+            reason = ("finish OK tapi klaim tidak cocok di state "
+                      "terbaru (last.id/reward)")
+        else:
+            reason = "reward tidak terverifikasi dari saldo"
         self._record_task("crane", ver_reported, balance_before,
                           balance_after,
-                          "FAILED" if not done else ver,
+                          # v4.3.1: finish gagal -> SELALU "FAILED"
+                          # (bukan `ver`): `ver` bisa "VERIFIED" dari
+                          # delta/state walau finish 404, dan _record_task
+                          # menaikkan total_verified_claims untuk
+                          # "VERIFIED" — klaim gagal akan terhitung
+                          # sukses di dashboard.
+                          "FAILED" if (finish_error is not None
+                                       or not done) else ver,
                           f"crane: {reason[:120]}", reason)
         self.emit(f"Crane: {reason}")
         return ("failed", f"Crane: {reason}")
@@ -6765,7 +6878,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.0",
+        "version": "4.3.1",
         **snap,
     })
 

@@ -242,7 +242,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 | **Login** | POST `/api/auth/login` `{identifier, password}` (Referer `/login`) → user; cookies dipertahankan. Sesi diverifikasi lewat GET `/api/me` (saldo kopeck /100 = RUB, level). |
 | **Referral** | Kunjungi `https://kronaz.com/?ref=13859` sebelum SETIAP login (hardcode `13859`). Login **tidak pernah diblokir** kalau kunjungan referral gagal. Di UI **tidak ada tulisan "referral"** (permintaan user) — kunjungan tetap jalan di belakang layar. Atribusi server tidak bisa diverifikasi dari client. |
 | **Bonus harian** | POST `/api/experience/daily` 1x/hari (dari script). |
-| **Crane** | GET `/api/crane` → tunggu cooldown (`last.next_at - now`) → POST `/api/crane/prepare {requestId}` → kalau challenge `required: true` dan tipe `turnstile`, solve via **Waryono** (`WARYONO_API_KEY`, `action:"crane_claim"`, `cData: nonce`, deadline 300 detik, poll tiap 3 detik, token valid ≥100 karakter) → POST `/api/crane/captcha/verify {requestId, captcha: {id, token}}` → POST `/api/crane/claim {requestId, captcha: {id}}` (objek, bukan token mentah). Kalau verify 404 (endpoint tidak ada) → fallback `captchaToken` gaya script v2. Kalau challenge `pictures`/`math`/`combined` → **BLOCKED dengan alasan spesifik, jangan ditebak** (solver Turnstile tidak bisa). Kalau `prepare` tidak required → claim langsung. Kalau Crane belum aktif (`access.required > access.completed` — "Активация крана", butuh selesaikan N tugas dulu) → status `locked`, jangan spam claim. → tunggu sampai `flight.land` → POST `/api/crane/finish {claimId}` (coba sampai 4x; "ещё продолжается"/"Падение" = masih jatuh) → verifikasi via GET `/api/crane` (klaim terakhir id == claimId DAN reward > 0) + **delta saldo ≥ reward**. Cooldown sesudah ronde = cooldown crane + acak 13–18 detik. Tidak ada batas klaim (loop selamanya). Keep-alive ringan GET `/api/me` tiap 90 detik saat menunggu lama. |
+| **Crane** | GET `/api/crane` → tunggu cooldown (`last.next_at - now`) → POST `/api/crane/prepare {requestId}` → kalau challenge `required: true` dan tipe `turnstile`, solve via **Waryono** (`WARYONO_API_KEY`, `action:"crane_claim"`, `cData: nonce`, deadline 300 detik, poll tiap 3 detik, token valid ≥100 karakter) → POST `/api/crane/captcha/verify {requestId, captcha: {id, token}}` → POST `/api/crane/claim {requestId, captcha: {id}}` (objek, bukan token mentah). Kalau verify 404 (endpoint tidak ada) → fallback `captchaToken` gaya script v2. Kalau challenge `pictures`/`math`/`combined` → **BLOCKED dengan alasan spesifik, jangan ditebak** (solver Turnstile tidak bisa). Kalau `prepare` tidak required → claim langsung. **v4.3.1 — gate tidak lagi hard-block:** kalau `access.completed < access.required` ("Активация крана"), isi gate mentah dicatat ke log lalu klaim **tetap dicoba** — bukti 8 Des 2026: klaim manual user di situs berhasil padahal gate bilang 0/1 tugas (gate kemungkinan menghitung tugas Jobs, bukan klaim Crane). LOCKED hanya kalau server **menolak klaim** dengan error aktivasi (pesan mengandung aktivasi/access/Активация/tugas) — lalu cek ulang 10 menit lagi, bukan spam retry. → tunggu sampai `flight.land` (lenient: land detik dikali 1000, string aneh → default 2 dtk) → POST `/api/crane/finish {claimId}` (coba sampai 4x; "ещё продолжается"/"Падение" = masih jatuh, **error/transport/HTTP-error juga di-retry 4x**, jeda 0,7 dtk) → verifikasi via GET `/api/crane` (klaim terakhir id == claimId DAN reward > 0) + **delta saldo ≥ reward**. **Finish gagal tidak pernah dihitung sukses** (juga tidak menaikkan counter klaim terverifikasi). Cooldown sesudah ronde = cooldown crane + acak 13–18 detik. Tidak ada batas klaim (loop selamanya). Keep-alive ringan GET `/api/me` tiap 90 detik saat menunggu lama. |
 | **Surfing** | GET `/api/surfing/` (daftar kampanye) → POST `/api/surfing/start {id}` → `{id, left, openUrl}` → **GET openUrl** (server bisa menolak kalau URL tidak pernah dimuat) → heartbeat POST `/api/surfing/pulse {id, windowOpen, visibleAway}` **tiap 2 detik** sampai timer habis (state != `active` = view batal → POST `/api/surfing/cancel`, tanpa claim) → POST `/api/surfing/claim {id}` → `{reward}` → verifikasi via delta saldo. Tanpa captcha. |
 | **YouTube** | GET `/api/youtube/` → POST `/api/youtube/start {id}` → `{id, left, openUrl}` → GET openUrl → tunggu timer. **TIDAK ADA endpoint klaim** di frontend (jangan karang `/youtube/claim`) — server kemungkinan mengkredit otomatis setelah timer. Verifikasi hanya via delta saldo; kalau tidak ada kredit → **belum terverifikasi, bukan sukses**. Tanpa captcha; frontend tidak me-embed player YouTube (video dibuka di popup). |
 | **Mining — Collect saja** | GET `/api/mining` tiap 30 menit → `{machines[], round, balances, room, config, enabled, preview}`. Collect hanya mesin **TERPASANG** (`x !== null`) dengan blok ≥ **0,01** (blok = min(capacity, chargeUnits + elapsedJam × power); elapsedJam = (nowServer − data.now)/3600000): POST `/api/mining/action {"action":"collect","id":<machineId>,"requestId":"<uuid-v4>"}` → respons = state mining lengkap yang baru. Verifikasi dari respons: chargeUnits mesin kembali ≈ 0 **DAN** `round.collected` bertambah. **Collect TIDAK langsung menambah saldo RUB** — collect hanya memindahkan blok ke hitungan ronde; RUB masuk OTOMATIS saat settlement ronde (00:00 dan 12:00 MSK) berdasarkan share = blok user / total blok. Yang dilaporkan: blok terkumpul + share % + estimasi RUB ronde berjalan (`round.estimate`) + waktu settlement berikutnya (`round.ends`). **Jangan pernah** laporkan "RUB didapat" per collect. Interval harus < ~3 jam (`config.storageHours` = 3 jam; kalau penuh, akumulasi BERHENTI dan produksi terbuang). Tanpa captcha, tanpa prepare, tanpa timer, tanpa cooldown collect. **Aksi lain (buy/place/store/upgrade/expand/decor) TIDAK diimplementasikan** — beli miner = transaksi, butuh persetujuan user per aksi. Syarat awal: minimal SATU mesin terpasang; room awal + satu mesin gratis tapi harus dipasang di sel sekali secara manual — kalau tidak ada mesin terpasang, engine melapor jelas "tidak ada mesin terpasang — pasang mesin gratis/beli di situs dulu", bukan spam collect kosong. `enabled === false` → "mining ditutup sementara"; `preview === true` (mode tes, bukan rubel asli) → engine **MENOLAK** jalan. Respons 428 = email belum dikonfirmasi → dilaporkan sebagai alasan spesifik itu. |
@@ -298,8 +298,8 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 - Field **`health`** top-level mempertimbangkan **ketiga** engine
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.0"`,
-  lihat bagian Engine SeoFast).
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.1"`,
+  lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Letters/Jobs/Tap, info Mining (blok, share %, estimasi RUB, waktu
@@ -406,7 +406,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **keempat** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  ATAU SeoFast. `version` sekarang `"4.3.0"`.
+  ATAU SeoFast. `version` sekarang `"4.3.1"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -779,7 +779,7 @@ lanjut klaim dengan jeda kecil.
 
 > Belum punya `WARYONO_API_KEY`? Ketik `/dailycheckin` di bot [@ski_control_api_Bot](https://t.me/ski_control_api_Bot?start=_tgr_jb1rkpIzZmY1) untuk token gratis.
 
-## Kesehatan server (v4.3.0, 8 Des 2026)
+## Kesehatan server (v4.3.1, 8 Des 2026)
 
 Supaya error langsung ketahuan tanpa membaca log panjang:
 
@@ -792,7 +792,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   **`"aviso"`**, **`"kronaz"`**, dan **`"seofast"`** dengan snapshot
   masing-masing engine (lihat bagian Engine Aviso / Engine Kronaz /
   Engine SeoFast). Field lama
-  tidak berubah; `version` sekarang `"4.3.0"`.
+  tidak berubah; `version` sekarang `"4.3.1"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau
@@ -813,7 +813,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
   (langkah berat antre satu per satu). **Sisi server selesai di v4.0
   (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
-  SeoFast, bot #4).** Sisi APK (Aviso
+  SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz).** Sisi APK (Aviso
   sebagai bot #2, v2.1.0) masih dibangun terpisah; bot kelima dan
   seterusnya menunggu script dari user.
 
