@@ -113,6 +113,14 @@ Python yang jalan di Render free tier:
     server ini — butuh jalur captcha terbukti dulu. Default STOPPED
     (WMRFAST_ENABLED=0); start/stop lewat POST /wmrfast/control +
     tombol di /status. TIDAK ADA auto-withdraw / referral di script.
+  - v4.4.1: PROBE OCR Skipcha untuk captcha login WMRFast (bukan
+    integrasi penuh). Captcha yang berhasil diunduh dikirim ke
+    Skipcha in.php (method "base64" dulu, cadangan "ocr"; hasil
+    HARUS 5 digit, 0,5 token/solve, token hanya kepotong kalau
+    sukses menurut docs PyPI resmi Skipcha); engine lalu BERHENTI
+    dengan status "PROBE OCR: ..." — login_ajax.php BELUM
+    diimplementasikan di ronde ini. Nilai kode captcha TIDAK PERNAH
+    ditulis ke log. 429 solver -> SolverRateLimited (backoff v4.3.8).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -481,10 +489,12 @@ class Config:
     # WMRFast (v4.4.0) — kredensial HANYA lewat env var.
     # WMRFAST_USERNAME / WMRFAST_PASSWORD: akun wmrfast.com user
     # (diisi sendiri di Railway; username disamarkan di log/JSON).
-    # TIDAK ADA solver captcha di engine ini — captcha angka 5 digit
-    # login (newcaptcha2.php) tidak bisa di-solve Skipcha/Waryono
-    # (hanya Turnstile/Adslab) dan OCR lokal script tidak jalan di
-    # Railway; login berhenti di MENUNGGU CAPTCHA.
+    # Captcha angka 5 digit login (newcaptcha2.php): PROBE v4.4.1
+    # mengirim captcha ke Skipcha OCR (SOLVER_API_KEY, hanya kalau
+    # SOLVER=skipcha) dan BERHENTI dengan status "PROBE OCR: ..." —
+    # login belum dilanjutkan. OCR lokal script tidak jalan di
+    # Railway; tanpa solver probe, login berhenti di MENUNGGU
+    # CAPTCHA.
     # WMRFAST_ENABLED: "1" = engine WMRFast jalan otomatis setelah
     # deploy; default "0" = STOPPED (mode aman — start manual lewat
     # POST /wmrfast/control atau tombol di /status).
@@ -900,6 +910,141 @@ class SkipchaSolver:
         """adslab_hosted: sitekey=UUID, hasil = return URL satoshion.top."""
         emit("Minta solve Adslab ke Skipcha...")
         return self._solve("adslab_hosted", uuid, captcha_url, emit)
+
+    # -- OCR captcha gambar (PROBE v4.4.1, WMRFast) ----------------------
+    # Paket resmi Skipcha di PyPI mendokumentasikan client.ocr(image)
+    # 0,5 token/solve (token hanya kepotong kalau sukses) — tapi nama
+    # method HTTP di in.php TIDAK terverifikasi dari docs (docs resmi
+    # tidak bisa dibuka saat probe ditulis). Kandidat paling mungkin:
+    # "base64" (standar protokol 2Captcha untuk captcha gambar);
+    # cadangan: "ocr". Probe mencoba kandidat itu berurutan, maksimal
+    # 2 method; hasil HARUS persis 5 digit — nilai kode TIDAK PERNAH
+    # ditulis ke log. 429 -> SolverRateLimited (backoff v4.3.8).
+
+    OCR_TIMEOUT_S = 120.0
+    OCR_POLL_INTERVAL_S = 2.0
+
+    @staticmethod
+    def _ocr_error_kind(text):
+        """Klasifikasi error submit OCR -> "method" | "param" | "other".
+
+        Hanya dipakai untuk memilih kandidat fallback; error lain
+        dilempar apa adanya (tidak ditebak ulang tanpa batas)."""
+        t = (text or "").lower()
+        if ("method" in t or "wrong_method" in t
+                or "unknown_method" in t or "unsupported_method" in t):
+            return "method"
+        if ("numeric" in t or "min_len" in t or "max_len" in t
+                or "parameter" in t or "invalid param" in t):
+            return "param"
+        return "other"
+
+    def solve_ocr(self, image_bytes, emit):
+        """Solve captcha GAMBAR (bytes) via Skipcha in.php/res.php.
+        -> string 5 digit (validasi ^\\d{5}$) atau raise SolveError /
+        SolverRateLimited. Cek saldo dulu (R5 v4.3.8): saldo 0 -> idle
+        tanpa submit; cek saldo gagal -> lanjut (seperti Turnstile).
+        Satu lock bersama (SOLVER_LOCK) seperti _solve."""
+        with SOLVER_LOCK:
+            return self._solve_ocr_inner(image_bytes, emit)
+
+    def _solve_ocr_inner(self, image_bytes, emit):
+        bal = self.balance(emit)
+        if bal is not None and bal <= 0:
+            raise SolveError("Saldo Skipcha 0 — isi ulang dulu, "
+                             "probe OCR tidak di-submit.")
+        b64 = base64.b64encode(image_bytes or b"").decode("ascii")
+        # Kandidat (method, numeric): base64+numeric dulu; fallback
+        # SEKALI ganti method kalau error jelas soal method, atau
+        # buang param numeric kalau error jelas soal parameter.
+        # Maksimal 3 submit (tidak ada retry tanpa batas).
+        tried = []
+        method, numeric = "base64", True
+        for _ in range(3):
+            if (method, numeric) in tried:
+                break
+            tried.append((method, numeric))
+            try:
+                result = self._ocr_submit_once(method, b64, numeric, emit)
+            except SolverRateLimited:
+                raise
+            except SolveError as e:
+                msg = str(e)
+                if not msg.startswith("Submit OCR ditolak"):
+                    raise
+                kind = self._ocr_error_kind(msg)
+                if kind == "method" and method != "ocr":
+                    method, numeric = "ocr", True
+                    continue
+                if kind == "param" and numeric:
+                    numeric = False
+                    continue
+                raise
+            result = (result or "").strip()
+            if not re.fullmatch(r"\d{5}", result):
+                raise SolveError("Hasil OCR bukan 5 digit.")
+            return result
+        raise SolveError("Submit OCR ditolak semua kandidat method.")
+
+    def _ocr_submit_once(self, method, image_b64, numeric, emit):
+        """Satu submit in.php + polling res.php -> teks hasil (mentah).
+        429 submit -> SolverRateLimited. Error submit membawa prefix
+        "Submit OCR ditolak" supaya pemanggil bisa mengklasifikasi
+        fallback (method vs param)."""
+        data = {
+            "key": self.api_key,
+            "method": method,
+            "body": image_b64,
+            "json": "1",
+        }
+        if numeric:
+            # 2Captcha: captcha angka saja, panjang tepat 5.
+            data["numeric"] = "1"
+            data["min_len"] = "5"
+            data["max_len"] = "5"
+        try:
+            r = self.http.post(f"{SKIPCHA_API}/in.php",
+                               data=data, timeout=30)
+        except requests.RequestException as e:
+            raise SolveError(f"Submit OCR gagal: {e}")
+        status = json_number_field(r.text, "status")
+        if status != 1:
+            if r.status_code == 429:
+                raise SolverRateLimited(
+                    f"Submit OCR ditolak (HTTP 429): {r.text[:1000]}",
+                    _parse_retry_after(r.headers))
+            raise SolveError(
+                f"Submit OCR ditolak (HTTP {r.status_code}): "
+                f"{r.text[:200]}")
+        request_id = json_string_field(r.text, "request")
+        if not request_id:
+            raise SolveError("Submit OCR OK tapi tidak ada request id")
+        emit(f"Solve OCR terkirim (id {request_id}), menunggu...")
+
+        def poll_fn():
+            r = self.http.get(
+                f"{SKIPCHA_API}/res.php",
+                params={"key": self.api_key, "action": "get",
+                        "id": request_id, "json": "1"},
+                timeout=20,
+            )
+            if r.status_code == 429:
+                return ("not_ready", None)
+            if not (200 <= r.status_code < 300):
+                return ("error", f"Poll res.php gagal (HTTP {r.status_code})")
+            status = json_number_field(r.text, "status")
+            if status == 1:
+                result = json_string_field(r.text, "request")
+                if result:
+                    return ("ready", result)
+                return ("error", "Solve OCR selesai tapi hasil kosong")
+            request = json_string_field(r.text, "request") or ""
+            if "ERROR" in request:
+                return ("error", f"Skipcha: {request}")
+            return ("not_ready", None)  # CAPCHA_NOT_READY
+
+        return _poll_solver(poll_fn, self.OCR_TIMEOUT_S,
+                            self.OCR_POLL_INTERVAL_S, "OCR", emit)
 
     def balance(self, emit):
         """GET /balance.php?apikey=... -> token. None kalau gagal."""
@@ -2640,11 +2785,14 @@ class SeoFastClient:
 
 
 class WmrfastClient:
-    def __init__(self, emit, session=None):
-        # session bisa di-inject (test).
+    def __init__(self, emit, session=None, solver=None):
+        # session bisa di-inject (test). solver: SkipchaSolver untuk
+        # PROBE OCR v4.4.1 (None = perilaku lama: berhenti di
+        # MENUNGGU CAPTCHA tanpa solve).
         self.emit = emit
         self.session = session if session is not None else requests.Session()
         self.session.headers.update({"User-Agent": WMRFAST_UA})
+        self.solver = solver
         # Parameter OTP subnet yang ter-parse dari halaman login.php
         # (handle_subnet_otp di script) — disimpan supaya alur OTP
         # terdokumentasi; TIDAK PERNAH di-submit otomatis (captcha
@@ -2814,12 +2962,15 @@ class WmrfastClient:
     # -- login -----------------------------------------------------------
     # Urutan script (login): GET / (hash1/hash2 + csrf) -> GET
     # newcaptcha2.php -> solve OCR -> POST login_ajax.php -> POST
-    # login.php (atau OTP subnet). Server BERHENTI setelah ambil
-    # captcha: tidak ada solver terbukti untuk captcha gambar angka
-    # kustom ini — kode captcha TIDAK PERNAH ditebak. Langkah
-    # login_ajax.php / login.php TIDAK diimplementasikan sebagai
-    # panggilan (tidak bisa tercapai tanpa kode captcha); alur OTP
-    # hanya di-parse (lihat parse_subnet_otp_params).
+    # login.php (atau OTP subnet). PROBE v4.4.1: captcha yang berhasil
+    # diunduh dikirim ke Skipcha OCR (SkipchaSolver.solve_ocr);
+    # hasilnya HARUS 5 digit, lalu engine BERHENTI dengan status
+    # "PROBE OCR: ..." — login_ajax.php / login.php BELUM
+    # diimplementasikan (tidak bisa tercapai tanpa kode captcha yang
+    # terbukti). Tanpa solver: perilaku lama, berhenti di MENUNGGU
+    # CAPTCHA. Kode captcha TIDAK PERNAH ditebak dan TIDAK PERNAH
+    # ditulis ke log. Alur OTP hanya di-parse
+    # (lihat parse_subnet_otp_params).
 
     def login(self, username, password,
               max_attempts=WMRFAST_LOGIN_MAX_ATTEMPTS):
@@ -2848,7 +2999,11 @@ class WmrfastClient:
                                    "situs berubah")
                 continue
             # Captcha angka 5 digit SELALU diminta script di titik
-            # ini. Server tidak punya solver terbukti — berhenti.
+            # ini. PROBE v4.4.1: kalau solver OCR tersedia, kirim
+            # captcha ke Skipcha OCR dan laporkan hasilnya — lalu
+            # BERHENTI (login_ajax.php BELUM diimplementasikan di
+            # ronde ini). Tanpa solver: perilaku lama (MENUNGGU
+            # CAPTCHA, bukan ditebak).
             try:
                 ms = int(time.time() * 1000) % 1000
                 cap = self.session.get(
@@ -2862,6 +3017,8 @@ class WmrfastClient:
                     return ("err", "captcha login tidak bisa diambil "
                                    "(respons kosong / HTTP gagal)")
                 continue
+            if self.solver is not None:
+                return self._probe_ocr(cap_bytes)
             return ("captcha",
                     "MENUNGGU CAPTCHA — login WMRFast menampilkan "
                     "captcha angka 5 digit (newcaptcha2.php) yang "
@@ -2871,6 +3028,29 @@ class WmrfastClient:
                     "kustom; OCR lokal OpenCV+Tesseract ala script "
                     "tidak jalan di Railway dan akurasinya tidak "
                     "terbukti. Captcha TIDAK PERNAH ditebak.")
+
+    def _probe_ocr(self, cap_bytes):
+        """PROBE v4.4.1 (bukan integrasi penuh): kirim captcha login
+        ke Skipcha OCR, validasi 5 digit, lalu BERHENTI — login TIDAK
+        dilanjutkan (login_ajax.php belum diimplementasikan).
+        -> ("probe", alasan). Nilai kode captcha TIDAK PERNAH
+        ditulis ke log (hanya berhasil/gagal + waktu solve)."""
+        t0 = time.time()
+        try:
+            code = self.solver.solve_ocr(cap_bytes, self.emit)
+        except SolverRateLimited:
+            return ("probe", "PROBE OCR: gagal — solver rate-limited "
+                             "(HTTP 429). Coba lagi nanti setelah "
+                             "backoff; bukan salah kredensial.")
+        except SolveError as e:
+            return ("probe", f"PROBE OCR: gagal — {e}")
+        dt = int(time.time() - t0)
+        if not re.fullmatch(r"\d{5}", code or ""):
+            return ("probe", "PROBE OCR: gagal — hasil bukan 5 digit.")
+        return ("probe", "PROBE OCR: berhasil — captcha ter-solve "
+                         f"5 digit dalam {dt} detik. Login belum "
+                         "dilanjutkan (login_ajax.php belum "
+                         "diimplementasikan di ronde probe ini).")
         return ("err", "login gagal setelah "
                        f"{max_attempts} percobaan")
 
@@ -8468,7 +8648,7 @@ class WmrfastEngine:
 
     def login_once(self):
         """-> ("ok", html_home) | ("captcha", alasan) | ("otp", alasan)
-        | ("err", alasan)."""
+        | ("probe", alasan) | ("err", alasan)."""
         self._set_phase("login")
         self.emit("Login ke WMRFast...")
         kind, payload = self.client.ensure_login(
@@ -8476,7 +8656,7 @@ class WmrfastEngine:
         if kind == "ok":
             self.emit("Login WMRFast berhasil!")
             return ("ok", payload)
-        if kind in ("captcha", "otp"):
+        if kind in ("captcha", "otp", "probe"):
             return (kind, payload)
         self.emit(f"Login WMRFast gagal: {payload}")
         return ("err", payload)
@@ -8667,8 +8847,10 @@ class WmrfastEngine:
         Satu siklus: login (atau pakai sesi hidup) -> YouTube ->
         Transitions -> cooldown 1-1,5 jam -> ulang. Sesi mati ->
         login ulang. Captcha login / OTP subnet baru -> BLOCKED,
-        loop berhenti (bukan spam, bukan retry-loop). Gagal login
-        biasa -> backoff setelah 5x beruntun."""
+        loop berhenti (bukan spam, bukan retry-loop). PROBE v4.4.1:
+        hasil probe OCR juga BLOCKED dengan status "PROBE OCR: ..."
+        (login TIDAK dilanjutkan di ronde probe). Gagal login biasa
+        -> backoff setelah 5x beruntun."""
         self._refresh_config()
         if not self.configured:
             self._set_phase("idle")
@@ -8676,7 +8858,16 @@ class WmrfastEngine:
                       "WMRFAST_PASSWORD di Environment Variables "
                       "Railway, lalu tekan Start.")
             return
-        self.client = WmrfastClient(self.emit)
+        # PROBE v4.4.1: solver OCR HANYA Skipcha — SOLVER_API_KEY
+        # adalah key solver yang dipilih di Config; kalau SOLVER =
+        # waryono, key itu bukan key Skipcha dan probe tidak jalan.
+        ocr_solver = None
+        if Config.solver == "skipcha" and Config.solver_key:
+            ocr_solver = SkipchaSolver(
+                Config.solver_key, requests.Session(),
+                poll_interval=Config.poll_interval,
+                timeout=Config.solve_timeout)
+        self.client = WmrfastClient(self.emit, solver=ocr_solver)
         self.running = True
         self._set_phase("running")
         self.emit(f"Engine WMRFast dimulai (username: "
@@ -8686,6 +8877,10 @@ class WmrfastEngine:
             while not self.stop_event.is_set():
                 if not logged_in:
                     kind, payload = self.login_once()
+                    if kind == "probe":
+                        self._enter_blocked(payload,
+                                            task="wmrfast-login")
+                        return
                     if kind == "captcha":
                         self._enter_blocked(payload,
                                             task="wmrfast-login")
@@ -8909,7 +9104,7 @@ def health():
     snap["wmrfast"] = wmrfast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.4.0",
+        "version": "4.4.1",
         **snap,
     })
 

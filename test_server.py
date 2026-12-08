@@ -263,6 +263,179 @@ class TestSkipchaSolver(unittest.TestCase):
         self.assertEqual(out, "https://satoshion.top/claim?sub=S1")
 
 
+# ---------------------------------------------------------------------------
+# Skipcha OCR captcha gambar (PROBE v4.4.1, WMRFast)
+#
+# solve_ocr: POST in.php method="base64" (body=base64 gambar,
+# numeric=1, min_len=5, max_len=5) -> poll res.php -> hasil HARUS
+# 5 digit. Fallback SEKALI: method "ocr" kalau error jelas soal
+# method, atau tanpa param numeric kalau error jelas soal parameter.
+# ---------------------------------------------------------------------------
+
+
+def _skipcha_ocr_ok_handler(result="48291", balance="10"):
+    """Skipcha OCR: balance OK, submit OK, poll langsung ready."""
+    def handler(method, url, **kwargs):
+        if "balance.php" in url:
+            return FakeResponse(
+                '{"status": 1, "balance": "%s"}' % balance)
+        if "in.php" in url:
+            return FakeResponse('{"status": 1, "request": "req-ocr"}')
+        if "res.php" in url:
+            return FakeResponse(
+                '{"status": 1, "request": "%s"}' % result)
+        return FakeResponse("{}", 404)
+    return handler
+
+
+class TestSkipchaOcr(unittest.TestCase):
+    def _solver(self, handler):
+        s = SkipchaSolver("key-dummy", FakeSession(handler),
+                          poll_interval=0.01, timeout=5)
+        # Poll OCR cepat di test (produksi: 2 dtk).
+        s.OCR_POLL_INTERVAL_S = 0.01
+        return s
+
+    def test_ocr_returns_five_digits_with_numeric_payload(self):
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            if "in.php" in url:
+                seen["data"] = kwargs.get("data") or {}
+            return _skipcha_ocr_ok_handler()(method, url, **kwargs)
+
+        s = self._solver(handler)
+        out = s.solve_ocr(b"fake-png-bytes", lambda m: None)
+        self.assertEqual(out, "48291")
+        self.assertEqual(seen["data"].get("method"), "base64")
+        self.assertEqual(seen["data"].get("numeric"), "1")
+        self.assertEqual(seen["data"].get("min_len"), "5")
+        self.assertEqual(seen["data"].get("max_len"), "5")
+        self.assertEqual(seen["data"].get("json"), "1")
+        self.assertEqual(seen["data"].get("key"), "key-dummy")
+        self.assertTrue(seen["data"].get("body"))
+
+    def test_ocr_non_five_digit_result_raises(self):
+        s = self._solver(_skipcha_ocr_ok_handler(result="abc"))
+        with self.assertRaises(SolveError):
+            s.solve_ocr(b"fake-png-bytes", lambda m: None)
+
+    def test_ocr_submit_429_raises_rate_limited_once(self):
+        calls = {"in_php": 0}
+
+        def handler(method, url, **kwargs):
+            if "balance.php" in url:
+                return FakeResponse('{"status": 1, "balance": "10"}')
+            if "in.php" in url:
+                calls["in_php"] += 1
+                return FakeResponse(
+                    '{"status": 0, "request": "ERROR_RATE_LIMIT"}',
+                    429)
+            return FakeResponse("{}", 404)
+
+        s = self._solver(handler)
+        with self.assertRaises(SolverRateLimited):
+            s.solve_ocr(b"fake-png-bytes", lambda m: None)
+        # 429 TIDAK membakar kandidat fallback (v4.3.8 R1).
+        self.assertEqual(calls["in_php"], 1)
+
+    def test_ocr_method_error_falls_back_to_ocr_once(self):
+        posts = []
+
+        def handler(method, url, **kwargs):
+            if "balance.php" in url:
+                return FakeResponse('{"status": 1, "balance": "10"}')
+            if "in.php" in url:
+                posts.append((kwargs.get("data") or {}).get("method"))
+                if len(posts) == 1:
+                    return FakeResponse(
+                        '{"status": 0, '
+                        '"request": "ERROR_WRONG_METHOD"}')
+                return FakeResponse(
+                    '{"status": 1, "request": "req-ocr"}')
+            if "res.php" in url:
+                return FakeResponse(
+                    '{"status": 1, "request": "48291"}')
+            return FakeResponse("{}", 404)
+
+        s = self._solver(handler)
+        self.assertEqual(s.solve_ocr(b"fake-png-bytes",
+                                     lambda m: None), "48291")
+        self.assertEqual(posts, ["base64", "ocr"])
+
+    def test_ocr_param_error_retries_without_numeric(self):
+        posts = []
+
+        def handler(method, url, **kwargs):
+            if "balance.php" in url:
+                return FakeResponse('{"status": 1, "balance": "10"}')
+            if "in.php" in url:
+                posts.append(dict(kwargs.get("data") or {}))
+                if len(posts) == 1:
+                    return FakeResponse(
+                        '{"status": 0, "request": '
+                        '"ERROR_BAD_PARAMETER numeric"}')
+                return FakeResponse(
+                    '{"status": 1, "request": "req-ocr"}')
+            if "res.php" in url:
+                return FakeResponse(
+                    '{"status": 1, "request": "48291"}')
+            return FakeResponse("{}", 404)
+
+        s = self._solver(handler)
+        self.assertEqual(s.solve_ocr(b"fake-png-bytes",
+                                     lambda m: None), "48291")
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0].get("method"), "base64")
+        self.assertEqual(posts[0].get("numeric"), "1")
+        self.assertEqual(posts[1].get("method"), "base64")
+        self.assertNotIn("numeric", posts[1])
+        self.assertNotIn("min_len", posts[1])
+
+    def test_ocr_zero_balance_never_submits(self):
+        calls = {"in_php": 0}
+
+        def handler(method, url, **kwargs):
+            if "balance.php" in url:
+                return FakeResponse('{"status": 1, "balance": "0"}')
+            if "in.php" in url:
+                calls["in_php"] += 1
+            return FakeResponse("{}", 404)
+
+        s = self._solver(handler)
+        with self.assertRaises(SolveError):
+            s.solve_ocr(b"fake-png-bytes", lambda m: None)
+        self.assertEqual(calls["in_php"], 0)
+
+    def test_ocr_balance_check_failure_still_proceeds(self):
+        def handler(method, url, **kwargs):
+            if "balance.php" in url:
+                return FakeResponse("gagal", 500)
+            return _skipcha_ocr_ok_handler()(method, url, **kwargs)
+
+        s = self._solver(handler)
+        # R5 v4.3.8: cek saldo gagal -> lanjut (seperti Turnstile).
+        self.assertEqual(s.solve_ocr(b"fake-png-bytes",
+                                     lambda m: None), "48291")
+
+    def test_ocr_poll_unsolvable_raises(self):
+        def handler(method, url, **kwargs):
+            if "balance.php" in url:
+                return FakeResponse('{"status": 1, "balance": "10"}')
+            if "in.php" in url:
+                return FakeResponse(
+                    '{"status": 1, "request": "req-ocr"}')
+            if "res.php" in url:
+                return FakeResponse(
+                    '{"status": 0, '
+                    '"request": "ERROR_CAPTCHA_UNSOLVABLE"}')
+            return FakeResponse("{}", 404)
+
+        s = self._solver(handler)
+        with self.assertRaises(SolveError):
+            s.solve_ocr(b"fake-png-bytes", lambda m: None)
+
+
 class TestWaryonoSolver(unittest.TestCase):
     def test_submit_uses_json_with_apikey_methods_domain(self):
         seen = {}
@@ -740,7 +913,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.4.0")
+        self.assertEqual(data["version"], "4.4.1")
 
 
 class TestHealth(unittest.TestCase):
@@ -2465,7 +2638,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.0")
+        self.assertEqual(data["version"], "4.4.1")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4190,7 +4363,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.0")
+        self.assertEqual(data["version"], "4.4.1")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5666,7 +5839,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.0")
+        self.assertEqual(data["version"], "4.4.1")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6381,6 +6554,160 @@ class TestWmrfastCaptchaBlocked(unittest.TestCase):
         self.assertNotIn("KIRIM OTP", html.split("ENGINE WMRFAST")[1])
 
 
+class _FakeOcrSolver:
+    """Stub solver OCR untuk test probe WMRFast: hasil / error preset."""
+
+    def __init__(self, result=None, error=None):
+        self.result = result
+        self.error = error
+        self.calls = 0
+        self.image_bytes = None
+
+    def solve_ocr(self, image_bytes, emit):
+        self.calls += 1
+        self.image_bytes = image_bytes
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class TestWmrfastProbe(unittest.TestCase):
+    """PROBE v4.4.1: captcha login dikirim ke Skipcha OCR, hasil HARUS
+    5 digit, lalu BERHENTI — login_ajax.php TIDAK PERNAH dipanggil
+    di ronde probe. Nilai kode TIDAK PERNAH muncul di alasan/log."""
+
+    def _client(self, handler, solver):
+        return WmrfastClient(lambda m: None,
+                             session=FakeSession(handler), solver=solver)
+
+    def _handler(self, seen):
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+            if url.startswith("https://wmrfast.com/newcaptcha2.php"):
+                return FakeResponse("", content=b"fake-png-bytes")
+            return FakeResponse("not found", 404)
+        return handler
+
+    def test_probe_success_stops_without_login_ajax(self):
+        seen = []
+        solver = _FakeOcrSolver(result="48291")
+        client = self._client(self._handler(seen), solver)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "probe")
+        self.assertIn("PROBE OCR: berhasil", payload)
+        self.assertIn("5 digit", payload)
+        # Nilai kode TIDAK PERNAH muncul di alasan.
+        self.assertNotIn("48291", payload)
+        self.assertEqual(solver.calls, 1)
+        self.assertEqual(solver.image_bytes, b"fake-png-bytes")
+        self.assertTrue(all("login_ajax" not in u for u in seen))
+        self.assertTrue(all("login.php" not in u for u in seen))
+
+    def test_probe_solver_error(self):
+        seen = []
+        solver = _FakeOcrSolver(
+            error=SolveError("Submit OCR ditolak (HTTP 400): bad"))
+        client = self._client(self._handler(seen), solver)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "probe")
+        self.assertIn("PROBE OCR: gagal", payload)
+
+    def test_probe_rate_limited(self):
+        seen = []
+        solver = _FakeOcrSolver(
+            error=SolverRateLimited("Submit OCR ditolak (HTTP 429)"))
+        client = self._client(self._handler(seen), solver)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "probe")
+        self.assertIn("PROBE OCR: gagal", payload)
+        self.assertIn("429", payload)
+
+    def test_probe_non_five_digit_rejected(self):
+        seen = []
+        solver = _FakeOcrSolver(result="abc12")
+        client = self._client(self._handler(seen), solver)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "probe")
+        self.assertIn("PROBE OCR: gagal", payload)
+        self.assertIn("bukan 5 digit", payload)
+
+    def test_no_solver_keeps_old_captcha_block(self):
+        seen = []
+        client = self._client(self._handler(seen), None)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "captcha")
+        self.assertIn("MENUNGGU CAPTCHA", payload)
+
+    def test_probe_blocks_engine(self):
+        """Engine: hasil probe -> blocked 'PROBE OCR: berhasil ...',
+        loop berhenti (seperti captcha di v4.4.0)."""
+        orig_solver = server.Config.solver
+        orig_key = server.Config.solver_key
+        orig_user = server.Config.wmrfast_username
+        orig_pass = server.Config.wmrfast_password
+        orig_poll = server.SkipchaSolver.OCR_POLL_INTERVAL_S
+        server.Config.solver = "skipcha"
+        server.Config.solver_key = "key-dummy"
+        server.Config.wmrfast_username = "user1"
+        server.Config.wmrfast_password = "secret"
+        server.SkipchaSolver.OCR_POLL_INTERVAL_S = 0.01
+        patcher = None
+        eng = None
+        try:
+            def handler(method, url, **kwargs):
+                if url == "https://wmrfast.com/?r=2367798":
+                    return FakeResponse("ref ok")
+                if url == "https://wmrfast.com/":
+                    return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+                if url.startswith(
+                        "https://wmrfast.com/newcaptcha2.php"):
+                    return FakeResponse("", content=b"fake-png-bytes")
+                if "api.skipcha.online/balance.php" in url:
+                    return FakeResponse(
+                        '{"status": 1, "balance": "10"}')
+                if "api.skipcha.online/in.php" in url:
+                    return FakeResponse(
+                        '{"status": 1, "request": "req-ocr"}')
+                if "api.skipcha.online/res.php" in url:
+                    return FakeResponse(
+                        '{"status": 1, "request": "48291"}')
+                return FakeResponse("not found", 404)
+
+            patcher = mock.patch.object(
+                server.requests, "Session",
+                return_value=FakeSession(handler))
+            patcher.start()
+            eng = server.WmrfastEngine()
+            eng._sleep_interruptible = lambda s: True
+            t = threading.Thread(target=eng.run_loop, daemon=True)
+            eng.thread = t
+            t.start()
+            deadline = time.time() + 5.0
+            while time.time() < deadline and eng.phase != "blocked":
+                time.sleep(0.05)
+            self.assertEqual(eng.phase, "blocked")
+            self.assertIn("PROBE OCR: berhasil",
+                          eng.blocked_reason or "")
+            self.assertEqual(eng.blocked_task, "wmrfast-login")
+            t.join(timeout=3)
+            self.assertFalse(t.is_alive())
+        finally:
+            if patcher is not None:
+                patcher.stop()
+            if eng is not None:
+                try:
+                    eng.request_stop()
+                except Exception:
+                    pass
+            server.Config.solver = orig_solver
+            server.Config.solver_key = orig_key
+            server.Config.wmrfast_username = orig_user
+            server.Config.wmrfast_password = orig_pass
+            server.SkipchaSolver.OCR_POLL_INTERVAL_S = orig_poll
+
+
 class TestWmrfastEngineControl(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -6515,7 +6842,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.0")
+        self.assertEqual(data["version"], "4.4.1")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")

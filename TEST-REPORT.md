@@ -4,6 +4,28 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.4.1 — PROBE OCR Skipcha untuk captcha login WMRFast (bukan integrasi penuh) (8 Des 2026, ~21:40 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **388/388 PASS** (~19 dtk) — naik dari 374 (v4.4.0): 14 test baru probe (`TestSkipchaOcr` 8 test, `TestWmrfastProbe` 6 test); 5 test pengunci versi diperbarui `"4.4.0"` → `"4.4.1"`; Satoshion/Aviso/Kronaz/SeoFast/WMRFast tidak regresi |
+| Sumber | Paket resmi Skipcha di PyPI mendokumentasikan `client.ocr(image)` 0,5 token/solve (token hanya kepotong kalau sukses); docs resmi Skipcha tidak bisa dibuka saat probe ditulis (DNS tidak resolve), jadi nama method `in.php` TIDAK terverifikasi dari docs — kandidat paling mungkin `"base64"` (standar protokol 2Captcha untuk captcha gambar), cadangan `"ocr". `login_ajax.php` / `login.php` TIDAK diimplementasikan di ronde ini (tidak bisa tercapai tanpa kode captcha yang terbukti). |
+| Pendekatan probe (KEPUTUSAN) | **Probe minimal, bukan integrasi penuh.** `SkipchaSolver.solve_ocr(image_bytes, emit)`: cek saldo dulu (saldo 0 = tidak submit; cek gagal = lanjut, R5 v4.3.8); POST `in.php` `{key, method="base64", body=base64, numeric=1, min_len=5, max_len=5, json=1}` → polling `res.php` (reuse `_poll_solver`, timeout 120 dtk, interval 2 dtk, lock `SOLVER_LOCK` yang sama); 429 → `SolverRateLimited` (backoff v4.3.8, tanpa bakar percobaan). Fallback SEKALI: method `"ocr"` kalau error jelas soal method, atau tanpa param numeric kalau error jelas soal parameter; maksimal 3 submit. Hasil HARUS `^\d{5}$` — kalau bukan, gagal. `WmrfastClient.login()` memanggil probe TEPAT setelah captcha berhasil diunduh (hanya kalau solver tersedia — `SOLVER=skipcha` + `SOLVER_API_KEY`; kalau tidak, perilaku lama MENUNGGU CAPTCHA). Setelah probe engine BERHENTI dengan status `"PROBE OCR: berhasil — ..."` / `"PROBE OCR: gagal — ..."` (`blocked`, task `wmrfast-login`). **Nilai kode captcha TIDAK PERNAH ditulis ke log** (hanya berhasil/gagal + waktu solve). |
+| Push / deploy | **BELUM — diisi setelah push** |
+| Versi | `"4.4.0"` → `"4.4.1"` (`server.py` endpoint `GET /`, `README.md`, `test_server.py`). |
+
+### Yang diubah (`server.py`, `test_server.py`, `README.md`)
+
+- **`SkipchaSolver.solve_ocr` + `_ocr_submit_once` + `_ocr_error_kind`:** submit OCR + polling + klasifikasi error fallback (method vs param) + validasi 5 digit + cek saldo. Konstanta `OCR_TIMEOUT_S = 120.0`, `OCR_POLL_INTERVAL_S = 2.0`.
+- **`WmrfastClient`:** param `solver=None` (opsional, di-inject test); `login()` memanggil `_probe_ocr(cap_bytes)` setelah captcha terunduh kalau solver ada; `_probe_ocr` mengembalikan `("probe", alasan)` — `SolverRateLimited` → gagal 429, `SolveError` → gagal + alasan persis, hasil bukan 5 digit → gagal. `login_ajax.php` / `login.php` TIDAK disentuh.
+- **`WmrfastEngine`:** `login_once()` meneruskan `("probe", ...)`; `run_loop()` membangun `SkipchaSolver` probe hanya kalau `Config.solver == "skipcha"` dan `Config.solver_key` ada, lalu `kind == "probe"` → `_enter_blocked(payload, task="wmrfast-login")` (loop berhenti).
+- **Test baru (14):** `TestSkipchaOcr` — payload base64+numeric, hasil bukan 5 digit → `SolveError`, 429 → `SolverRateLimited` 1x submit, error method → fallback `"ocr"`, error param → ulang tanpa numeric, saldo 0 → tidak submit, cek saldo gagal → tetap lanjut, poll `ERROR_CAPTCHA_UNSOLVABLE` → `SolveError`; `TestWmrfastProbe` — probe sukses (5 digit, tanpa `login_ajax`/`login.php`, nilai kode tidak muncul di alasan), error solver, 429, hasil bukan 5 digit, tanpa solver = MENUNGGU CAPTCHA lama, engine-level probe → `blocked` + thread berhenti.
+
+### Yang masih belum terverifikasi live
+
+- **Hasil probe live belum diketahui — JANGAN klaim OCR berhasil sebelum deploy + START WMRFast + baca `GET /` / `/status`.** Yang terbukti baru perilaku mock. Kalau method `"base64"` ditolak live, fallback `"ocr"` jalan otomatis (maks. 2 method); kalau keduanya ditolak, alasan persisnya tercatat di `blocked_reason` dan perlu diputuskan cadangan (CapSolver/2Captcha) — lihat riset solver 8 Des 2026 21:38 WIB.
+- **PERINGATAN DEPLOY: setiap deploy Railway me-restart semua engine — Aviso + Kronaz yang sedang jalan akan berhenti dan perlu START lagi di /status setelah deploy ini.**
+
 ## v4.4.0 — Engine WMRFast ke-5 (YouTube + Transitions, wmrfast.com) — fitur baru, BUKAN kelanjutan v4.3.9 (8 Des 2026, ~20:40 WIB)
 
 | Bagian | Hasil |

@@ -305,7 +305,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast; sejak
   v4.4.0 **kelima** engine — tambah WMRFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.4.0"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.4.1"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -422,7 +422,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **kelima** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.0"`.
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.1"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -476,6 +476,22 @@ JS frontend publik. **v4.4.0 adalah fitur bot #5 baru, BUKAN
 kelanjutan ronde investigasi v4.3.9 yang dibatalkan** (nomor itu
 tidak dipakai di sini).
 
+**PROBE OCR v4.4.1 (bukan integrasi penuh):** captcha login yang
+berhasil diunduh dikirim ke Skipcha OCR (`SkipchaSolver.solve_ocr`:
+POST `in.php` method `"base64"` dulu — standar protokol 2Captcha
+untuk captcha gambar, `body`=base64, `numeric=1`, `min_len=5`,
+`max_len=5`; cadangan `"ocr"` kalau error jelas soal method, atau
+tanpa param numeric kalau error jelas soal parameter; cek saldo
+dulu, saldo 0 = tidak submit; 429 = `SolverRateLimited` + backoff
+v4.3.8; polling `res.php` maks. 120 dtk). Hasil HARUS persis 5 digit
+(`^\d{5}$`) — kalau bukan, gagal. Setelah probe, engine BERHENTI
+dengan status `"PROBE OCR: berhasil — ..."` / `"PROBE OCR: gagal —
+..."` (`blocked`, task `wmrfast-login`); `login_ajax.php` BELUM
+diimplementasikan di ronde ini, jadi klaim nyata tetap belum jalan.
+Nilai kode captcha TIDAK PERNAH ditulis ke log. Probe hanya jalan
+kalau `SOLVER=skipcha` (key `SOLVER_API_KEY`); tanpa solver, perilaku
+lama (MENUNGGU CAPTCHA) tetap berlaku.
+
 ### Cara kerja per jenis tugas
 
 | Jenis | Alur (porting bot.py) |
@@ -499,7 +515,7 @@ tidak dipakai di sini).
   (MENUNGGU CAPTCHA / MENUNGGU OTP).
 - Field **`health`** top-level mempertimbangkan **kelima** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.0"`.
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.1"`.
 - Halaman `/status` tambah kartu **ENGINE WMRFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Withdraw/Referral, log WMRFast, tombol Start/Stop — **tanpa formulir
@@ -908,7 +924,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   **`"aviso"`**, **`"kronaz"`**, **`"seofast"`**, dan **`"wmrfast"`**
   dengan snapshot masing-masing engine (lihat bagian Engine Aviso /
   Engine Kronaz / Engine SeoFast / Engine WMRFast). Field lama
-  tidak berubah; `version` sekarang `"4.4.0"`.
+  tidak berubah; `version` sekarang `"4.4.1"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau
@@ -931,7 +947,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
   SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz) + v4.3.2
   (kunjungan pra-login SeoFast) + v4.3.3 (perbaikan baca saldo
-  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR) + v4.3.5 (perbaikan verifier Kronaz/Aviso: reward mikro-RUB dikuantisasi ke kopeck — klaim Crane 0,020028 RUB yang masuk tidak lagi divonis UNVERIFIED) + v4.3.6 (perbaikan AKAR MASALAH saldo SeoFast: `fetch_balance` kirim POST body KOSONG persis `renew_balance_rating` di head.js — v4.3.3 salah kirim `echo_info_us` di body sehingga live dijawab HTML menu) + v4.3.7 (saldo SeoFast dari parse HTML homepage "Основной счёт", infoall.php DITINGGALKAN — S1 masih BLOKIR sampai saldo live terbaca angka aslinya) + v4.3.8 (loop login Satoshion HTTP 429 diperbaiki: 429 dari `in.php` Skipcha = backoff langsung setelah 1 submit, hormati `Retry-After`, cek saldo solver saat start, jeda 30 detik pasca-start; bukti live login sukses + klaim VERIFIED masih menunggu pasca-deploy) + v4.4.0 (engine WMRFast bot #5: YouTube + Transitions wmrfast.com, token `mt` XOR + Base64; login berhenti di MENUNGGU CAPTCHA — captcha angka 5 digit tanpa solver terbukti; klaim nyata belum pernah jalan).** Sisi APK (Aviso
+  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR) + v4.3.5 (perbaikan verifier Kronaz/Aviso: reward mikro-RUB dikuantisasi ke kopeck — klaim Crane 0,020028 RUB yang masuk tidak lagi divonis UNVERIFIED) + v4.3.6 (perbaikan AKAR MASALAH saldo SeoFast: `fetch_balance` kirim POST body KOSONG persis `renew_balance_rating` di head.js — v4.3.3 salah kirim `echo_info_us` di body sehingga live dijawab HTML menu) + v4.3.7 (saldo SeoFast dari parse HTML homepage "Основной счёт", infoall.php DITINGGALKAN — S1 masih BLOKIR sampai saldo live terbaca angka aslinya) + v4.3.8 (loop login Satoshion HTTP 429 diperbaiki: 429 dari `in.php` Skipcha = backoff langsung setelah 1 submit, hormati `Retry-After`, cek saldo solver saat start, jeda 30 detik pasca-start; bukti live login sukses + klaim VERIFIED masih menunggu pasca-deploy) + v4.4.0 (engine WMRFast bot #5: YouTube + Transitions wmrfast.com, token `mt` XOR + Base64; login berhenti di MENUNGGU CAPTCHA — captcha angka 5 digit tanpa solver terbukti; klaim nyata belum pernah jalan) + v4.4.1 (PROBE OCR Skipcha untuk captcha login WMRFast: captcha dikirim ke Skipcha `in.php` method "base64" dulu, cadangan "ocr", hasil HARUS 5 digit, 0,5 token/solve; engine BERHENTI dengan status "PROBE OCR: ..." — login_ajax.php BELUM diimplementasikan di ronde probe; nilai kode tidak pernah ditulis ke log).** Sisi APK (Aviso
   sebagai bot #2, v2.1.0) masih dibangun terpisah; bot keenam dan
   seterusnya menunggu script dari user.
 
