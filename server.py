@@ -10,7 +10,8 @@ Python yang jalan di Render free tier:
   - Background thread: loop klaim Unlimited faucet Satoshion, verifikasi
     reward lewat DELTA SALDO (bukan status "done" server); setelah klaim
     sukses, jalankan task lain sekali (Fortune Wheel / Hack Blockchain /
-    Faucet Biasa — v2, bisa dimatikan lewat EXTRA_TASKS=0).
+    Faucet Biasa — v2, bisa dimatikan lewat EXTRA_TASKS=0; Daily
+    Check-in + Bitcoin Mining Collect — v3).
   - GET / dan /status bisa dilindungi token opsional (STATUS_TOKEN) untuk
     widget APK: header X-Status-Token atau query ?token=; kosong = publik.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
@@ -119,8 +120,15 @@ class Config:
     port = int(os.environ.get("PORT", "10000"))
     # Task lain (Wheel / Hack / Faucet Biasa) — default nyala; matikan
     # dengan EXTRA_TASKS=0 (nilai 0/false/no/off dianggap mati).
+    # Daily Check-in + Bitcoin Mining Collect (v3) ikut toggle yang sama.
     extra_tasks = os.environ.get("EXTRA_TASKS", "1").strip().lower() not in (
         "0", "false", "no", "off", "")
+    # Bitcoin Mining Collect — interval minimum antar collect (jam),
+    # default 6 (env MINING_COLLECT_INTERVAL_HOURS). Minimal 1 jam
+    # supaya tidak spam collect (mined sats menumpuk pelan: ~0.93
+    # sats/24h di hashrate user 8 Des 2026).
+    mining_collect_interval_h = max(
+        1.0, _env_float("MINING_COLLECT_INTERVAL_HOURS", 6.0))
     # Token opsional untuk melindungi GET / dan /status (dipakai APK /
     # widget). Kosong = publik seperti sekarang; kalau diisi, request
     # harus membawa header X-Status-Token atau query ?token= yang sama,
@@ -1046,6 +1054,227 @@ class SatoshionClient:
         self.emit(f"Respons klaim Faucet tidak dikenali: {snippet}")
         return ("failed", f"Respons klaim Faucet tidak dikenali: {snippet}", None)
 
+    # ---------- Daily Check-in (v3 — screenshot /checkin 8 Des 2026) ----------
+
+    def fetch_checkin_info(self):
+        """GET /checkin -> ("available", info) | ("already", None)
+        | ("form_not_recognized", snippet) | ("unknown", snippet).
+
+        Bukti (screenshot user 8 Des 2026): kalender 30 hari, tombol
+        "Check in · +0.43 sats", "Today ends in 21h 16m (server time)".
+        Reward hari ini tertulis di label tombol — dipakai sebagai
+        expected reward untuk verifikasi delta saldo.
+        Form tidak dikenali -> TIDAK ADA POST yang dikirim."""
+        try:
+            r = self.session.get(f"{DOMAIN}/checkin",
+                                 headers=self._headers(), timeout=25)
+        except requests.RequestException as e:
+            self.emit(f"Check-in: gagal baca halaman ({e})")
+            return ("unknown", f"Check-in exception: {e}")
+        if not (200 <= r.status_code < 300):
+            return ("unknown",
+                    f"Halaman Check-in gagal dibuka (HTTP {r.status_code}).")
+        plain = strip_ws(strip_tags(r.text))
+        lower = plain.lower()
+        reward = None
+        m = re.search(r"Check in\s*[·•]\s*\+?(\d+(?:\.\d+)?)\s*sats",
+                      plain, re.I)
+        if m:
+            reward = float(m.group(1))
+        form = find_form(r.text, "check in")
+        if form is not None:
+            return ("available", {
+                "method": "form", "form": form, "reward_sats": reward,
+            })
+        href = extract_link_href(r.text, "Check in")
+        if href:
+            return ("available", {
+                "method": "link", "url": resolve_url(DOMAIN, href),
+                "reward_sats": reward,
+            })
+        if ("already" in lower or "come back tomorrow" in lower
+                or "checked in" in lower):
+            return ("already", None)
+        if reward is not None:
+            snippet = plain[:300]
+            self.emit(f"Form Check-in tidak dikenali: {snippet}")
+            return ("form_not_recognized", snippet)
+        return ("unknown", plain[:300])
+
+    def submit_checkin(self, info):
+        """Submit check-in (form POST atau ikuti link). -> ("done",
+        reported, detail) | ("already", None, None)
+        | ("captcha", jenis, None)
+        | ("form_not_recognized", snippet, None) | ("failed", alasan, None).
+        Form tidak dikenali -> TIDAK ADA POST yang dikirim."""
+        method = info.get("method")
+        try:
+            if method == "link":
+                res = self.session.get(info["url"],
+                                       headers=self._headers(),
+                                       allow_redirects=True, timeout=25)
+            elif method == "form":
+                form = info.get("form") or {}
+                action = (f"{DOMAIN}/checkin" if not form.get("action")
+                          else resolve_url(DOMAIN, form["action"]))
+                form_data = dict(form.get("inputs") or {})
+                if not action or not form_data:
+                    snippet = "Form Check-in tidak ditemukan."
+                    self.emit(snippet)
+                    return ("form_not_recognized", snippet, None)
+                submit_name = detect_submit_field_name(
+                    form.get("inner_html", ""))
+                if submit_name is not None:
+                    form_data[submit_name] = form_data.get(submit_name, "1")
+                res = self.session.post(action, data=form_data,
+                                        headers=self._headers(),
+                                        allow_redirects=True, timeout=25)
+            else:
+                return ("form_not_recognized",
+                        "Info Check-in tidak punya form/link.", None)
+        except requests.RequestException as e:
+            return ("failed", f"Check-in exception: {e}", None)
+        if not (200 <= res.status_code < 300):
+            return ("failed",
+                    f"Check-in gagal (HTTP {res.status_code}).", None)
+        answer = strip_ws(strip_tags(res.text))
+        lower = answer.lower()
+        if "already" in lower or "come back tomorrow" in lower:
+            return ("already", None, None)
+        if ("turnstile" in lower or "captcha" in lower
+                or "adslab" in lower):
+            return ("captcha", "captcha", None)
+        if ("checked in" in lower or "success" in lower
+                or "claimed" in lower or "earned" in lower):
+            m = re.search(r"(\d+(?:\.\d+)?)\s*sats", answer, re.I)
+            reward = float(m.group(1)) if m else info.get("reward_sats")
+            return ("done", reward, answer[:200])
+        snippet = answer[:300]
+        self.emit(f"Respons Check-in tidak dikenali: {snippet}")
+        return ("failed", f"Respons Check-in tidak dikenali: {snippet}", None)
+
+    # ---------- Bitcoin Mining / Collect (v3 — screenshot /mining 8 Des 2026) ----------
+
+    def fetch_mining_info(self):
+        """GET /mining -> info dict, atau None kalau halaman tidak terbaca.
+
+        Bukti (screenshot user 8 Des 2026): hashrate "16.1 H = 0.93 sats
+        / 24 h", SPEED 0.93 sats/24h, COLLECTED 0 sats all-time, tombol
+        "Collect to balance" (mined sats "in your storage, growing every
+        second").
+
+        JUJUR: mekanisme tombol Collect TIDAK terlihat dari screenshot —
+        bisa berupa <form>, <a>, atau tombol JS/AJAX. Implementasi ini
+        mencoba form dulu, lalu link; kalau keduanya tidak ada, field
+        "collect" None dan pemanggil MELAPORKAN BLOCKED (jangan tebak
+        endpoint). Jumlah sats di storage tidak terlihat angkanya di
+        screenshot, jadi tidak dijadikan syarat — verifikasi tetap lewat
+        delta saldo setelah collect.
+        """
+        try:
+            r = self.session.get(f"{DOMAIN}/mining",
+                                 headers=self._headers(), timeout=25)
+        except requests.RequestException as e:
+            self.emit(f"Mining: gagal baca halaman ({e})")
+            return None
+        if not (200 <= r.status_code < 300):
+            return None
+        plain = strip_ws(strip_tags(r.text))
+        hashrate = None
+        m = re.search(r"(\d+(?:\.\d+)?)\s*H\s*=", plain)
+        if not m:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*H\b", plain)
+        if m:
+            hashrate = float(m.group(1))
+        speed = None
+        m2 = re.search(r"(\d+(?:\.\d+)?)\s*sats\s*/\s*24\s*h", plain, re.I)
+        if m2:
+            speed = float(m2.group(1))
+        collected = None
+        m3 = re.search(r"(\d+(?:\.\d+)?)\s*sats all-time", plain, re.I)
+        if m3:
+            collected = float(m3.group(1))
+        stored = None
+        m4 = re.search(r"(\d+(?:\.\d+)?)\s*sats?\s+in your storage",
+                       plain, re.I)
+        if m4:
+            stored = float(m4.group(1))
+        collect = None
+        form = find_form(r.text, "collect to balance")
+        if form is not None:
+            collect = {"method": "form", "form": form}
+        else:
+            href = extract_link_href(r.text, "Collect to balance")
+            if href:
+                collect = {"method": "link",
+                           "url": resolve_url(DOMAIN, href)}
+        return {
+            "hashrate_h": hashrate,
+            "speed_sats_24h": speed,
+            "collected_all_time": collected,
+            "stored_sats": stored,
+            "collect": collect,
+        }
+
+    def submit_mining_collect(self, info):
+        """Jalankan Collect (form POST atau ikuti link). -> ("done",
+        reported, detail) | ("empty", detail, None)
+        | ("form_not_recognized", snippet, None) | ("failed", alasan, None).
+
+        Bentuk respons Collect TIDAK diketahui dari screenshot, jadi
+        aturannya: sinyal "tidak ada yang bisa di-collect" -> "empty";
+        sinyal gagal jelas ("failed"/"error") -> "failed"; selain itu
+        respons 2xx dianggap terkirim dan kebenaran ditentukan DELTA
+        SALDO oleh pemanggil (reported None -> pakai delta). Kalau
+        ternyata situs mengembalikan halaman tanpa pesan sukses, hasil
+        tetap jujur: UNVERIFIED bila saldo tidak naik, bukan pemasukan.
+        Mekanisme tidak dikenali -> TIDAK ADA POST yang dikirim."""
+        collect = info.get("collect") or {}
+        method = collect.get("method")
+        try:
+            if method == "link":
+                res = self.session.get(collect["url"],
+                                       headers=self._headers(),
+                                       allow_redirects=True, timeout=25)
+            elif method == "form":
+                form = collect.get("form") or {}
+                action = (f"{DOMAIN}/mining" if not form.get("action")
+                          else resolve_url(DOMAIN, form["action"]))
+                form_data = dict(form.get("inputs") or {})
+                if not action or not form_data:
+                    snippet = "Form Collect tidak ditemukan."
+                    self.emit(snippet)
+                    return ("form_not_recognized", snippet, None)
+                submit_name = detect_submit_field_name(
+                    form.get("inner_html", ""))
+                if submit_name is not None:
+                    form_data[submit_name] = form_data.get(submit_name, "1")
+                res = self.session.post(action, data=form_data,
+                                        headers=self._headers(),
+                                        allow_redirects=True, timeout=25)
+            else:
+                snippet = ("Tombol Collect tidak dikenali di halaman "
+                           "Mining (bukan form/link).")
+                self.emit(snippet)
+                return ("form_not_recognized", snippet, None)
+        except requests.RequestException as e:
+            return ("failed", f"Mining exception: {e}", None)
+        if not (200 <= res.status_code < 300):
+            return ("failed",
+                    f"Collect gagal (HTTP {res.status_code}).", None)
+        answer = strip_ws(strip_tags(res.text))
+        lower = answer.lower()
+        if ("nothing to collect" in lower or "no sats to collect" in lower
+                or "storage is empty" in lower or "not enough" in lower):
+            return ("empty", answer[:200], None)
+        if "failed" in lower or "error" in lower:
+            snippet = answer[:300]
+            self.emit(f"Respons Collect gagal: {snippet}")
+            return ("failed", f"Respons Collect gagal: {snippet}", None)
+        m = re.search(r"collected\s+(\d+(?:\.\d+)?)\s*sats", answer, re.I)
+        reward = float(m.group(1)) if m else None
+        return ("done", reward, answer[:200])
+
 
 # --------------------------------------------------------------------------
 # Verifikasi reward — porting RewardVerifier.kt (aturan SAMA PERSIS)
@@ -1142,6 +1371,11 @@ class Engine:
         self.next_hack_at = None  # epoch detik; None = belum diketahui
         self.last_faucet_attempt = None  # epoch detik
         self.last_extra = {}  # task -> {"outcome", "detail", "time"}
+        # Task lain (v3): guard Check-in sekali sehari (tanggal UTC) +
+        # interval Collect Mining di memori (restart service mereset
+        # guard — halaman situs tetap sumber kebenaran).
+        self.last_checkin_date = None  # "YYYY-MM-DD" (UTC)
+        self.last_mining_collect_at = None  # epoch detik
 
     # -- log & state ------------------------------------------------------
 
@@ -1507,19 +1741,117 @@ class Engine:
                   f"+{format_sats(reported)} sats.")
         return ("done", record)
 
+    def run_checkin_once(self):
+        """Satu percobaan Daily Check-in (sekali sehari).
+        -> ("done", record) | ("skipped", alasan) | ("failed", alasan)
+           | ("blocked", alasan)."""
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self.last_checkin_date == today:
+            return ("skipped", "Check-in: sudah dilakukan hari ini.")
+        self.emit("Check-in: buka halaman /checkin...")
+        kind, info = self.client.fetch_checkin_info()
+        if kind == "already":
+            self.last_checkin_date = today
+            self.emit("Check-in: sudah dilakukan hari ini.")
+            return ("skipped", "Check-in: sudah dilakukan hari ini.")
+        if kind == "form_not_recognized":
+            self.emit("Check-in: form tidak dikenali, tidak ada submit.")
+            return ("blocked",
+                    f"Form Check-in tidak dikenali: {str(info)[:120]}")
+        if kind == "unknown":
+            return ("failed", f"Check-in: {str(info)[:120]}")
+        # available
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        uuid = f"checkin-{int(time.time() * 1000)}"
+        kind2, value, detail = self.client.submit_checkin(info)
+        if kind2 == "already":
+            self.last_checkin_date = today
+            return ("skipped", "Check-in: sudah dilakukan hari ini.")
+        if kind2 == "captcha":
+            self.emit(f"Check-in: minta captcha ({value}) — tidak ditebak.")
+            return ("blocked", f"Check-in minta captcha ({value}).")
+        if kind2 == "form_not_recognized":
+            self.emit("Check-in: form tidak dikenali.")
+            return ("blocked", f"Form Check-in tidak dikenali: {value[:120]}")
+        if kind2 == "failed":
+            return ("failed", value)
+        balance_after = self.client.fetch_balance()
+        self._set_balance(balance_after)
+        reported, verification = verify_task_reward(
+            value, balance_before, balance_after)
+        record = self._finish_task(
+            "checkin", uuid, reported, balance_before, balance_after,
+            verification, f"checkin: {(detail or '')[:120]}",
+            None if verification == "VERIFIED"
+            else "Check-in: reward tidak terverifikasi dari saldo.")
+        self.last_checkin_date = today
+        self.emit(f"Check-in: selesai — {verification}, "
+                  f"+{format_sats(reported)} sats.")
+        return ("done", record)
+
+    def run_mining_collect_once(self):
+        """Satu percobaan Collect Bitcoin Mining.
+        -> ("done", record) | ("skipped", alasan) | ("failed", alasan)
+           | ("blocked", alasan)."""
+        now = time.time()
+        interval_s = Config.mining_collect_interval_h * 3600
+        if (self.last_mining_collect_at is not None
+                and now - self.last_mining_collect_at < interval_s):
+            return ("skipped", "Mining: interval collect belum tercapai.")
+        self.emit("Mining: baca halaman /mining...")
+        info = self.client.fetch_mining_info()
+        if info is None:
+            return ("failed", "Mining: halaman tidak bisa dibaca.")
+        if info.get("stored_sats") is not None and info["stored_sats"] <= 0:
+            return ("skipped", "Mining: belum ada sats di storage.")
+        if not info.get("collect"):
+            self.emit("Mining: tombol Collect tidak dikenali "
+                      "(bukan form/link) — tidak ada POST.")
+            return ("blocked",
+                    "Mining: mekanisme Collect tidak dikenali di halaman "
+                    "(bukan form/link — kemungkinan tombol JS/AJAX).")
+        self.last_mining_collect_at = time.time()
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        uuid = f"mining-{int(time.time() * 1000)}"
+        kind, value, detail = self.client.submit_mining_collect(info)
+        if kind == "empty":
+            return ("skipped",
+                    f"Mining: {(detail or '')[:120]}")
+        if kind == "form_not_recognized":
+            self.emit("Mining: mekanisme Collect tidak dikenali.")
+            return ("blocked", f"Mekanisme Collect tidak dikenali: {value[:120]}")
+        if kind == "failed":
+            return ("failed", value)
+        balance_after = self.client.fetch_balance()
+        self._set_balance(balance_after)
+        reported, verification = verify_task_reward(
+            value, balance_before, balance_after)
+        record = self._finish_task(
+            "mining", uuid, reported, balance_before, balance_after,
+            verification, f"mining collect: {(detail or '')[:120]}",
+            None if verification == "VERIFIED"
+            else "Mining: collect tidak terverifikasi dari saldo.")
+        self.emit(f"Mining: collect selesai — {verification}, "
+                  f"+{format_sats(reported)} sats.")
+        return ("done", record)
+
     def run_extra_tasks_once(self):
-        """Jalankan ketiga task lain sekali (Wheel -> Hack -> Faucet),
-        masing-masing dilindungi try/except supaya satu task yang crash
-        tidak mematikan loop klaim. TIDAK pernah menyentuh
-        consecutive_fails (kegagalan task bukan kegagalan klaim Unlimited)
-        dan TIDAK pernah menyentuh /withdrawal. Dimatikan kalau
-        EXTRA_TASKS=0 (default nyala)."""
+        """Jalankan kelima task lain sekali (Wheel -> Hack -> Faucet ->
+        Check-in -> Mining), masing-masing dilindungi try/except supaya
+        satu task yang crash tidak mematikan loop klaim. TIDAK pernah
+        menyentuh consecutive_fails (kegagalan task bukan kegagalan klaim
+        Unlimited) dan TIDAK pernah menyentuh /withdrawal. Dimatikan
+        kalau EXTRA_TASKS=0 (default nyala)."""
         if not Config.extra_tasks:
             return []
         results = []
         for task, fn in (("wheel", self.run_wheel_once),
                          ("hack", self.run_hack_once),
-                         ("faucet", self.run_faucet_once)):
+                         ("faucet", self.run_faucet_once),
+                         ("checkin", self.run_checkin_once),
+                         ("mining", self.run_mining_collect_once)):
             try:
                 outcome, payload = fn()
             except Exception as e:
@@ -1625,9 +1957,10 @@ class Engine:
                     self.emit(f"PAID +{format_sats(record['reported_reward'])} sats "
                               "— belum terverifikasi (saldo tidak bertambah "
                               "sesuai laporan).")
-                # v2: setelah klaim Unlimited sukses (sesi terbukti hidup),
-                # jalankan task lain sekali (Wheel -> Hack -> Faucet).
-                # Gagalnya task TIDAK menambah consecutive_fails.
+                # v2/v3: setelah klaim Unlimited sukses (sesi terbukti hidup),
+                # jalankan task lain sekali (Wheel -> Hack -> Faucet ->
+                # Check-in -> Mining). Gagalnya task TIDAK menambah
+                # consecutive_fails.
                 self.run_extra_tasks_once()
                 delay = random.randint(SUCCESS_DELAY_MIN_S, SUCCESS_DELAY_MAX_S)
                 self.emit(f"Jeda {delay} detik sebelum klaim berikutnya...")
@@ -1792,7 +2125,7 @@ a{{color:#40c4ff}}
 <div class="stat"><div class="v">{backoff}</div><div class="k">Backoff (siklus)</div></div>
 </div>
 <div class="card"><h2>KLAIM TERAKHIR</h2>{last_claim_html}</div>
-<div class="card"><h2>TASK LAIN (WHEEL / HACK / FAUCET)</h2>{extra_tasks_html}</div>
+<div class="card"><h2>TASK LAIN (WHEEL / HACK / FAUCET / CHECK-IN / MINING)</h2>{extra_tasks_html}</div>
 <div class="card"><h2>LOG TERAKHIR</h2><pre>{log_html}</pre></div>
 <p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier tidur kalau idle (Render 15 menit tanpa traffic masuk; Railway 5–10 menit tanpa traffic keluar): pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
 </div></body></html>"""
@@ -1833,7 +2166,9 @@ def status_page():
         rows = ""
         for tid, label in (("wheel", "Fortune Wheel"),
                            ("hack", "Hack Blockchain"),
-                           ("faucet", "Faucet Biasa")):
+                           ("faucet", "Faucet Biasa"),
+                           ("checkin", "Daily Check-in"),
+                           ("mining", "Bitcoin Mining")):
             info = extra.get(tid)
             if info:
                 rows += (f"<tr><th>{label}</th><td>{_esc(info['outcome'].upper())}</td>"

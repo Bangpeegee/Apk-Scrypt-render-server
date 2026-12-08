@@ -11,7 +11,8 @@ Auto-Claim v2.0.5 (porting dari script Termux `satoshion_36_u933.py`):
 login → klaim Unlimited faucet → solve captcha Adslab → **verifikasi
 reward lewat delta saldo** (bukan sekadar status "done" server).
 Setelah klaim sukses, bot juga mengerjakan **task lain** (Fortune
-Wheel, Hack Blockchain, Faucet Biasa — v2) dengan verifikasi yang sama.
+Wheel, Hack Blockchain, Faucet Biasa — v2; Daily Check-in + Bitcoin
+Mining Collect — v3) dengan verifikasi yang sama.
 
 ## Yang dilakukan bot ini
 
@@ -22,7 +23,8 @@ Wheel, Hack Blockchain, Faucet Biasa — v2) dengan verifikasi yang sama.
   - Saldo tidak bertambah / tidak terbaca → **UNVERIFIED** (bukan sukses).
 - Task lain setelah klaim Unlimited sukses (lihat "Task lain" di bawah):
   Fortune Wheel (spin ×1 kalau poin ≥ 1), Hack Blockchain (tiap 3 jam),
-  Faucet Biasa (View Ad → tunggu timer → klaim). Masing-masing reward-nya
+  Faucet Biasa (View Ad → tunggu timer → klaim), Daily Check-in (sekali
+  sehari), Bitcoin Mining Collect (tiap 6 jam). Masing-masing reward-nya
   diverifikasi lewat delta saldo yang sama; gagalnya task tidak
   menambah hitungan gagal klaim dan tidak menyentuh `/withdrawal`.
 - Kunjungi link referral `https://satoshion.top/?ref=3179` sebelum setiap
@@ -37,9 +39,8 @@ Wheel, Hack Blockchain, Faucet Biasa — v2) dengan verifikasi yang sama.
 - **Tidak ada auto-withdraw.** Withdraw tetap manual lewat situs/APK.
 - **Tidak ada kendali Telegram.** Pemantauan hanya lewat endpoint `/` dan
   `/status`; menghentikan bot = Suspend service di dashboard Render.
-- **Daily Check-in + Bitcoin Mining BELUM dikerjakan** — alurnya belum
-  bisa diverifikasi karena screenshot halamannya belum ada dari user.
-  JANGAN ditebak: lihat "Langkah berikutnya".
+- **Promo code TIDAK diotomatisasi** — butuh kode promo manual dari user,
+  tidak ada kode yang ditebak/dicoba.
 
 ## Task lain (Wheel / Hack / Faucet Biasa) — v2, 8 Des 2026
 
@@ -64,6 +65,35 @@ mematikan — klaim Unlimited tetap jalan).
 - Hasil terakhir tiap task tampil di `GET /` (field `extra_tasks`) dan
   di `GET /status` (kartu TASK LAIN), plus tercatat di `history.json`
   dengan field `task` = `wheel` / `hack` / `faucet`.
+
+## Daily Check-in + Bitcoin Mining (Collect) — v3, 8 Des 2026
+
+Setelah **setiap klaim Unlimited sukses**, bot juga mengerjakan dua
+task ini (urutan: Wheel → Hack → Faucet → **Check-in → Mining**).
+Keduanya ikut toggle `EXTRA_TASKS` yang sama (default nyala).
+
+| Task | Aturan | Bukti yang dipakai |
+|---|---|---|
+| **Daily Check-in** | Sekali sehari. Reward hari ini dibaca dari label tombol ("Check in · +0.43 sats"). Kalau halaman bilang sudah check-in, skip tanpa POST. Guard tanggal di memori (sekali per hari); restart service mereset guard, tapi halaman tetap sumber kebenaran (sudah check-in = skip). | Screenshot `/checkin` 8 Des 2026: kalender 30 hari (Day 6 +1.01 … Day 30 +17.29), tombol "Check in · +0.43 sats", "Today ends in 21h 16m (server time)". |
+| **Bitcoin Mining Collect** | Baca `/mining` (hashrate, SPEED sats/24h, COLLECTED all-time), lalu tekan "Collect to balance" kalau mekanismenya dikenali (form dulu, lalu link). Interval minimum antar collect: **6 jam** (env `MINING_COLLECT_INTERVAL_HOURS`, minimal 1 jam). Kalau storage terbaca 0, skip tanpa POST. | Screenshot `/mining` 8 Des 2026: 16.1 H = 0.93 sats/24h, tombol "Collect to balance", "in your storage, growing every second". |
+
+- **Verifikasi sama seperti task lain:** reward hanya diakui kalau
+  saldo terbukti naik (delta ≥ reward − epsilon). Untuk Collect, jumlah
+  yang di-collect tidak tertulis di halaman, jadi kebenaran ditentukan
+  delta saldo: naik → VERIFIED (reported = delta), tidak naik →
+  UNVERIFIED (bukan pemasukan).
+- **Form/link tidak dikenali = tidak ada POST.** Nama field/action form
+  dibaca dari halaman, bukan di-hardcode.
+- **JUJUR — mekanisme tombol Collect belum terkonfirmasi.** Screenshot
+  hanya menunjukkan tombolnya, bukan apakah itu `<form>`, `<a>`, atau
+  tombol JS/AJAX. Server mencoba form dulu, lalu link; kalau keduanya
+  tidak ada, task dilaporkan **BLOCKED** (bukan ditebak endpoint-nya).
+  Bentuk respons Collect juga tidak diketahui dari screenshot — semua
+  respons 2xx tanpa sinyal gagal dianggap terkirim, dan delta saldo
+  yang memutuskan. **Bukti pertama yang menentukan adalah log setelah
+  deploy + kredensial asli:** kalau Collect dilaporkan BLOCKED/FAILED,
+  amati bentuk sebenarnya halaman/respons `/mining` (mis. dari log
+  browser) sebelum mengubah kode.
 
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
@@ -178,6 +208,7 @@ Render, buka service → **Environment** → isi:
 | `SOLVER` | `skipcha` (disarankan) atau `waryono` | `skipcha` |
 | `POLL_INTERVAL` | Interval polling solver (detik) | `2` |
 | `EXTRA_TASKS` | `1` = task lain nyala (default), `0` = mati | `1` |
+| `MINING_COLLECT_INTERVAL_HOURS` | Interval minimum antar Collect Mining (jam, minimal 1) | `6` |
 | `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
@@ -299,6 +330,7 @@ Railway, buka service → **Variables** → isi (sama seperti Render):
 | `SOLVER` | `skipcha` (disarankan) atau `waryono` | `skipcha` |
 | `POLL_INTERVAL` | Interval polling solver (detik) | `2` |
 | `EXTRA_TASKS` | `1` = task lain nyala (default), `0` = mati | `1` |
+| `MINING_COLLECT_INTERVAL_HOURS` | Interval minimum antar Collect Mining (jam, minimal 1) | `6` |
 | `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
@@ -378,16 +410,19 @@ lanjut klaim dengan jeda kecil.
 | `SOLVER` | Tidak | `skipcha` | `skipcha` atau `waryono`. |
 | `POLL_INTERVAL` | Tidak | `2` | Detik antar polling solver. |
 | `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
-| `EXTRA_TASKS` | Tidak | `1` | `1` = Wheel/Hack/Faucet nyala, `0` = mati. |
+| `EXTRA_TASKS` | Tidak | `1` | `1` = Wheel/Hack/Faucet/Check-in/Mining nyala, `0` = mati. |
+| `MINING_COLLECT_INTERVAL_HOURS` | Tidak | `6` | Interval minimum antar Collect Mining (jam, minimal 1). |
 | `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
 ## Langkah berikutnya (belum di v2 server)
 
-- **Daily Check-in + Bitcoin Mining — BLOCKED.** Alurnya belum bisa
-  diverifikasi karena screenshot halamannya belum ada dari user (sama
-  seperti APK). JANGAN ditebak/dibuat tanpa bukti — kirim screenshot
-  halaman Daily Check-in dan Mining dari HP, baru bisa dibuat.
+- **Mekanisme Collect Mining di server asli — BELUM TERKONFIRMASI.**
+  Screenshot hanya menunjukkan tombol "Collect to balance", bukan
+  apakah itu form/link/JS. Server mencoba form dulu, lalu link;
+  kalau keduanya tidak ada, task dilaporkan BLOCKED. Buka dengan
+  mengamati bentuk sebenarnya halaman/respons `/mining` setelah
+  deploy (mis. dari log browser), lalu sesuaikan kode.
 - Multi-bot paralel (bot kedua) — sesuai keputusan 8 Des 2026: bot jalan
   bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
   (langkah berat antre satu per satu).

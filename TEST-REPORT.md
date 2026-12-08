@@ -8,7 +8,7 @@ Perintah: `python3 -m unittest test_server -v`
 
 | Bagian | Hasil |
 |---|---|
-| Unit test (mock penuh, tanpa klaim sungguhan) | **57/57 PASS** (1,32 dtk) — naik dari 28 (v2: task lain + STATUS_TOKEN) |
+| Unit test (mock penuh, tanpa klaim sungguhan) | **67/67 PASS** (0,13 dtk) — naik dari 57 (v3: Daily Check-in + Bitcoin Mining) |
 | Live run lokal (server beneran, kredensial dummy) | **PASS** — endpoint 200, gagal login ditangani anggun, backoff masuk |
 | Klaim sungguhan ke satoshion.top | **BLOCKED** — butuh kredensial asli + deploy Render |
 | Deploy ke Render | **TIDAK DILAKUKAN** — butuh akun user (parent yang push + user deploy) |
@@ -252,6 +252,95 @@ Gunicorn sama seperti Procfile (`PORT=10099`, dummy email/key):
    pesan engine idle + sub-judul `/status` dibuat netral. Bukan bug
    fungsional — klaim tidak terpengaruh.
 
+## Daily Check-in + Bitcoin Mining (v3, 8 Des 2026)
+
+Alasan: user mengirim 4 screenshot halaman `/checkin` dan `/mining`
+(8 Des 2026 09:45 WIB, saldo header 14.6916 sats) — blocker v2 kini
+terbuka. Implementasi mengikuti aturan yang sama: verifikasi delta
+saldo, form tidak dikenali = tidak ada POST, gagal task tidak menambah
+`consecutive_fails`, tidak menyentuh `/withdrawal`, tanpa kendali
+Telegram, tanpa auto-withdraw.
+
+Bukti dari screenshot (yang dipakai sebagai spesifikasi):
+
+| Halaman | Fakta |
+|---|---|
+| `/checkin` | Kalender 30 hari, reward naik per hari (Day 6 +1.01 … Day 30 +17.29, hadiah gift di Day 7/14/21/28/30); tombol hari ini "Check in · +0.43 sats"; "Today ends in 21h 16m (server time)". |
+| `/mining` | Setiap aksi menambah hashrate 24 jam (Faucet +0.2 H, Unlimited +0.1 H, Wheel +1 H, Promo code +1 H); user 16.1 H = 0.93 sats/24h; breakdown 24 jam: Unlimited 156× = +15.6 H, Faucet 1× = +0.2 H, Check-in 1× = +0.3 H; tombol "Collect to balance" (mined sats "in your storage, growing every second"); SPEED 0.93 sats/24h, COLLECTED 0 sats all-time; activity max 10000 H + friends. |
+
+### File yang diubah
+
+| File | Perubahan |
+|---|---|
+| `server.py` | Client Check-in (`fetch_checkin_info`, `submit_checkin` — form dulu, lalu link; reward hari ini dibaca dari label tombol); client Mining (`fetch_mining_info` — hashrate/SPEED/COLLECTED/stored + deteksi mekanisme Collect form/link; `submit_mining_collect` — respons 2xx tanpa sinyal gagal dianggap terkirim, kebenaran ditentukan delta saldo); Engine `run_checkin_once` (guard tanggal UTC sekali sehari) + `run_mining_collect_once` (interval minimum collect, default 6 jam, minimal 1 jam); `run_extra_tasks_once` kini 5 task (Wheel → Hack → Faucet → Check-in → Mining); Config `MINING_COLLECT_INTERVAL_HOURS`; kartu TASK LAIN di `/status` kini 5 baris. |
+| `test_server.py` | 10 test baru (total 67): Check-in (4), Mining (6); 2 test integrasi diperbarui jadi 5 task. |
+| `README.md` | Bagian "Daily Check-in + Bitcoin Mining (Collect) — v3"; env var `MINING_COLLECT_INTERVAL_HOURS` di semua tabel env; "Langkah berikutnya" diperbarui (bukan lagi BLOCKED screenshot — jadi catatan kejujuran mekanisme Collect). |
+| `TEST-REPORT.md` | Bagian ini. |
+
+### Test baru — 10 test, semua PASS (total suite 67/67)
+
+Perintah: `/tmp/verify-venv/bin/python -m unittest test_server`
+→ **Ran 67 tests in 0.124s — OK**.
+
+| Test | Yang dibuktikan |
+|---|---|
+| Check-in: submit 0.43 sats → VERIFIED | Record `task=checkin`, guard tanggal hari ini terisi. |
+| Check-in: sudah check-in → skip, **tanpa POST** | Guard tanggal juga terisi (halaman = sumber kebenaran). |
+| Check-in: tombol ada tapi form tidak dikenali → blocked, **tanpa POST** | Tidak ada POST kalau struktur halaman berubah. |
+| Check-in: percobaan ke-2 di hari yang sama → skip, **tanpa HTTP baru** | Guard memori bekerja. |
+| Mining: `fetch_mining_info` | Hashrate 16.1 H, SPEED 0.93, COLLECTED 0, form Collect + csrf terbaca. |
+| Mining: collect via form 0.23 sats → VERIFIED | Record `task=mining`, reported = delta saldo. |
+| Mining: collect via link 0.11 sats → VERIFIED | Jalur link juga jalan (bukan cuma form). |
+| Mining: tanpa mekanisme Collect → blocked, **tanpa POST** | Tombol bukan form/link = BLOCKED, bukan ditebak. |
+| Mining: percobaan ke-2 dalam interval 6 jam → skip, **tanpa HTTP baru** | Interval minimum bekerja. |
+| Mining: collect tanpa angka + saldo tidak naik → UNVERIFIED | Bukan pemasukan (total terverifikasi tetap 0). |
+| Integrasi: 5 task → 5× VERIFIED | Total 0.86+1.65+0.2628+0.43+0.23 = 3.4328 sats; `last_extra` berisi 5 task; history ber-field `task`. |
+| Integrasi: Wheel crash → failed, 4 task lain tetap jalan | Satu task crash tidak mematikan task lain. |
+
+### Live run lokal v3 (server beneran, kredensial dummy)
+
+Server Flask langsung (`PORT=10098`, dummy email/key):
+
+- `GET /` → **200** JSON: `configured: true`, `status: login`,
+  `extra_tasks_enabled: true`, email termasker (`du*****@example.com`).
+  Key dummy ditolak Skipcha (`ERROR_WRONG_USER_KEY`) — tidak ada klaim
+  sungguhan; engine masuk percobaan login ulang seperti sebelumnya.
+- `GET /status` → **200**, HTML 4.275 byte — kartu TASK LAIN kini
+  berjudul "WHEEL / HACK / FAUCET / CHECK-IN / MINING" dengan baris
+  "Daily Check-in" dan "Bitcoin Mining".
+- Server dimatikan bersih (port 10098 tidak lagi merespons, tidak ada
+  proses tersisa, tidak ada `history.json` tertinggal).
+
+### Bug yang ditemukan & diperbaiki saat test v3
+
+1. **Handler test salah URL action (bug test, bukan bug kode):**
+   form Check-in POST ke `/checkin/claim` dan form Mining POST ke
+   `/mining/collect` — handler test awalnya mencocokkan URL halaman
+   (`/checkin`, `/mining`) untuk GET dan POST, sehingga POST dijawab
+   404. Perbaikan: handler test mencocokkan URL action yang benar.
+   Kode server sudah benar (action dibaca dari form, bukan di-hardcode).
+2. **`pkill -f "python server.py"` ikut mematikan shell test sendiri**
+   saat live run (pola cocok dengan command line shell). Perbaikan:
+   verifikasi proses mati dilakukan di command terpisah — server
+   terbukti mati bersih, tidak ada proses/history tertinggal.
+
+### Yang masih jujur-jujur belum bisa dipastikan (baca dulu!)
+
+1. **Mekanisme tombol Collect belum terkonfirmasi.** Screenshot hanya
+   menunjukkan tombolnya. Server mencoba form dulu, lalu link; kalau
+   keduanya tidak ada, task dilaporkan BLOCKED. Kalau di halaman asli
+   ternyata tombol JS/AJAX dengan endpoint tersembunyi, perlu observasi
+   bentuk sebenarnya (mis. dari log jaringan browser) sebelum kode
+   diubah — JANGAN ditebak.
+2. **Bentuk respons Collect belum diketahui.** Semua respons 2xx tanpa
+   sinyal gagal dianggap terkirim; kalau ternyata situs mengembalikan
+   halaman tanpa pesan sukses, hasil tetap jujur (UNVERIFIED bila saldo
+   tidak naik).
+3. **Jumlah sats di storage tidak terlihat di screenshot** (teksnya
+   terpotong) — jadi tidak dijadikan syarat collect; verifikasi tetap
+   lewat delta saldo.
+4. **Promo code TIDAK diotomatisasi** (butuh kode manual dari user).
+
 ## BLOCKED (butuh langkah user / deploy)
 
 | Item | Alasan | Cara buka |
@@ -264,8 +353,9 @@ Gunicorn sama seperti Procfile (`PORT=10099`, dummy email/key):
 | Jalur Adslab Waryono | Hampir pasti gagal (`ERROR_CAPTCHA_UNSOLVABLE`, sitekey privat publisher) — belum bisa dibuktikan tanpa key Waryono asli | Pakai solver default `skipcha` |
 | Endpoint saldo solver di Render | Belum dites dari IP Render (kemungkinan diblokir/rate-limit berbeda) | Cek log setelah deploy |
 | Klaim Wheel/Hack/Faucet sungguhan di server | Butuh kredensial asli + deploy (alur sudah dites mock penuh) | Deploy Railway, isi env var, amati `/status` kartu TASK LAIN |
-| Daily Check-in di server | **BLOCKED — alur belum bisa diverifikasi, screenshot halaman belum ada dari user. JANGAN ditebak/dibuat.** | User kirim screenshot halaman Daily Check-in dari HP |
-| Bitcoin Mining (tombol Collect) di server | **BLOCKED — sama: screenshot halaman Mining belum ada. JANGAN ditebak/dibuat.** | User kirim screenshot halaman Mining dari HP |
+| Klaim Check-in + Collect Mining sungguhan di server | Butuh kredensial asli + deploy (alur sudah dites mock penuh; mekanisme Collect belum terkonfirmasi di halaman asli) | Deploy Railway, isi env var, amati `/status` kartu TASK LAIN (Check-in / Mining) |
+| Mekanisme tombol Collect di server asli | Screenshot hanya menunjukkan tombol "Collect to balance", bukan apakah itu form/link/JS. Server mencoba form dulu, lalu link; kalau keduanya tidak ada, task dilaporkan BLOCKED | Deploy + kredensial asli, amati log `/status`; kalau BLOCKED, amati bentuk sebenarnya halaman/respons `/mining` (mis. dari log browser) lalu sesuaikan kode |
+| Bentuk respons Collect di server asli | Tidak diketahui dari screenshot — semua respons 2xx tanpa sinyal gagal dianggap terkirim, kebenaran ditentukan delta saldo | Sama seperti di atas; hasil UNVERIFIED bila saldo tidak naik tetap jujur (bukan pemasukan) |
 
 ## Yang TIDAK dites
 
@@ -277,9 +367,9 @@ Gunicorn sama seperti Procfile (`PORT=10099`, dummy email/key):
   deploy; tidur dipicu outbound inactivity, bukan inbound).
 - Ketahanan history.json terhadap restart Render (ephemeral — diasumsikan
   hilang, sesuai dokumentasi Render).
-- Alur Daily Check-in + Bitcoin Mining di server (sengaja TIDAK dibuat:
-  screenshot halaman belum ada; menebak alur dari FAQ saja berisiko
-  salah POST / salah hitung reward).
+- Alur Daily Check-in + Bitcoin Mining di server (sudah dibuat di v3
+  dari screenshot 8 Des 2026 — tapi mekanisme Collect + bentuk respons
+  Collect belum terkonfirmasi di halaman asli; lihat BLOCKED di atas).
 - Perilaku Faucet Biasa terhadap timer client-side JS di server asli
   (mock lolos; kalau situs menolak klaim karena timer dianggap belum
   selesai, task akan dilaporkan BLOCKED dari log — belum bisa dibuktikan

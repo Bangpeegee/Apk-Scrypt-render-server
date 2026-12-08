@@ -547,6 +547,49 @@ DASHBOARD_FAUCET = (
     '<input type="submit" name="claim" value="Claim Reward">'
     '</form></body></html>')
 
+# Halaman /checkin (v3) — dari screenshot user 8 Des 2026: kalender 30
+# hari, tombol "Check in · +0.43 sats", "Today ends in 21h 16m".
+CHECKIN_PAGE = (
+    '<html><body><div class="calendar">DAY 6 +1.01 DAY 7 +2.31 '
+    'DAY 30 +17.29</div>'
+    '<form action="/checkin/claim" method="post">'
+    '<input name="csrf_token" value="c-csrf">'
+    '<input type="submit" name="checkin" value="Check in \u00b7 +0.43 sats">'
+    '</form><p>Today ends in 21h 16m (server time).</p></body></html>')
+
+CHECKIN_DONE_PAGE = (
+    '<html><body><div class="calendar">DAY 6 +1.01 DAY 7 +2.31</div>'
+    '<p>You have already checked in today. Come back tomorrow.</p>'
+    '</body></html>')
+
+CHECKIN_NO_FORM_PAGE = (
+    '<html><body><p>Check in \u00b7 +0.43 sats</p>'
+    '<p>Something changed on this page.</p></body></html>')
+
+# Halaman /mining (v3) — dari screenshot user 8 Des 2026: "16.1 H =
+# 0.93 sats / 24 h", SPEED 0.93, COLLECTED 0 sats all-time, tombol
+# "Collect to balance".
+MINING_PAGE_FORM = (
+    '<html><body><div class="hero"><span>16.1 H</span></div>'
+    '<p>16.1 H = 0.93 sats / 24 h</p>'
+    '<p>SPEED 0.93 sats / 24 h</p><p>COLLECTED 0 sats all-time</p>'
+    '<form action="/mining/collect" method="post">'
+    '<input name="csrf_token" value="m-csrf">'
+    '<input type="submit" name="collect" value="Collect to balance">'
+    '</form></body></html>')
+
+MINING_PAGE_LINK = (
+    '<html><body><div class="hero"><span>16.1 H</span></div>'
+    '<p>16.1 H = 0.93 sats / 24 h</p>'
+    '<p>SPEED 0.93 sats / 24 h</p><p>COLLECTED 0 sats all-time</p>'
+    '<a href="/mining/collect">Collect to balance</a></body></html>')
+
+MINING_PAGE_NOFORM = (
+    '<html><body><div class="hero"><span>16.1 H</span></div>'
+    '<p>16.1 H = 0.93 sats / 24 h</p>'
+    '<p>SPEED 0.93 sats / 24 h</p><p>COLLECTED 0 sats all-time</p>'
+    '<div>Collect to balance</div></body></html>')
+
 
 def _engine_with_client(handler):
     """Engine + FakeSession untuk satu handler. Pemanggil WAJIB mengatur
@@ -771,9 +814,180 @@ class TestFaucet(_HistoryTmpTestCase):
         self.assertEqual(outcome, "blocked")
 
 
+class TestCheckin(_HistoryTmpTestCase):
+    def test_checkin_verified(self):
+        balances = iter([14.6916, 15.1216])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/checkin":
+                return FakeResponse(CHECKIN_PAGE)
+            if url == "https://satoshion.top/checkin/claim":
+                return FakeResponse(
+                    "Success! You checked in and earned 0.43 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_checkin_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertEqual(record["task"], "checkin")
+        self.assertAlmostEqual(record["reported_reward"], 0.43)
+        self.assertEqual(engine.total_verified_claims, 1)
+        self.assertIsNotNone(engine.last_checkin_date)
+
+    def test_skip_when_already_checked_in_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/checkin":
+                return FakeResponse(CHECKIN_DONE_PAGE)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_checkin_once()
+        self.assertEqual(outcome, "skipped")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+        self.assertIsNotNone(engine.last_checkin_date)
+
+    def test_blocked_when_form_not_recognized_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/checkin":
+                return FakeResponse(CHECKIN_NO_FORM_PAGE)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_checkin_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+
+    def test_second_attempt_same_day_skipped_without_http(self):
+        balances = iter([14.6916, 15.1216])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/checkin":
+                return FakeResponse(CHECKIN_PAGE)
+            if url == "https://satoshion.top/checkin/claim":
+                return FakeResponse(
+                    "Success! You checked in and earned 0.43 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome1, _ = engine.run_checkin_once()
+        self.assertEqual(outcome1, "done")
+        calls_after_first = len(session.calls)
+        outcome2, _ = engine.run_checkin_once()
+        self.assertEqual(outcome2, "skipped")
+        self.assertEqual(len(session.calls), calls_after_first)
+
+
+class TestMining(_HistoryTmpTestCase):
+    def test_fetch_mining_info_parses(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_FORM)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        info = engine.client.fetch_mining_info()
+        self.assertIsNotNone(info)
+        self.assertAlmostEqual(info["hashrate_h"], 16.1)
+        self.assertAlmostEqual(info["speed_sats_24h"], 0.93)
+        self.assertAlmostEqual(info["collected_all_time"], 0.0)
+        self.assertIsNone(info["stored_sats"])
+        self.assertEqual(info["collect"]["method"], "form")
+        self.assertEqual(info["collect"]["form"]["inputs"]["csrf_token"],
+                         "m-csrf")
+
+    def test_collect_via_form_verified(self):
+        balances = iter([14.6916, 14.9216])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_FORM)
+            if url == "https://satoshion.top/mining/collect":
+                return FakeResponse(
+                    "Success! Collected 0.23 sats to your balance")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_mining_collect_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertEqual(record["task"], "mining")
+        self.assertAlmostEqual(record["reported_reward"], 0.23)
+        self.assertEqual(engine.total_verified_claims, 1)
+
+    def test_collect_via_link_verified(self):
+        balances = iter([14.6916, 14.8016])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_LINK)
+            if url == "https://satoshion.top/mining/collect":
+                return FakeResponse("Collected 0.11 sats to your balance")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_mining_collect_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertEqual(record["task"], "mining")
+        self.assertAlmostEqual(record["reported_reward"], 0.11)
+
+    def test_blocked_when_no_collect_mechanism_no_post(self):
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_NOFORM)
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, payload = engine.run_mining_collect_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertEqual([c for c in session.calls if c[0] == "POST"], [])
+
+    def test_skip_when_interval_not_elapsed(self):
+        balances = iter([14.6916, 14.9216])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_FORM)
+            if url == "https://satoshion.top/mining/collect":
+                return FakeResponse(
+                    "Success! Collected 0.23 sats to your balance")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome1, _ = engine.run_mining_collect_once()
+        self.assertEqual(outcome1, "done")
+        calls_after_first = len(session.calls)
+        outcome2, _ = engine.run_mining_collect_once()
+        self.assertEqual(outcome2, "skipped")
+        self.assertEqual(len(session.calls), calls_after_first)
+
+    def test_zero_delta_is_unverified_not_income(self):
+        # Respons collect tanpa angka + saldo tidak naik -> UNVERIFIED,
+        # bukan pemasukan (aturan verifikasi delta yang sama).
+        balances = iter([14.6916, 14.6916])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_FORM)
+            if url == "https://satoshion.top/mining/collect":
+                return FakeResponse("Mining page reloaded.")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_mining_collect_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "UNVERIFIED")
+        self.assertEqual(engine.total_verified_claims, 0)
+        self.assertEqual(engine.total_verified_sats, 0.0)
+
+
 class TestExtraTasksIntegration(_HistoryTmpTestCase):
-    def test_all_three_tasks_verified(self):
-        balances = iter([2.2396, 3.0996, 3.0996, 4.7496, 4.7496, 5.0124])
+    def test_all_five_tasks_verified(self):
+        balances = iter([2.2396, 3.0996, 3.0996, 4.7496, 4.7496, 5.0124,
+                         5.0124, 5.4424, 5.4424, 5.6724])
 
         def handler(method, url, **kwargs):
             if url == "https://satoshion.top/wheel":
@@ -790,6 +1004,16 @@ class TestExtraTasksIntegration(_HistoryTmpTestCase):
                 return FakeResponse("<html>ad page</html>")
             if url == "https://satoshion.top/faucet/claim":
                 return FakeResponse("Success! You claimed 0.2628 sats")
+            if url == "https://satoshion.top/checkin":
+                return FakeResponse(CHECKIN_PAGE)
+            if url == "https://satoshion.top/checkin/claim":
+                return FakeResponse(
+                    "Success! You checked in and earned 0.43 sats")
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_FORM)
+            if url == "https://satoshion.top/mining/collect":
+                return FakeResponse(
+                    "Success! Collected 0.23 sats to your balance")
             if url == "https://satoshion.top/balance":
                 return FakeResponse(json.dumps({"balance": next(balances)}))
             return FakeResponse("not found", 404)
@@ -797,15 +1021,15 @@ class TestExtraTasksIntegration(_HistoryTmpTestCase):
         engine._sleep_interruptible = lambda s: True
         results = engine.run_extra_tasks_once()
         self.assertEqual([r[1] for r in results],
-                         ["done", "done", "done"])
-        self.assertEqual(engine.total_verified_claims, 3)
+                         ["done", "done", "done", "done", "done"])
+        self.assertEqual(engine.total_verified_claims, 5)
         self.assertAlmostEqual(engine.total_verified_sats,
-                               0.86 + 1.65 + 0.2628)
+                               0.86 + 1.65 + 0.2628 + 0.43 + 0.23)
         self.assertEqual(set(engine.last_extra),
-                         {"wheel", "hack", "faucet"})
+                         {"wheel", "hack", "faucet", "checkin", "mining"})
         # Semua tercatat dengan field task masing-masing.
         self.assertEqual([h["task"] for h in engine.history],
-                         ["wheel", "hack", "faucet"])
+                         ["wheel", "hack", "faucet", "checkin", "mining"])
 
     def test_extra_tasks_disabled_makes_no_http(self):
         orig = server.Config.extra_tasks
@@ -820,8 +1044,10 @@ class TestExtraTasksIntegration(_HistoryTmpTestCase):
             server.Config.extra_tasks = orig
 
     def test_one_task_failing_does_not_stop_others(self):
-        # Wheel crash (handler melempar) -> failed, Hack + Faucet tetap jalan.
-        balances = iter([3.0996, 4.7496, 4.7496, 5.0124])
+        # Wheel crash (handler melempar) -> failed, Hack + Faucet +
+        # Check-in + Mining tetap jalan.
+        balances = iter([3.0996, 4.7496, 4.7496, 5.0124,
+                         5.0124, 5.4424, 5.4424, 5.6724])
 
         def handler(method, url, **kwargs):
             if url == "https://satoshion.top/wheel":
@@ -836,6 +1062,16 @@ class TestExtraTasksIntegration(_HistoryTmpTestCase):
                 return FakeResponse("<html>ad page</html>")
             if url == "https://satoshion.top/faucet/claim":
                 return FakeResponse("Success! You claimed 0.2628 sats")
+            if url == "https://satoshion.top/checkin":
+                return FakeResponse(CHECKIN_PAGE)
+            if url == "https://satoshion.top/checkin/claim":
+                return FakeResponse(
+                    "Success! You checked in and earned 0.43 sats")
+            if url == "https://satoshion.top/mining":
+                return FakeResponse(MINING_PAGE_FORM)
+            if url == "https://satoshion.top/mining/collect":
+                return FakeResponse(
+                    "Success! Collected 0.23 sats to your balance")
             if url == "https://satoshion.top/balance":
                 return FakeResponse(json.dumps({"balance": next(balances)}))
             return FakeResponse("not found", 404)
@@ -843,8 +1079,8 @@ class TestExtraTasksIntegration(_HistoryTmpTestCase):
         engine._sleep_interruptible = lambda s: True
         results = engine.run_extra_tasks_once()
         self.assertEqual([r[1] for r in results],
-                         ["failed", "done", "done"])
-        self.assertEqual(engine.total_verified_claims, 2)
+                         ["failed", "done", "done", "done", "done"])
+        self.assertEqual(engine.total_verified_claims, 4)
 
 
 # ---------------------------------------------------------------------------
