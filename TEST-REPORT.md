@@ -4,6 +4,30 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.4.2 — Docker + Tesseract LOKAL untuk captcha login WMRFast (integrasi penuh) (8 Des 2026, ~22:50 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **390/390 PASS** (~19 dtk) — naik dari 388 (v4.4.1): 8 test baru `TestWmrfastLocalOcr` (login OCR sukses lanjut ke login_ajax.php + login.php, hasil bukan 5 digit tidak pernah di-submit, OCR kosong retry lalu MENUNGGU CAPTCHA, OCR tidak tersedia = alasan jelas Tesseract/Docker, "noh" retry captcha baru, OTP subnet terdeteksi, `solve_captcha_tesseract` unavailable tanpa cv2, engine OCR gagal -> blocked); 6 test probe v4.4.1 dihapus (diganti integrasi penuh); 5 test pengunci versi diperbarui `"4.4.1"` → `"4.4.2"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| Sumber | Script `bot.py` (924 baris, `Wmrfast_117_lfcp.zip`) — fungsi `solve_captcha` baris 167-199 + `login` baris 341-470 dibaca ulang dan diporting persis: channel biru → resize 4x INTER_CUBIC → threshold Otsu → padding putih 20px → loop PSM (7,8,6) whitelist 0123456789; login_ajax.php `{hash1, hash2, cap, username, password, response: "123"}` + header x-csrf-token1/time1 → login.php `{username, password, logsuccess: ""}` → cek `is_logged` → deteksi OTP subnet → fallback GET /. Docs resmi Railway (docs.railway.com/guides/dockerfiles): "Railway will look for and use a `Dockerfile` at the root of the source directory" (harus bernama `Dockerfile` huruf D besar); Debian bookworm `tesseract-ocr` = 5.3.0-2 (Tesseract 5.x, sama seperti Termux user — diverifikasi via packages.debian.org). |
+| Pendekatan (KEPUTUSAN) | **Integrasi penuh, bukan probe.** `Dockerfile` baru di root (python:3.12-slim-bookworm + apt `tesseract-ocr` + pip `opencv-python-headless==4.10.0.84` + `pytesseract==0.3.13` di requirements.txt); `railpack.json` tidak lagi dipakai untuk build (dibiarkan sebagai arsip); TIDAK ada `railway.json` (deprecated). `solve_captcha_tesseract(img_bytes, emit)` di `server.py`: import cv2/numpy/pytesseract LAZY (server tetap jalan di image tanpa Tesseract — kembalikan `available=False`); hasil HARUS `^\d{5}$` SEBELUM submit (validasi ganda: di fungsi OCR + di `login()` sebelum POST — kode 4 digit pasti ditolak "noh", jadi tidak pernah di-submit); gagal baca → captcha baru, maks 5x/siklus login, lalu MENUNGGU CAPTCHA; diagnostik hanya ukuran byte + dimensi + jumlah digit per PSM (kode TIDAK PERNAH ditulis ke log). `WmrfastClient` terima param `ocr` (default fungsi Tesseract, di-inject test); engine tidak lagi membangun `SkipchaSolver` untuk WMRFast; `_probe_ocr` v4.4.1 dihapus (diganti integrasi penuh). |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `eddc5da0a6d953fb23871aa2397ec05392023a4e` ("Server v4.4.2: Docker + Tesseract lokal untuk captcha login WMRFast (solve OCR 5 digit di server, login_ajax.php + login.php dilanjutkan; probe Skipcha v4.4.1 diganti integrasi penuh)"), diverifikasi remote (remote head `eddc5da0`, kelima file identik dengan lokal setelah baca balik: `Dockerfile` blob `d7cd497f`, `server.py` blob `9c2e84af`, `test_server.py` blob `48ed090b`, `README.md` blob `af89706d`, `requirements.txt` blob `2514a552`); Railway auto-deploy jalan; engine tetap STOPPED sampai Start ditekan |
+| Versi | `"4.4.1"` → `"4.4.2"` (`server.py` endpoint `GET /`, `README.md`, `test_server.py`). |
+
+### Yang diubah (`Dockerfile` [baru], `requirements.txt`, `server.py`, `test_server.py`, `README.md`)
+
+- **`Dockerfile` (baru):** `FROM python:3.12-slim-bookworm`, apt `tesseract-ocr`, pip install requirements, `COPY . .`, `CMD gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120` (bentuk shell supaya `$PORT` mengembang).
+- **`requirements.txt`:** + `opencv-python-headless==4.10.0.84`, `pytesseract==0.3.13`.
+- **`server.py`:** `solve_captcha_tesseract()` (porting persis script, validasi persis 5 digit, diag tanpa nilai kode); `WmrfastClient.__init__` param `ocr=None` (param `solver` dibiarkan demi kompatibilitas, tidak lagi dipakai login); `login()` alur penuh (referral → GET / hash1/hash2 → captcha → OCR lokal → login_ajax.php + csrf token1/time1 → login.php → OTP subnet → fallback GET /; `time.sleep(2)` antar percobaan; return pengaman setelah loop); `_probe_ocr` dihapus; engine `run_loop` tidak lagi membangun `SkipchaSolver` untuk WMRFast; komentar Config/header/run_loop diperbarui; `"version": "4.4.2"` + entri changelog docstring.
+- **`test_server.py`:** `TestWmrfastLocalOcr` (8 test baru, lihat tabel) menggantikan `TestWmrfastProbe` (6 test dihapus); 5 test pengunci versi `"4.4.2"`.
+- **`README.md`:** bagian WMRFast (probe → Docker + Tesseract lokal), tabel Login, batas jujur MENUNGGU CAPTCHA, bagian deploy Railway (Dockerfile, bukan Railpack), 4 penanda versi `"4.4.2"`.
+
+### Yang masih belum terverifikasi live
+
+- **Akurasi OCR di captcha WMRFast ASLI hanya bisa dibuktikan live setelah deploy + START WMRFast + baca `GET /` / `/status`.** Yang terbukti baru perilaku mock (fake OCR + fixture). Tes perangkat APK v2.3.9 (22:41 WIB) membuktikan Tesseract 4.1.1 + data fast GAGAL baca captcha asli 2x — server memakai Tesseract 5.3 + data standar + INTER_CUBIC persis script, jadi peluang berhasil lebih besar, tapi tetap harus dibuktikan live. Kalau live gagal baca 5x, log diagnostik (ukuran byte, dimensi, digit per PSM) menunjukkan gagalnya di mana.
+- **PERINGATAN DEPLOY: setiap deploy Railway me-restart semua engine — Aviso + Kronaz yang sedang jalan akan berhenti dan perlu START lagi di /status setelah deploy ini (Aviso mungkin minta PIN baru).**
+- **RISIKO BUILD: build Docker pertama bisa gagal (mis. Railway tidak memakai Dockerfile, atau apt/pip gagal).** Kalau log deploy menunjukkan builder Railpack (bukan Docker), laporkan dan perbaiki konfigurasi builder — jangan diam-diam ganti pendekatan.
+
 ## v4.4.1 — PROBE OCR Skipcha untuk captcha login WMRFast (bukan integrasi penuh) (8 Des 2026, ~21:40 WIB)
 
 | Bagian | Hasil |
