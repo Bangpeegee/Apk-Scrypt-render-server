@@ -302,9 +302,10 @@ jenis tidak menghentikan jenis lain dan tidak menambah
   `status` bisa `"waiting_for_pin"` (butuh kode PIN) atau
   `"waiting"` (mis. menunggu `WARYONO_API_KEY`).
 - Field **`health`** top-level mempertimbangkan **ketiga** engine
-  (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast):
+  (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast; sejak
+  v4.4.0 **kelima** engine — tambah WMRFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.8"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.4.0"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -419,9 +420,9 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `transitions`, `youtube`) dengan status + klaim terverifikasi per
   jenis; `unsupported` berisi `{tests, tasks, social}` dengan alasan.
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
-- Field **`health`** top-level mempertimbangkan **keempat** engine:
+- Field **`health`** top-level mempertimbangkan **kelima** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  ATAU SeoFast. `version` sekarang `"4.3.8"`.
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.0"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -463,6 +464,91 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   ditolak server"), bukan `failed`. S1 saldo **BLOKIR**: definisi
   `renew_balance_rating` tidak ditemukan di JS publik — `fetch_balance`
   tidak diubah.
+
+## Engine WMRFast — bot #5 (YouTube + Transitions) — v4.4.0, 8 Des 2026
+
+Engine kelima di service yang sama (thread latar independen dari
+Satoshion, Aviso, Kronaz, dan SeoFast), untuk **wmrfast.com** — situs
+PTC Rusia (satu keluarga dengan Aviso/Kronaz/SeoFast, tapi situs +
+endpoint berbeda). Dibangun dari **script bot.py** (924 baris, dari
+user 8 Des 2026 20:31 WIB, file `Wmrfast_117_lfcp.zip`) — BUKAN dari
+JS frontend publik. **v4.4.0 adalah fitur bot #5 baru, BUKAN
+kelanjutan ronde investigasi v4.3.9 yang dibatalkan** (nomor itu
+tidak dipakai di sini).
+
+### Cara kerja per jenis tugas
+
+| Jenis | Alur (porting bot.py) |
+|---|---|
+| **Login** | Kunjungan pra-login GET `https://wmrfast.com/?r=2367798` (kode `2367798`, dari user 8 Des 2026 20:40 WIB) sebelum SETIAP login — gagal tidak memblokir login. Lalu GET `/` (ambil `hash1`/`hash2` + `x-csrf-token1/time1`) → GET `newcaptcha2.php` → **BERHENTI: MENUNGGU CAPTCHA** (lihat batas jujur). Sesi yang masih hidup dipakai ulang lewat GET `/` dulu (`ensure_login`). Login max 5 percobaan seperti script. |
+| **Saldo** | `#osn_money` di HTML beranda (`WmrfastClient.extract_balance`, regex — tanpa BeautifulSoup) + fallback regex mentah. Satuan **RUB desimal** (format Rusia: `12.34`, `1 234,56` — parser `parse_rub`). Saldo tidak terbaca → `None` + log spesifik, klaim jadi UNVERIFIED. |
+| **YouTube** | GET `serfing_ytn.php` → baris `goyt(id, timestamp, 'hash')` + harga/durasi `clickprice` → POST `ajax_vyt.php` `{load_video: 1, id, time, hash, scrt}` → respons `ok\|-\|wait\|-\|vid\|-\|...\|-\|claim_id\|-\|yhash\|-\|yhash2\|-\|tit_time` → tunggu `timer x1,3 + 2` detik (dibatasi 300 detik) → klaim POST `ajax_vyt132.php` `{check_yt_new: 1, id, hash, hash2, time, video, timer, vss: 2, ct, dur}` dengan Referer/Origin `https://bestnetvideo1.blogspot.com/` → `+X руб` = angka kredit, `зачислена` tanpa angka = reward daftar → verifikasi via **delta saldo**. Tanpa nonton video nyata (sesuai script). |
+| **Transitions** | GET `serfingnew.php` → baris `view_sitesnew.php` + atribut `timer` → GET `view_sitesnew.php` (cookie `viewserf = task_id`; hash/sid dari `localStorage.setItem`, fallback query `hh`/`h`) → tunggu `timer + 3` detik (dibatasi 300 detik) → klaim POST `check_serf_new.php` `{hash, sid, mt}` dengan token `mt` = telemetri JSON di-XOR key `'k29as8D!qP'` + Base64 (`generate_mt_token`) → `ok\|earned` = dibayar, `no4` = terlalu cepat → verifikasi via **delta saldo**. |
+| **Siklus** | YouTube lalu Transitions (diurutkan durasi terpendek dulu), jeda 2–4 detik antar tugas, lalu cooldown **1–1,5 jam** sebelum siklus berikut (seperti script). Sesi mati di tengah → login ulang. |
+
+### Yang tampil di status
+
+- `GET /` JSON tambah field **`"wmrfast"`**: `{enabled, running, status,
+  configured, username (disamarkan), balance_rub, total_verified_claims,
+  total_verified_rub, verified_last_24h_rub, total_failed,
+  consecutive_fails, backoff_cycle, backoff_until, last_claim,
+  recent_log, health, issues, tasks, blocked_reason, blocked_task,
+  unsupported}`. `tasks` berisi per jenis (`youtube`, `website`) dengan
+  status + klaim terverifikasi per jenis; `unsupported` berisi
+  `{withdraw, referral}` dengan alasan. `status` bisa `"blocked"`
+  (MENUNGGU CAPTCHA / MENUNGGU OTP).
+- Field **`health`** top-level mempertimbangkan **kelima** engine:
+  `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.0"`.
+- Halaman `/status` tambah kartu **ENGINE WMRFAST** (status, saldo RUB,
+  klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
+  Withdraw/Referral, log WMRFast, tombol Start/Stop — **tanpa formulir
+  PIN/OTP**) dan banner **ADA MASALAH** ikut menampilkan masalah
+  WMRFast. `POST /wmrfast/control` menerima `start`/`stop`; action
+  `pin`/`otp` dibalas 400 dengan penjelasan (tidak ada alur PIN, dan
+  OTP tidak bisa di-submit karena login berhenti di captcha dulu).
+
+### Batas jujur (baca sebelum pakai)
+
+- **MENUNGGU CAPTCHA — login tidak bisa jalan otomatis.** Script
+  SELALU menampilkan captcha angka 5 digit (`newcaptcha2.php`) di
+  setiap login, dan menyelesaikannya secara lokal pakai OpenCV +
+  Tesseract di Windows. Di server TIDAK ADA jalur solver terbukti
+  untuk captcha gambar angka kustom ini: Skipcha/Waryono hanya
+  terbukti untuk Turnstile/Adslab, dan OCR lokal tidak jalan di
+  Railway (tidak ada binary Tesseract / OpenCV) serta akurasinya
+  tidak terbukti. Engine berhenti di `blocked` dengan alasan
+  `MENUNGGU CAPTCHA` sebelum `login_ajax.php` sempat dipanggil —
+  captcha TIDAK PERNAH ditebak. **Klaim nyata WMRFast belum pernah
+  jalan dari server ini** — butuh jalur captcha terbukti dulu.
+  Yang terverifikasi: test mock 45 test WMRFast (login berhenti di
+  captcha, parse saldo `#osn_money`, token `mt`, klaim YouTube +
+  Transitions + verifikasi delta).
+- **MENUNGGU OTP — subnet baru.** Kalau IP/subnet server baru, situs
+  meminta OTP email (`ajax_user3.php` + `ajax.php check_vhod`,
+  frasa `с данной подсети` / `выслан код для входа`). Parser
+  parameter OTP diimplementasikan + dites (`parse_subnet_otp_params`),
+  tapi OTP **tidak bisa teramati sebelum captcha teratasi** — engine
+  berhenti di `MENUNGGU OTP`, jangan nebak, jangan retry-loop.
+- **Solve captcha + "nonton"/telemetri palsu = pelanggaran ToS
+  wmrfast.com.** Akun bisa di-ban dan saldo hilang. Ini risiko yang
+  sama seperti bot HTTP Aviso/Kronaz/SeoFast — server tidak
+  mengubahnya.
+- **Bayaran per task pecahan rubel** (YouTube/Transitions pecahan
+  rubel). Jangan harap cuan besar dari sini.
+- **Tanpa withdraw.** Script tidak punya withdraw; withdraw tetap
+  manual lewat situs.
+- **Batas jujur referral: hanya berlaku untuk akun baru yang daftar
+  lewat link, akun lama tidak bisa diubah, atribusi server tidak
+  bisa diverifikasi dari client.** Link pendaftaran
+  `https://wmrfast.com/?r=2367798` (kode `2367798`, dari user 8 Des
+  2026 20:40 WIB) dikunjungi sebelum setiap login — kunjungan gagal
+  tidak memblokir login, dan server tidak bisa memastikan apakah
+  pendaftaran/atribusi benar-benar tercatat di sisi wmrfast.com.
+- **Endpoint dipetik dari script bot.py**, bukan dari dokumentasi
+  resmi wmrfast.com. Kalau situs mengubah struktur/endpoint, task
+  jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
+  baru yang teramati.
 
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
@@ -776,7 +862,7 @@ lanjut klaim dengan jeda kecil.
 | `render.yaml` | Blueprint Render: 1 web service plan free, health check `/`. |
 | `Procfile` | Start command Railway/Railpack: `web: gunicorn ... --workers 1`. |
 | `railpack.json` | Start command yang sama untuk builder Railpack (`deploy.startCommand`). |
-| `test_server.py` | Test unit + siklus klaim mock (119 test). Jalankan: `python3 -m unittest test_server -v`. |
+| `test_server.py` | Test unit + siklus klaim mock (374 test). Jalankan: `python3 -m unittest test_server -v`. |
 | `TEST-REPORT.md` | Hasil test lokal + yang masih BLOCKED. |
 | `history.json` | Dibuat otomatis saat bot jalan (riwayat klaim, best-effort). Jangan commit file ini. |
 
@@ -791,7 +877,7 @@ lanjut klaim dengan jeda kecil.
 | `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
 | `EXTRA_TASKS` | Tidak | `1` | `1` = Wheel/Hack/Faucet/Check-in/Mining nyala, `0` = mati. |
 | `MINING_COLLECT_INTERVAL_HOURS` | Tidak | `6` | Interval minimum antar Collect Mining (jam, minimal 1). |
-| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. Juga melindungi `POST /aviso/control` dan `POST /kronaz/control`. |
+| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. Juga melindungi `POST /aviso/control`, `/kronaz/control`, `/seofast/control`, dan `/wmrfast/control`. |
 | `AVISO_USERNAME` | Tidak* | (kosong) | Username login aviso.bz. *Wajib kalau mau pakai engine Aviso. |
 | `AVISO_PASSWORD` | Tidak* | (kosong) | Password login aviso.bz. *Wajib kalau mau pakai engine Aviso. Tidak pernah ditulis ke log. |
 | `WARYONO_API_KEY` | Tidak | (kosong) | API key Waryono untuk captcha Aviso + Kronaz (hCaptcha/Turnstile). Kosong = task yang kena captcha di-skip / engine pause menunggu. BUKAN `SOLVER_API_KEY` (itu tetap untuk Satoshion/Skipcha). |
@@ -802,6 +888,9 @@ lanjut klaim dengan jeda kecil.
 | `SEOFAST_USERNAME` | Tidak* | (kosong) | Email login seo-fast.bz. *Wajib kalau mau pakai engine SeoFast. Username disamarkan di log/JSON. |
 | `SEOFAST_PASSWORD` | Tidak* | (kosong) | Password login seo-fast.bz. *Wajib kalau mau pakai engine SeoFast. Tidak pernah ditulis ke log. |
 | `SEOFAST_ENABLED` | Tidak | `0` | `0` = engine SeoFast STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
+| `WMRFAST_USERNAME` | Tidak* | (kosong) | Username login wmrfast.com. *Wajib kalau mau pakai engine WMRFast. Username disamarkan di log/JSON. |
+| `WMRFAST_PASSWORD` | Tidak* | (kosong) | Password login wmrfast.com. *Wajib kalau mau pakai engine WMRFast. Tidak pernah ditulis ke log. |
+| `WMRFAST_ENABLED` | Tidak | `0` | `0` = engine WMRFast STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
 > Belum punya `WARYONO_API_KEY`? Ketik `/dailycheckin` di bot [@ski_control_api_Bot](https://t.me/ski_control_api_Bot?start=_tgr_jb1rkpIzZmY1) untuk token gratis.
@@ -814,12 +903,12 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   task yang blocked/failed, `"degraded"` kalau ada) dan **`issues`**:
   list `{task, outcome, detail, time}` untuk setiap extra task yang
   outcome-nya `blocked` atau `failed` (kosong kalau tidak ada).
-  Sejak v4.0, `health`/`issues` mempertimbangkan **keempat engine**
-  (Satoshion + Aviso + Kronaz + SeoFast, sejak v4.3) dan ada field
-  **`"aviso"`**, **`"kronaz"`**, dan **`"seofast"`** dengan snapshot
-  masing-masing engine (lihat bagian Engine Aviso / Engine Kronaz /
-  Engine SeoFast). Field lama
-  tidak berubah; `version` sekarang `"4.3.4"`.
+  Sejak v4.0, `health`/`issues` mempertimbangkan **kelima engine**
+  (Satoshion + Aviso + Kronaz + SeoFast + WMRFast, sejak v4.4.0) dan ada field
+  **`"aviso"`**, **`"kronaz"`**, **`"seofast"`**, dan **`"wmrfast"`**
+  dengan snapshot masing-masing engine (lihat bagian Engine Aviso /
+  Engine Kronaz / Engine SeoFast / Engine WMRFast). Field lama
+  tidak berubah; `version` sekarang `"4.4.0"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau
@@ -842,8 +931,8 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
   SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz) + v4.3.2
   (kunjungan pra-login SeoFast) + v4.3.3 (perbaikan baca saldo
-  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR) + v4.3.5 (perbaikan verifier Kronaz/Aviso: reward mikro-RUB dikuantisasi ke kopeck — klaim Crane 0,020028 RUB yang masuk tidak lagi divonis UNVERIFIED) + v4.3.6 (perbaikan AKAR MASALAH saldo SeoFast: `fetch_balance` kirim POST body KOSONG persis `renew_balance_rating` di head.js — v4.3.3 salah kirim `echo_info_us` di body sehingga live dijawab HTML menu) + v4.3.7 (saldo SeoFast dari parse HTML homepage "Основной счёт", infoall.php DITINGGALKAN — S1 masih BLOKIR sampai saldo live terbaca angka aslinya) + v4.3.8 (loop login Satoshion HTTP 429 diperbaiki: 429 dari `in.php` Skipcha = backoff langsung setelah 1 submit, hormati `Retry-After`, cek saldo solver saat start, jeda 30 detik pasca-start; bukti live login sukses + klaim VERIFIED masih menunggu pasca-deploy).** Sisi APK (Aviso
-  sebagai bot #2, v2.1.0) masih dibangun terpisah; bot kelima dan
+  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR) + v4.3.5 (perbaikan verifier Kronaz/Aviso: reward mikro-RUB dikuantisasi ke kopeck — klaim Crane 0,020028 RUB yang masuk tidak lagi divonis UNVERIFIED) + v4.3.6 (perbaikan AKAR MASALAH saldo SeoFast: `fetch_balance` kirim POST body KOSONG persis `renew_balance_rating` di head.js — v4.3.3 salah kirim `echo_info_us` di body sehingga live dijawab HTML menu) + v4.3.7 (saldo SeoFast dari parse HTML homepage "Основной счёт", infoall.php DITINGGALKAN — S1 masih BLOKIR sampai saldo live terbaca angka aslinya) + v4.3.8 (loop login Satoshion HTTP 429 diperbaiki: 429 dari `in.php` Skipcha = backoff langsung setelah 1 submit, hormati `Retry-After`, cek saldo solver saat start, jeda 30 detik pasca-start; bukti live login sukses + klaim VERIFIED masih menunggu pasca-deploy) + v4.4.0 (engine WMRFast bot #5: YouTube + Transitions wmrfast.com, token `mt` XOR + Base64; login berhenti di MENUNGGU CAPTCHA — captcha angka 5 digit tanpa solver terbukti; klaim nyata belum pernah jalan).** Sisi APK (Aviso
+  sebagai bot #2, v2.1.0) masih dibangun terpisah; bot keenam dan
   seterusnya menunggu script dari user.
 
 ## Lisensi / tanggung jawab

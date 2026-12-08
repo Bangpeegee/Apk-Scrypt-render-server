@@ -8,6 +8,7 @@ TIDAK ADA klaim sungguhan di sini: semua HTTP dimock. Tidak ada
 kredensial asli — solver dimock penuh, Satoshion dimock penuh.
 """
 
+import base64
 import json
 import os
 import sys
@@ -31,6 +32,7 @@ from server import (  # noqa: E402
     SolveError,
     SolverRateLimited,
     WaryonoSolver,
+    WmrfastClient,
     _parse_retry_after,
     backoff_delay_min,
     extract_adslab_sitekey,
@@ -59,11 +61,16 @@ from server import (  # noqa: E402
 
 
 class FakeResponse:
-    def __init__(self, text="", status_code=200, headers=None, url=""):
+    def __init__(self, text="", status_code=200, headers=None, url="",
+                 content=None):
         self.text = text
         self.status_code = status_code
         self.headers = headers or {}
         self.url = url
+        # Bodi biner (mis. gambar captcha newcaptcha2.php) — default
+        # dari teks supaya handler lama tidak berubah.
+        self.content = (content if content is not None
+                        else text.encode("utf-8"))
 
     def json(self):
         return json.loads(self.text)
@@ -728,12 +735,12 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
-    def test_health_json_version_4_3_6(self):
+    def test_health_json_version_4_4_0(self):
         client = server.app.test_client()
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.8")
+        self.assertEqual(data["version"], "4.4.0")
 
 
 class TestHealth(unittest.TestCase):
@@ -2458,7 +2465,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.8")
+        self.assertEqual(data["version"], "4.4.0")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4183,7 +4190,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.8")
+        self.assertEqual(data["version"], "4.4.0")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5659,7 +5666,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.8")
+        self.assertEqual(data["version"], "4.4.0")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -5778,6 +5785,792 @@ class TestSeoFastCaptchaBlocked(unittest.TestCase):
         # (Aviso/Kronaz punya; SeoFast tidak punya alur PIN).
         self.assertIn("ENGINE SEOFAST", html)
         self.assertNotIn("KIRIM PIN", html.split("ENGINE SEOFAST")[1])
+
+
+# ---------------------------------------------------------------------------
+# WMRFast — engine #5 (v4.4.0)
+# ---------------------------------------------------------------------------
+
+# Beranda login WMRFast: #osn_money + /logout.php (bot.py is_logged).
+WMRFAST_HOME_LOGGED_IN = (
+    "<html><body><a href=\"/logout.php\">Выход</a>"
+    "<span id=\"osn_money\">81.00 руб.</span></body></html>")
+# Beranda belum login: hash1/hash2 + penanda login_ajax.php.
+WMRFAST_HOME_LOGGED_OUT = (
+    "<html><body>hash1: 12345, hash2: \"abcdef0123456789\", "
+    "<a href=\"login_ajax.php\">Вход</a>"
+    "<span id=\"vhusername\"></span></body></html>")
+
+WMRFAST_YT_ROWS = (
+    "<table>"
+    "<form id=\"serf_form_101\">"
+    "<a class=\"serf_hash\" onclick=\"goyt(201, 1700000000, 'hashyt1');\">"
+    "Video A</a>"
+    "<span class=\"clickprice\">0.05 руб.</span> "
+    "<span class=\"clickprice\">30 сек.</span></form>"
+    "<form id=\"serf_form_102\">"
+    "<a class=\"serf_hash\" onclick=\"goyt(202, 1700000001, 'hashyt2');\">"
+    "Video B</a>"
+    "<span class=\"clickprice\">0.10 руб.</span> "
+    "<span class=\"clickprice\">60 сек.</span></form>"
+    "</table>")
+
+WMRFAST_WEB_ROWS = (
+    "<table>"
+    "<form id=\"serf_form_301\">"
+    "<a class=\"serf_hash\" href=\"view_sitesnew.php?id=301&hh=abc\" "
+    "timer=\"15\">Situs A</a>"
+    "<span class=\"clickprice\">0.02 руб.</span></form>"
+    "<form id=\"serf_form_302\">"
+    "<a class=\"serf_hash\" href=\"view_sitesnew.php?id=302&hh=def\" "
+    "timer=\"10\">Situs B</a>"
+    "<span class=\"clickprice\">0.03 руб.</span></form>"
+    "</table>")
+
+# Cuplikan login.php saat subnet baru minta OTP (bot.py
+# handle_subnet_otp): blok ajax_user3.php + ajax.php check_vhod.
+WMRFAST_OTP_PAGE = (
+    "<html><body>с данной подсети выслан код для входа"
+    "$.post('ajax_user3.php', {t_auth_send: 'em', "
+    "email: \"user@mail.com\", code: \"c1\", code2: \"c2\", "
+    "t: 1700000000, hash: \"h1\", u: \"user1\"});"
+    "$.post('ajax.php', {check_vhod: 1, "
+    "user: \"user1\", hash: \"h2\"});</body></html>")
+
+
+class TestWmrfastParsers(unittest.TestCase):
+    def test_parse_amount(self):
+        self.assertEqual(WmrfastClient.parse_amount("12.34 руб."), 12.34)
+        self.assertEqual(WmrfastClient.parse_amount("1 234,56 ₽"), 1234.56)
+        self.assertEqual(WmrfastClient.parse_amount("0.2628"), 0.2628)
+        self.assertIsNone(WmrfastClient.parse_amount(""))
+        self.assertIsNone(WmrfastClient.parse_amount("tanpa angka"))
+
+    def test_extract_balance_osn_money(self):
+        self.assertEqual(
+            WmrfastClient.extract_balance(WMRFAST_HOME_LOGGED_IN), 81.0)
+        html = ("<html><body><div id=\"osn_money\">1 234,56 ₽</div>"
+                "</body></html>")
+        self.assertEqual(WmrfastClient.extract_balance(html), 1234.56)
+        self.assertIsNone(
+            WmrfastClient.extract_balance("<html><body>kosong</body></html>"))
+
+    def test_is_logged(self):
+        self.assertTrue(WmrfastClient.is_logged(WMRFAST_HOME_LOGGED_IN))
+        self.assertFalse(WmrfastClient.is_logged(WMRFAST_HOME_LOGGED_OUT))
+        self.assertFalse(WmrfastClient.is_logged(""))
+
+    def test_parse_youtube_tasks(self):
+        tasks = WmrfastClient.parse_youtube_tasks(WMRFAST_YT_ROWS)
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(tasks[0]["task_id"], "201")
+        self.assertEqual(tasks[0]["timestamp"], "1700000000")
+        self.assertEqual(tasks[0]["hash"], "hashyt1")
+        self.assertEqual(tasks[0]["title"], "Video A")
+        self.assertEqual(tasks[0]["reward"], 0.05)
+        self.assertEqual(tasks[0]["duration"], 30)
+        self.assertEqual(tasks[1]["duration"], 60)
+
+    def test_parse_youtube_tasks_ignores_form_without_goyt(self):
+        html = ("<form id=\"serf_form_9\"><a class=\"serf_hash\">"
+                "Tanpa onclick</a></form>")
+        self.assertEqual(WmrfastClient.parse_youtube_tasks(html), [])
+
+    def test_parse_website_tasks(self):
+        tasks = WmrfastClient.parse_website_tasks(WMRFAST_WEB_ROWS)
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(tasks[0]["task_id"], "301")
+        self.assertIn("view_sitesnew.php", tasks[0]["href"])
+        self.assertEqual(tasks[0]["duration"], 15)
+        self.assertEqual(tasks[0]["reward"], 0.02)
+        self.assertEqual(tasks[1]["duration"], 10)
+
+    def test_parse_website_tasks_ignores_other_links(self):
+        html = ("<form id=\"serf_form_9\"><a class=\"serf_hash\" "
+                "href=\"other.php\" timer=\"5\">Bukan view</a></form>")
+        self.assertEqual(WmrfastClient.parse_website_tasks(html), [])
+
+    def test_parse_view_claim_params_localstorage(self):
+        view = ("<script>localStorage.setItem(\"hash\", \"h123\");"
+                "localStorage.setItem(\"sid\", \"s456\");</script>")
+        h, s = WmrfastClient.parse_view_claim_params(view)
+        self.assertEqual(h, "h123")
+        self.assertEqual(s, "s456")
+
+    def test_parse_view_claim_params_fallback_query(self):
+        h, s = WmrfastClient.parse_view_claim_params(
+            "<html>kosong</html>",
+            "https://wmrfast.com/view_sitesnew.php?id=301&hh=abc")
+        self.assertEqual(h, "abc")
+        self.assertIsNone(s)
+
+    def test_detect_and_parse_subnet_otp(self):
+        self.assertTrue(
+            WmrfastClient.detect_subnet_otp(WMRFAST_OTP_PAGE))
+        self.assertFalse(WmrfastClient.detect_subnet_otp(
+            "<html>login biasa</html>"))
+        params = WmrfastClient.parse_subnet_otp_params(WMRFAST_OTP_PAGE)
+        self.assertIsNotNone(params)
+        self.assertEqual(params["send"]["email"], "user@mail.com")
+        self.assertEqual(params["send"]["code"], "c1")
+        self.assertEqual(params["send"]["t"], "1700000000")
+        self.assertEqual(params["check"]["hash"], "h2")
+        # Parameter tidak lengkap -> None (bukan ditebak).
+        self.assertIsNone(WmrfastClient.parse_subnet_otp_params(
+            "<html>tanpa blok otp</html>"))
+
+    def test_generate_mt_token_decodes_to_telemetry_json(self):
+        token = WmrfastClient.generate_mt_token(18)
+        raw = base64.b64decode(token)
+        key = b"k29as8D!qP"
+        plain = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
+        payload = json.loads(plain.decode("utf-8"))
+        self.assertEqual(payload["r"], "ok")
+        self.assertTrue(all(v is False for v in payload["f"].values()))
+        self.assertGreaterEqual(payload["d"]["ds"], 18.0)
+        self.assertGreaterEqual(payload["s"], 72.0)
+        self.assertLessEqual(payload["s"], 94.0)
+
+    def test_extract_csrf_headers(self):
+        html = ('$.ajaxSetup({headers: {"x-csrf-token": "tok1", '
+                '"x-csrf-time": "t1"}});')
+        headers = WmrfastClient.extract_csrf_headers(html, "login.php")
+        self.assertEqual(headers["x-csrf-token"], "tok1")
+        self.assertEqual(headers["x-csrf-time"], "t1")
+        self.assertIn("serfing_ytn.php",
+                      WmrfastClient.extract_csrf_headers(
+                          "", "serfing_ytn.php")["Referer"])
+
+
+class TestWmrfastClient(unittest.TestCase):
+    def _client(self, handler):
+        return WmrfastClient(lambda m: None, session=FakeSession(handler))
+
+    def test_login_ok_when_already_logged_in(self):
+        seen = []
+
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_IN)
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "ok")
+        self.assertIn("osn_money", payload)
+        # Tidak pernah ambil captcha kalau sesi sudah hidup.
+        self.assertTrue(all("newcaptcha2" not in u for u in seen))
+
+    def test_referral_url_constant(self):
+        self.assertEqual(server.WMRFAST_REFERRAL_URL,
+                         "https://wmrfast.com/?r=2367798")
+        self.assertEqual(server.WMRFAST_REFERRAL_CODE, "2367798")
+
+    def test_visit_referral_log_never_says_referral(self):
+        seen = []
+        client = WmrfastClient(
+            seen.append,
+            session=FakeSession(lambda m, u, **k: FakeResponse("ok")))
+        self.assertTrue(client.visit_referral())
+        self.assertTrue(all("referral" not in m.lower() for m in seen))
+        seen.clear()
+        client2 = WmrfastClient(
+            seen.append,
+            session=FakeSession(
+                lambda m, u, **k: FakeResponse("nope", 500)))
+        self.assertFalse(client2.visit_referral())
+        self.assertTrue(all("referral" not in m.lower() for m in seen))
+
+    def test_login_visits_referral_before_homepage(self):
+        seen = []
+
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://wmrfast.com/?r=2367798":
+                return FakeResponse("ref ok")
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_IN)
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, _ = client.login("user1", "secret")
+        self.assertEqual(kind, "ok")
+        # Link pendaftaran dikunjungi SEBELUM GET / (urutan panggilan).
+        self.assertLess(
+            seen.index("https://wmrfast.com/?r=2367798"),
+            seen.index("https://wmrfast.com/"))
+
+    def test_referral_failure_never_blocks_login(self):
+        def handler(method, url, **kwargs):
+            if url == "https://wmrfast.com/?r=2367798":
+                return FakeResponse("nope", 500)
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+            if url.startswith("https://wmrfast.com/newcaptcha2.php"):
+                return FakeResponse("", content=b"fake-png-bytes")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        # Kunjungan gagal -> login TETAP lanjut sampai MENUNGGU CAPTCHA.
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "captcha")
+        self.assertIn("MENUNGGU CAPTCHA", payload)
+
+    def test_login_stops_at_captcha_never_guesses(self):
+        seen = []
+
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+            if url.startswith("https://wmrfast.com/newcaptcha2.php"):
+                return FakeResponse("", content=b"fake-png-bytes")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "captcha")
+        self.assertIn("MENUNGGU CAPTCHA", payload)
+        # Captcha diambil, tapi login_ajax TIDAK PERNAH dipanggil
+        # (tidak ada kode captcha untuk dikirim).
+        self.assertTrue(all("login_ajax" not in u for u in seen))
+        self.assertTrue(all("login.php" not in u for u in seen))
+
+    def test_login_missing_hashes(self):
+        def handler(method, url, **kwargs):
+            if url == "https://wmrfast.com/":
+                return FakeResponse("<html><body>tanpa token</body></html>")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "err")
+        self.assertIn("hash1/hash2", payload)
+
+    def test_login_captcha_unreadable_is_error(self):
+        def handler(method, url, **kwargs):
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+            if url.startswith("https://wmrfast.com/newcaptcha2.php"):
+                return FakeResponse("", content=b"")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, _ = client.login("user1", "secret")
+        self.assertEqual(kind, "err")
+
+    def test_fetch_balance_from_given_html(self):
+        client = self._client(lambda m, u, **k: FakeResponse("x"))
+        self.assertEqual(
+            client.fetch_balance(WMRFAST_HOME_LOGGED_IN), 81.0)
+        self.assertIsNone(
+            client.fetch_balance(WMRFAST_HOME_LOGGED_OUT))
+
+    def test_fetch_youtube_tasks_empty_and_list(self):
+        def handler(method, url, **kwargs):
+            if url == "https://wmrfast.com/serfing_ytn.php":
+                return FakeResponse(
+                    "Нет доступных" + WMRFAST_HOME_LOGGED_IN)
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_IN)
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        tasks, _, balance = client.fetch_youtube_tasks()
+        self.assertEqual(tasks, [])
+        self.assertEqual(balance, 81.0)
+
+        def handler2(method, url, **kwargs):
+            if url == "https://wmrfast.com/serfing_ytn.php":
+                return FakeResponse(WMRFAST_YT_ROWS
+                                    + WMRFAST_HOME_LOGGED_IN)
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_IN)
+            return FakeResponse("not found", 404)
+
+        client2 = self._client(handler2)
+        tasks, _, _ = client2.fetch_youtube_tasks()
+        self.assertEqual(len(tasks), 2)
+
+    def test_fetch_youtube_tasks_relog_when_logged_out(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+
+        client = self._client(handler)
+        tasks, err = client.fetch_youtube_tasks()[0:2]
+        self.assertIsNone(tasks)
+        self.assertEqual(err, "relog")
+
+    def test_youtube_start_and_claim(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/ajax_vyt.php"):
+                data = kwargs.get("data") or {}
+                self.assertEqual(data.get("load_video"), 1)
+                self.assertEqual(data.get("id"), "201")
+                return FakeResponse(
+                    "ok|-|30|-|vid1|-|x|-|c9|-|yh|-|yh2|-|ts9")
+            if url.endswith("/ajax_vyt132.php"):
+                headers = kwargs.get("headers") or {}
+                self.assertIn("bestnetvideo1.blogspot.com",
+                              headers.get("Referer", ""))
+                return FakeResponse("Поздравляем! +0,05 руб. зачислена")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        task = WmrfastClient.parse_youtube_tasks(WMRFAST_YT_ROWS)[0]
+        kind, info = client.youtube_start(task)
+        self.assertEqual(kind, "ok")
+        self.assertEqual(info["wait_s"], 30)
+        self.assertEqual(info["vid_id"], "vid1")
+        self.assertEqual(info["claim_id"], "c9")
+        kind, earned = client.youtube_claim(task, info)
+        self.assertEqual(kind, "paid")
+        self.assertEqual(earned, 0.05)
+
+    def test_youtube_claim_credited_without_number_uses_task_reward(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/ajax_vyt132.php"):
+                return FakeResponse("Сумма зачислена на счёт")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        task = WmrfastClient.parse_youtube_tasks(WMRFAST_YT_ROWS)[0]
+        kind, earned = client.youtube_claim(task, {"wait_s": 30})
+        self.assertEqual(kind, "paid")
+        self.assertEqual(earned, 0.05)
+
+    def test_youtube_start_rejected_is_error(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/ajax_vyt.php"):
+                return FakeResponse("error_text")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        task = WmrfastClient.parse_youtube_tasks(WMRFAST_YT_ROWS)[0]
+        kind, _ = client.youtube_start(task)
+        self.assertEqual(kind, "err")
+
+    def test_website_start_and_claim(self):
+        def handler(method, url, **kwargs):
+            if "view_sitesnew.php" in url:
+                return FakeResponse(
+                    "<script>localStorage.setItem(\"hash\", \"h123\");"
+                    "localStorage.setItem(\"sid\", \"s456\");</script>")
+            if url.endswith("/check_serf_new.php"):
+                data = kwargs.get("data") or {}
+                self.assertEqual(data.get("hash"), "h123")
+                self.assertEqual(data.get("sid"), "s456")
+                self.assertTrue(data.get("mt"))
+                return FakeResponse("ok|0.04")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        task = WmrfastClient.parse_website_tasks(WMRFAST_WEB_ROWS)[0]
+        kind, info = client.website_start(task)
+        self.assertEqual(kind, "ok")
+        self.assertEqual(info["hash"], "h123")
+        kind, earned = client.website_claim(info, 18)
+        self.assertEqual(kind, "paid")
+        self.assertEqual(earned, 0.04)
+
+    def test_website_claim_too_fast_is_not_paid(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/check_serf_new.php"):
+                return FakeResponse("no4|15")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, msg = client.website_claim({"hash": "h", "sid": "s"}, 18)
+        self.assertEqual(kind, "not_paid")
+        self.assertIn("terlalu cepat", msg)
+
+    def test_website_start_without_hash_is_error(self):
+        def handler(method, url, **kwargs):
+            if "view_sitesnew.php" in url:
+                return FakeResponse("<html>tanpa hash</html>")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        # URL tanpa hh/h + respons tanpa localStorage hash -> err.
+        task = {"task_id": "301",
+                "href": "view_sitesnew.php?id=301",
+                "title": "Situs A", "reward": 0.02, "duration": 15}
+        kind, _ = client.website_start(task)
+        self.assertEqual(kind, "err")
+
+
+class _WmrfastEngineCase(unittest.TestCase):
+    """Engine + FakeSession; sleep di-stub (timer tidak benar-benar
+    ditunggu — seperti _SeoFastEngineCase)."""
+
+    def _engine(self, handler):
+        eng = server.WmrfastEngine()
+        eng.client = WmrfastClient(lambda m: None,
+                                   session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        return eng
+
+    @staticmethod
+    def _home_balance_html(value):
+        return ("<html><body><a href=\"/logout.php\">Выход</a>"
+                f"<span id=\"osn_money\">{value} руб.</span>"
+                "</body></html>")
+
+    def _balances(self, values):
+        state = {"i": 0}
+
+        def balance():
+            value = values[min(state["i"], len(values) - 1)]
+            state["i"] += 1
+            return FakeResponse(self._home_balance_html(value))
+
+        return balance
+
+    def _full_handler(self, balance):
+        def handler(method, url, **kwargs):
+            if url == "https://wmrfast.com/":
+                return balance()
+            if url == "https://wmrfast.com/serfing_ytn.php":
+                return FakeResponse(WMRFAST_YT_ROWS
+                                    + WMRFAST_HOME_LOGGED_IN)
+            if url == "https://wmrfast.com/serfingnew.php":
+                return FakeResponse(WMRFAST_WEB_ROWS
+                                    + WMRFAST_HOME_LOGGED_IN)
+            if url.endswith("/ajax_vyt.php"):
+                return FakeResponse(
+                    "ok|-|30|-|vid1|-|x|-|c9|-|yh|-|yh2|-|ts9")
+            if url.endswith("/ajax_vyt132.php"):
+                return FakeResponse("Поздравляем! +0,05 руб. зачислена")
+            if "view_sitesnew.php" in url:
+                return FakeResponse(
+                    "<script>localStorage.setItem(\"hash\", \"h123\");"
+                    "localStorage.setItem(\"sid\", \"s456\");</script>")
+            if url.endswith("/check_serf_new.php"):
+                return FakeResponse("ok|0.04")
+            return FakeResponse("not found", 404)
+
+        return handler
+
+
+class TestWmrfastEngine(_WmrfastEngineCase):
+    def test_youtube_view_verified_via_delta(self):
+        # Saldo berurutan: before1, after1, before2, after2.
+        balance = self._balances((10.50, 10.55, 10.55, 10.60))
+        eng = self._engine(self._full_handler(balance))
+        tasks = WmrfastClient.parse_youtube_tasks(WMRFAST_YT_ROWS)
+        kind, n = eng.run_youtube_once({"youtube": tasks})
+        self.assertEqual(kind, "ok")
+        self.assertEqual(n, 2)
+        self.assertEqual(eng.total_verified_claims, 2)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.10, places=4)
+
+    def test_website_view_verified_via_delta(self):
+        # Saldo berurutan: before1, after1, before2, after2.
+        balance = self._balances((10.50, 10.54, 10.54, 10.58))
+        eng = self._engine(self._full_handler(balance))
+        tasks = WmrfastClient.parse_website_tasks(WMRFAST_WEB_ROWS)
+        kind, n = eng.run_website_once({"website": tasks})
+        self.assertEqual(kind, "ok")
+        self.assertEqual(n, 2)
+        self.assertEqual(eng.total_verified_claims, 2)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.08, places=4)
+
+    def test_youtube_unverified_when_balance_flat(self):
+        balance = self._balances((10.50, 10.50, 10.50, 10.50))
+        eng = self._engine(self._full_handler(balance))
+        tasks = WmrfastClient.parse_youtube_tasks(WMRFAST_YT_ROWS)
+        kind, _ = eng.run_youtube_once({"youtube": tasks})
+        self.assertEqual(kind, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+
+    def test_website_claim_not_paid_records_failed(self):
+        def handler(method, url, **kwargs):
+            if url == "https://wmrfast.com/":
+                return FakeResponse(self._home_balance_html(10.50))
+            if "view_sitesnew.php" in url:
+                return FakeResponse(
+                    "<script>localStorage.setItem(\"hash\", \"h123\");"
+                    "localStorage.setItem(\"sid\", \"s456\");</script>")
+            if url.endswith("/check_serf_new.php"):
+                return FakeResponse("no4|15")
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        tasks = WmrfastClient.parse_website_tasks(WMRFAST_WEB_ROWS)
+        kind, _ = eng.run_website_once({"website": tasks})
+        self.assertEqual(kind, "failed")
+        self.assertEqual(eng.total_failed, 2)
+        self.assertEqual(eng.last_claim["verification"], "FAILED")
+
+    def test_empty_lists(self):
+        eng = self._engine(lambda m, u, **k: FakeResponse("x"))
+        self.assertEqual(eng.run_youtube_once({"youtube": []})[0], "empty")
+        self.assertEqual(eng.run_website_once({"website": []})[0], "empty")
+
+
+class TestWmrfastCaptchaBlocked(unittest.TestCase):
+    """v4.4.0: captcha angka 5 digit di login -> blocked (bukan retry
+    tanpa henti, bukan solve/tebak), loop berhenti. TIDAK ADA formulir
+    PIN/OTP di /status untuk WMRFast."""
+
+    def setUp(self):
+        self._orig_user = server.Config.wmrfast_username
+        self._orig_pass = server.Config.wmrfast_password
+        server.Config.wmrfast_username = "user1"
+        server.Config.wmrfast_password = "secret"
+        self._engines = []
+        self._patcher = None
+
+    def tearDown(self):
+        if self._patcher is not None:
+            self._patcher.stop()
+        for eng in self._engines:
+            try:
+                eng.request_stop()
+            except Exception:
+                pass
+        server.Config.wmrfast_password = self._orig_pass
+        server.Config.wmrfast_username = self._orig_user
+
+    def _wait(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_captcha_at_login_blocks_engine(self):
+        def handler(method, url, **kwargs):
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+            if url.startswith("https://wmrfast.com/newcaptcha2.php"):
+                return FakeResponse("", content=b"fake-png-bytes")
+            return FakeResponse("not found", 404)
+
+        patcher = mock.patch.object(
+            server.requests, "Session",
+            return_value=FakeSession(handler))
+        patcher.start()
+        self._patcher = patcher
+        eng = server.WmrfastEngine()
+        eng._sleep_interruptible = lambda s: True
+        self._engines.append(eng)
+        t = threading.Thread(target=eng.run_loop, daemon=True)
+        eng.thread = t
+        t.start()
+        self.assertTrue(
+            self._wait(lambda: eng.phase == "blocked"),
+            "engine tidak masuk blocked saat captcha login")
+        self.assertIn("MENUNGGU CAPTCHA", eng.blocked_reason or "")
+        self.assertEqual(eng.blocked_task, "wmrfast-login")
+        self.assertEqual(eng.snapshot()["health"], "degraded")
+        # Loop berhenti (bukan jalan terus): thread keluar sendiri.
+        t.join(timeout=3)
+        self.assertFalse(t.is_alive())
+
+    def test_no_pin_or_otp_form_on_status(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        # Kartu WMRFast ada, tapi TIDAK ADA formulir KIRIM PIN/OTP
+        # untuknya (Aviso/Kronaz punya PIN; WMRFast tidak punya).
+        self.assertIn("ENGINE WMRFAST", html)
+        self.assertNotIn("KIRIM PIN", html.split("ENGINE WMRFAST")[1])
+        self.assertNotIn("KIRIM OTP", html.split("ENGINE WMRFAST")[1])
+
+
+class TestWmrfastEngineControl(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+        self._orig_token = server.Config.status_token
+        self._orig_user = server.Config.wmrfast_username
+        self._orig_pass = server.Config.wmrfast_password
+        self._orig_enabled = server.Config.wmrfast_enabled
+        self._orig_engine = server.wmrfast_engine
+        server.Config.status_token = ""
+        server.Config.wmrfast_username = "user1"
+        server.Config.wmrfast_password = "secret"
+        server.Config.wmrfast_enabled = False
+
+    def tearDown(self):
+        try:
+            server.wmrfast_engine.request_stop()
+        except Exception:
+            pass
+        server.wmrfast_engine = self._orig_engine
+        server.Config.wmrfast_enabled = self._orig_enabled
+        server.Config.wmrfast_password = self._orig_pass
+        server.Config.wmrfast_username = self._orig_user
+        server.Config.status_token = self._orig_token
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+    def _stub_loop(self, eng):
+        def loop():
+            eng.running = True
+            eng.stop_event.wait()
+            eng.running = False
+        eng.run_loop = loop
+
+    def _wait(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_default_stopped(self):
+        # WMRFAST_ENABLED default 0 -> engine tidak jalan otomatis.
+        eng = server.WmrfastEngine()
+        self.assertFalse(eng.enabled)
+        self.assertFalse(eng.running)
+        self.assertEqual(eng.phase, "stopped")
+
+    def test_start_without_credentials_400(self):
+        server.Config.wmrfast_username = ""
+        server.Config.wmrfast_password = ""
+        server.wmrfast_engine = server.WmrfastEngine()
+        client = server.app.test_client()
+        r = client.post("/wmrfast/control",
+                        json={"action": "start"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("WMRFAST_USERNAME", r.get_json()["message"])
+
+    def test_start_stop_json(self):
+        eng = server.WmrfastEngine()
+        self._stub_loop(eng)
+        server.wmrfast_engine = eng
+        client = server.app.test_client()
+        r = client.post("/wmrfast/control", json={"action": "start"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        snap = r.get_json()["wmrfast"]
+        self.assertTrue(snap["enabled"])
+        self.assertEqual(snap["username"], "us*****")
+        r2 = client.post("/wmrfast/control", json={"action": "stop"})
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(self._wait(lambda: not eng.running))
+
+    def test_invalid_action_400(self):
+        client = server.app.test_client()
+        r = client.post("/wmrfast/control", json={"action": "pause"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_pin_action_400_no_pin_flow(self):
+        # WMRFast TIDAK PUNYA alur PIN — action pin ditolak dengan
+        # penjelasan, bukan pura-pura diproses.
+        client = server.app.test_client()
+        r = client.post("/wmrfast/control",
+                        json={"action": "pin", "code": "123456"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("tidak punya alur PIN", r.get_json()["message"])
+
+    def test_otp_action_400_captcha_blocks_first(self):
+        # OTP tidak bisa di-submit: login berhenti di captcha dulu.
+        client = server.app.test_client()
+        r = client.post("/wmrfast/control",
+                        json={"action": "otp", "code": "123456"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("MENUNGGU CAPTCHA", r.get_json()["message"])
+
+    def test_control_token_protection(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.post("/wmrfast/control",
+                        json={"action": "stop"}).status_code, 401)
+        self.assertEqual(
+            client.post("/wmrfast/control",
+                        json={"action": "stop"},
+                        headers={"X-Status-Token": "salah"})
+            .status_code, 401)
+        eng = server.WmrfastEngine()
+        self._stub_loop(eng)
+        server.wmrfast_engine = eng
+        r = client.post("/wmrfast/control", json={"action": "start"},
+                        headers={"X-Status-Token": "tok-xyz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        client.post("/wmrfast/control", json={"action": "stop"},
+                    headers={"X-Status-Token": "tok-xyz"})
+
+    def test_form_post_redirects_to_status(self):
+        eng = server.WmrfastEngine()
+        self._stub_loop(eng)
+        server.wmrfast_engine = eng
+        client = server.app.test_client()
+        r = client.post("/wmrfast/control",
+                        data={"action": "start"})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/status"))
+        self.assertTrue(self._wait(lambda: eng.running))
+        r2 = client.post("/wmrfast/control", data={"action": "stop"})
+        self.assertEqual(r2.status_code, 302)
+
+    def test_health_json_has_wmrfast_and_version(self):
+        client = server.app.test_client()
+        data = client.get("/").get_json()
+        self.assertEqual(data["version"], "4.4.0")
+        self.assertIn("wmrfast", data)
+        self.assertFalse(data["wmrfast"]["enabled"])
+        self.assertEqual(data["wmrfast"]["status"], "stopped")
+        # Alur Satoshion + Aviso + Kronaz + SeoFast tidak berubah:
+        # field lama tetap ada.
+        self.assertIn("balance_sats", data)
+        self.assertIn("total_verified_claims", data)
+        self.assertIn("aviso", data)
+        self.assertIn("kronaz", data)
+        self.assertIn("seofast", data)
+
+    def test_combined_health_degraded_when_wmrfast_blocked(self):
+        eng = server.WmrfastEngine()
+        server.wmrfast_engine = eng
+        eng._set_last_task("youtube", "blocked",
+                           "YouTube: tantangan captcha")
+        client = server.app.test_client()
+        try:
+            data = client.get("/").get_json()
+            self.assertEqual(data["health"], "degraded")
+            tasks = [i["task"] for i in data["issues"]]
+            self.assertIn("wmrfast-youtube", tasks)
+            html = client.get("/status").data.decode()
+            self.assertIn("ADA MASALAH", html)
+            self.assertIn("WMRFast YouTube", html)
+            self.assertIn("START WMRFAST", html)
+            self.assertIn("STOP WMRFAST", html)
+        finally:
+            eng.last_tasks = {}
+
+    def test_status_page_shows_wmrfast_card(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("ENGINE WMRFAST", html)
+        self.assertIn("START WMRFAST", html)
+
+
+class TestWmrfastUnsupported(unittest.TestCase):
+    def test_snapshot_unsupported_and_health_ok(self):
+        eng = server.WmrfastEngine()
+        snap = eng.snapshot()
+        self.assertIn("withdraw", snap["unsupported"])
+        self.assertIn("referral", snap["unsupported"])
+        # Batas jujur referral: kunjungan pra-login ada, tapi atribusi
+        # tidak bisa diverifikasi + hanya akun baru.
+        self.assertIn("2367798", snap["unsupported"]["referral"])
+        self.assertIn("akun baru", snap["unsupported"]["referral"])
+        self.assertEqual(snap["health"], "ok")
+        self.assertEqual(snap["issues"], [])
+
+    def test_status_page_shows_not_supported(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("ENGINE WMRFAST", html)
+        self.assertIn("TIDAK DIDUKUNG", html)
 
 
 if __name__ == "__main__":

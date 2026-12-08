@@ -85,6 +85,34 @@ Python yang jalan di Render free tier:
     POST /seofast/control + tombol di /status. TIDAK ADA alur PIN
     di SeoFast (login tidak memakai PIN) — action "pin" di control
     dibalas 400 dengan penjelasan itu.
+  - v4.4.0: engine WMRFast KELIMA (wmrfast.com — YouTube + Transitions
+    ke situs, saldo RUB), thread latar independen. Porting script
+    bot.py (924 baris, dari user 8 Des 2026): login username/password
+    via GET / (hash1/hash2) + captcha angka 5 digit newcaptcha2.php
+    + POST login_ajax.php + POST login.php; kunjungan pra-login
+    https://wmrfast.com/?r=2367798 sebelum SETIAP login (gagal tidak
+    memblokir login); saldo dari #osn_money;
+    YouTube GET serfing_ytn.php -> POST ajax_vyt.php -> tunggu timer
+    x1,3+2 -> klaim POST ajax_vyt132.php (Referer
+    bestnetvideo1.blogspot.com); Transitions GET serfingnew.php ->
+    GET view_sitesnew.php (cookie viewserf + hash/sid dari
+    localStorage) -> tunggu timer+3 -> klaim POST check_serf_new.php
+    {hash, sid, mt} dengan token mt = XOR key 'k29as8D!qP' + Base64
+    + telemetri. Cooldown 1-1,5 jam/siklus, jeda 2-4 detik antar
+    tugas. Reward VERIFIED hanya dari delta saldo.
+    BATAS JUJUR v4.4.0: login SELALU menampilkan captcha angka 5
+    digit dan TIDAK ADA solver terbukti untuk captcha gambar kustom
+    ini di server (Skipcha/Waryono hanya terbukti Turnstile/Adslab;
+    OCR lokal OpenCV+Tesseract ala script butuh binary + library
+    yang tidak ada di Railway dan akurasinya tidak terbukti) — jadi
+    engine berhenti di MENUNGGU CAPTCHA (blocked, bukan ditebak)
+    sebelum login_ajax sempat dipanggil. OTP email subnet baru juga
+    berhenti di MENUNGGU OTP (parser parameter ajax_user3.php
+    diimplementasikan + dites, tapi tidak bisa teramati sebelum
+    captcha teratasi). Klaim nyata WMRFast belum pernah jalan dari
+    server ini — butuh jalur captcha terbukti dulu. Default STOPPED
+    (WMRFAST_ENABLED=0); start/stop lewat POST /wmrfast/control +
+    tombol di /status. TIDAK ADA auto-withdraw / referral di script.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -110,6 +138,7 @@ JUJUR soal free tier Render:
   ke file JSON (best-effort, boleh hilang saat restart).
 """
 
+import base64
 import hmac
 import html
 import json
@@ -230,6 +259,45 @@ SEOFAST_VIDEO_GPU = "error_br1"
 # Atribusi server tidak bisa diverifikasi dari client.
 SEOFAST_REFERRAL_URL = "https://seo-fast.ru/?r=3212676"
 SEOFAST_REFERRAL_CODE = "3212676"
+
+# WMRFast (v4.4.0) — engine kelima. wmrfast.com: PTC Rusia
+# (keluarga yang sama dengan Aviso/Kronaz/SeoFast, tapi situs +
+# endpoint berbeda). Porting script bot.py (924 baris, dari user
+# 8 Des 2026 20:31 WIB). UA Chrome 124 Windows persis script.
+# Saldo RUB desimal dari #osn_money (parse_rub). Cooldown
+# 1-1,5 jam/siklus seperti script; jeda 2-4 detik antar tugas.
+# Token mt klaim Transitions: XOR key 'k29as8D!qP' + Base64 (script
+# generate_mt_token) — key ini BUKAN kredensial, melainkan konstanta
+# telemetri dari script; jangan disamakan dengan API key.
+# Captcha login: angka 5 digit (newcaptcha2.php) yang di-solve script
+# secara lokal pakai OpenCV+Tesseract — TIDAK ADA solver terbukti
+# untuk captcha gambar kustom ini di server (Skipcha/Waryono hanya
+# Turnstile/Adslab), jadi login berhenti di MENUNGGU CAPTCHA.
+# OTP email subnet baru: parser parameter ajax_user3.php ada
+# (parse_subnet_otp_params), tapi tidak bisa teramati sebelum
+# captcha teratasi — engine berhenti di MENUNGGU OTP.
+WMRFAST_HOST = "https://wmrfast.com"
+# Link pendaftaran WMRFast (dari user 8 Des 2026 20:40 WIB).
+# Dikunjungi sebelum SETIAP login (seperti Satoshion/Aviso/Kronaz/
+# SeoFast) — gagal tidak memblokir login. Atribusi server tidak
+# bisa diverifikasi dari client; referral hanya berlaku untuk akun
+# baru yang daftar lewat link, akun lama tidak bisa diubah.
+WMRFAST_REFERRAL_URL = "https://wmrfast.com/?r=2367798"
+WMRFAST_REFERRAL_CODE = "2367798"
+WMRFAST_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/124.0.0.0 Safari/537.36")
+WMRFAST_MT_KEY = "k29as8D!qP"
+WMRFAST_YT_CLAIM_ORIGIN = "https://bestnetvideo1.blogspot.com"
+WMRFAST_LOGIN_MAX_ATTEMPTS = 5  # script: max 5 percobaan login
+WMRFAST_CYCLE_COOLDOWN_MIN_S = 3600  # script: 1-1,5 jam/siklus
+WMRFAST_CYCLE_COOLDOWN_MAX_S = 5400
+WMRFAST_DELAY_BETWEEN_TASKS_MIN_S = 2.0  # script: jeda 2-4 detik
+WMRFAST_DELAY_BETWEEN_TASKS_MAX_S = 4.0
+WMRFAST_WAIT_MAX_S = 300  # pengaman: jangan tunggu timer > 5 mnt
+WMRFAST_YT_WAIT_FACTOR = 1.3  # script: tunggu timer x1,3 + 2 detik
+WMRFAST_YT_WAIT_EXTRA_S = 2
+WMRFAST_WEB_WAIT_EXTRA_S = 3  # script: tunggu timer + 3 detik
 
 # Klasifikasi error solver Waryono — porting solver_err_map() dari
 # script Kronaz v2 (KRONAZ-BOT-REFERENCE-v2.php). Dipakai engine Kronaz
@@ -410,6 +478,21 @@ class Config:
     seofast_enabled = os.environ.get("SEOFAST_ENABLED", "0").strip().lower() in (
         "1", "true", "yes", "on")
 
+    # WMRFast (v4.4.0) — kredensial HANYA lewat env var.
+    # WMRFAST_USERNAME / WMRFAST_PASSWORD: akun wmrfast.com user
+    # (diisi sendiri di Railway; username disamarkan di log/JSON).
+    # TIDAK ADA solver captcha di engine ini — captcha angka 5 digit
+    # login (newcaptcha2.php) tidak bisa di-solve Skipcha/Waryono
+    # (hanya Turnstile/Adslab) dan OCR lokal script tidak jalan di
+    # Railway; login berhenti di MENUNGGU CAPTCHA.
+    # WMRFAST_ENABLED: "1" = engine WMRFast jalan otomatis setelah
+    # deploy; default "0" = STOPPED (mode aman — start manual lewat
+    # POST /wmrfast/control atau tombol di /status).
+    wmrfast_username = os.environ.get("WMRFAST_USERNAME", "").strip()
+    wmrfast_password = os.environ.get("WMRFAST_PASSWORD", "").strip()
+    wmrfast_enabled = os.environ.get("WMRFAST_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+
     @classmethod
     def configured(cls):
         return bool(cls.email and cls.solver_key)
@@ -425,6 +508,10 @@ class Config:
     @classmethod
     def seofast_configured(cls):
         return bool(cls.seofast_username and cls.seofast_password)
+
+    @classmethod
+    def wmrfast_configured(cls):
+        return bool(cls.wmrfast_username and cls.wmrfast_password)
 
 
 # --------------------------------------------------------------------------
@@ -2538,6 +2625,665 @@ class SeoFastClient:
             return 200 <= r.status_code < 400
         except requests.RequestException:
             return False
+
+
+# --------------------------------------------------------------------------
+# Client HTTP wmrfast.com — porting script bot.py (924 baris, dari user
+# 8 Des 2026 20:31 WIB). TIDAK ADA solver captcha di sini: captcha
+# angka 5 digit login (newcaptcha2.php) HANYA terbukti di-solve script
+# secara lokal pakai OpenCV+Tesseract di Windows — solver server
+# (Skipcha/Waryono) hanya Turnstile/Adslab, jadi login MELAPORKAN
+# ("captcha") bukan menebak atau pura-pura sukses. TIDAK ADA
+# auto-withdraw di script; link referral ?r=2367798 (dari user
+# 8 Des 2026 20:40 WIB) dikunjungi sebelum setiap login.
+# --------------------------------------------------------------------------
+
+
+class WmrfastClient:
+    def __init__(self, emit, session=None):
+        # session bisa di-inject (test).
+        self.emit = emit
+        self.session = session if session is not None else requests.Session()
+        self.session.headers.update({"User-Agent": WMRFAST_UA})
+        # Parameter OTP subnet yang ter-parse dari halaman login.php
+        # (handle_subnet_otp di script) — disimpan supaya alur OTP
+        # terdokumentasi; TIDAK PERNAH di-submit otomatis (captcha
+        # memblokir login sebelum OTP sempat teramati).
+        self.pending_otp_params = None
+
+    def _headers(self, referer=None):
+        return {
+            "User-Agent": WMRFAST_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;"
+                      "q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Referer": referer or f"{WMRFAST_HOST}/",
+            "Origin": WMRFAST_HOST,
+        }
+
+    def _ajax_headers(self, referer):
+        headers = self._headers(referer)
+        headers.update({
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+        })
+        return headers
+
+    def _post_ajax(self, url, data, referer, timeout_s=30):
+        """POST form AJAX -> teks respons, atau "" kalau gagal."""
+        try:
+            r = self.session.post(url, data=data,
+                                  headers=self._ajax_headers(referer),
+                                  timeout=timeout_s)
+        except requests.RequestException:
+            return ""
+        if not (200 <= r.status_code < 300):
+            return ""
+        return r.text
+
+    def visit_referral(self):
+        """GET link pendaftaran SEBELUM login (?r=2367798). Gagal ->
+        warning, login TETAP lanjut. Atribusi server tidak bisa
+        diverifikasi client. Pesan log TIDAK memakai kata 'referral'
+        (seperti SeoFast)."""
+        try:
+            r = self.session.get(WMRFAST_REFERRAL_URL,
+                                 headers=self._headers(), timeout=25)
+            if 200 <= r.status_code < 300:
+                self.emit(f"Kunjungan pra-login WMRFast OK "
+                          f"(r={WMRFAST_REFERRAL_CODE})")
+                return True
+            self.emit(f"Kunjungan pra-login WMRFast gagal "
+                      f"(HTTP {r.status_code}), login tetap dilanjutkan.")
+            return False
+        except requests.RequestException as e:
+            self.emit(f"Kunjungan pra-login WMRFast gagal ({e}), "
+                      "login tetap dilanjutkan.")
+            return False
+
+    # -- parser saldo & sesi (porting bot.py, tanpa BeautifulSoup) -----
+    # Server ini tidak memakai bs4 (requirements hanya Flask/requests/
+    # gunicorn) — semua parse memakai regex seperti SeoFastClient.
+
+    @staticmethod
+    def parse_amount(text):
+        """Angka dari teks "12.34 руб." / "1 234,56 ₽" (bot.py
+        _parse_amount)."""
+        if not text:
+            return None
+        cleaned = (str(text).replace("\xa0", "").replace(" ", "")
+                   .replace(",", "."))
+        m = re.search(r"-?\d+(?:\.\d+)?", cleaned)
+        if not m:
+            return None
+        try:
+            return float(m.group(0))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def extract_balance(html_text):
+        """Saldo RUB dari HTML — elemen #osn_money dulu (bot.py
+        extract_balance), lalu fallback regex mentah. -> float atau
+        None. JANGAN pernah cocokkan "Рекламный счёт" (akun iklan)."""
+        html = html_text or ""
+        m = re.search(
+            r"<[^>]*\bid\s*=\s*['\"]osn_money['\"][^>]*>(.*?)</",
+            html, re.I | re.S)
+        if m:
+            value = WmrfastClient.parse_amount(
+                re.sub(r"<[^>]+>", " ", m.group(1)))
+            if value is not None:
+                return value
+        for pattern in (
+            r"#osn_money[\"']\)\.html\(\s*[\"']([^\"']+)",
+            r"osn_money\s*[:=]\s*[\"']?([\d\s.,]+)",
+        ):
+            m = re.search(pattern, html, re.S | re.I)
+            if m:
+                value = WmrfastClient.parse_amount(m.group(1))
+                if value is not None:
+                    return value
+        return None
+
+    @staticmethod
+    def is_logged(html_text):
+        """Penanda sesi login (bot.py is_logged): #osn_money atau
+        /logout.php = login; vhusername / NoWmrName / login_ajax.php
+        = belum login."""
+        text = html_text or ""
+        if ('id="osn_money"' in text or "id='osn_money'" in text
+                or "/logout.php" in text):
+            return True
+        if ('id="vhusername"' in text or 'user: "NoWmrName"' in text
+                or "login_ajax.php" in text):
+            return False
+        return False
+
+    @staticmethod
+    def extract_csrf_headers(html, referer_page):
+        """x-csrf-token / x-csrf-time dari $.ajaxSetup di halaman
+        (bot.py extract_csrf_headers)."""
+        token_m = re.search(r'"x-csrf-token"\s*:\s*"([^"]+)"', html or "")
+        time_m = re.search(r'"x-csrf-time"\s*:\s*"([^"]+)"', html or "")
+        if not token_m:
+            token_m = re.search(r"'x-csrf-token'\s*:\s*'([^']+)'",
+                                html or "")
+        if not time_m:
+            time_m = re.search(r"'x-csrf-time'\s*:\s*'([^']+)'",
+                               html or "")
+        headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": f"{WMRFAST_HOST}/{referer_page}",
+            "Origin": WMRFAST_HOST,
+        }
+        if token_m:
+            headers["x-csrf-token"] = token_m.group(1)
+        if time_m:
+            headers["x-csrf-time"] = time_m.group(1)
+        return headers
+
+    @staticmethod
+    def generate_mt_token(duration_sec):
+        """Token telemetri klaim Transitions (bot.py
+        generate_mt_token): JSON {t, s, r, f, d} di-XOR dengan key
+        'k29as8D!qP' lalu Base64. Key ini konstanta telemetri dari
+        script, BUKAN kredensial."""
+        key = WMRFAST_MT_KEY
+        payload = {
+            "t": int(time.time() * 1000),
+            "s": round(random.uniform(72.0, 94.0), 1),
+            "r": "ok",
+            "f": {"la": False, "np": False, "ns": False, "nk": False,
+                  "wd": False, "sp": False, "fs": False, "ip": False,
+                  "is": False, "ss": False, "li": False},
+            "d": {"ds": round(float(duration_sec)
+                              + random.uniform(0.5, 3.0), 1),
+                  "ar": round(random.uniform(0.75, 0.98), 2),
+                  "pm": random.randint(25, 110),
+                  "pp": round(random.uniform(400.0, 2200.0), 1),
+                  "se": random.randint(3, 18),
+                  "sd": random.randint(250, 1400)},
+        }
+        raw = json.dumps(payload, separators=(",", ":"))
+        xored = bytes(ord(c) ^ ord(key[i % len(key)])
+                      for i, c in enumerate(raw))
+        return base64.b64encode(xored).decode("ascii")
+
+    # -- login -----------------------------------------------------------
+    # Urutan script (login): GET / (hash1/hash2 + csrf) -> GET
+    # newcaptcha2.php -> solve OCR -> POST login_ajax.php -> POST
+    # login.php (atau OTP subnet). Server BERHENTI setelah ambil
+    # captcha: tidak ada solver terbukti untuk captcha gambar angka
+    # kustom ini — kode captcha TIDAK PERNAH ditebak. Langkah
+    # login_ajax.php / login.php TIDAK diimplementasikan sebagai
+    # panggilan (tidak bisa tercapai tanpa kode captcha); alur OTP
+    # hanya di-parse (lihat parse_subnet_otp_params).
+
+    def login(self, username, password,
+              max_attempts=WMRFAST_LOGIN_MAX_ATTEMPTS):
+        """-> ("ok", html_home) | ("captcha", alasan)
+        | ("otp", alasan) | ("err", alasan).
+        Password TIDAK PERNAH ditulis ke log. Kunjungan pra-login
+        dilakukan di sini (sebelum SETIAP login) supaya tidak ada
+        jalur login yang melewatkannya."""
+        self.visit_referral()
+        for attempt in range(1, max_attempts + 1):
+            try:
+                r = self.session.get(f"{WMRFAST_HOST}/",
+                                     headers=self._headers(), timeout=30)
+                home_text = (r.text
+                             if 200 <= r.status_code < 300 else "")
+            except requests.RequestException as e:
+                return ("err", f"gagal buka beranda: {e}")
+            if self.is_logged(home_text):
+                return ("ok", home_text)
+            h1_m = re.search(r"hash1\s*:\s*(\d+)", home_text)
+            h2_m = re.search(r'hash2\s*:\s*"([^"]+)"', home_text)
+            if not (h1_m and h2_m):
+                if attempt >= max_attempts:
+                    return ("err", "token login (hash1/hash2) tidak "
+                                   "ditemukan di beranda — struktur "
+                                   "situs berubah")
+                continue
+            # Captcha angka 5 digit SELALU diminta script di titik
+            # ini. Server tidak punya solver terbukti — berhenti.
+            try:
+                ms = int(time.time() * 1000) % 1000
+                cap = self.session.get(
+                    f"{WMRFAST_HOST}/newcaptcha2.php?{ms}",
+                    headers=self._headers(), timeout=30)
+            except requests.RequestException as e:
+                return ("err", f"gagal ambil captcha: {e}")
+            cap_bytes = getattr(cap, "content", b"") or b""
+            if not (200 <= cap.status_code < 300) or not cap_bytes:
+                if attempt >= max_attempts:
+                    return ("err", "captcha login tidak bisa diambil "
+                                   "(respons kosong / HTTP gagal)")
+                continue
+            return ("captcha",
+                    "MENUNGGU CAPTCHA — login WMRFast menampilkan "
+                    "captcha angka 5 digit (newcaptcha2.php) yang "
+                    "harus di-solve sebelum login_ajax.php. Solver "
+                    "server (Skipcha/Waryono) hanya terbukti untuk "
+                    "Turnstile/Adslab, bukan captcha gambar angka "
+                    "kustom; OCR lokal OpenCV+Tesseract ala script "
+                    "tidak jalan di Railway dan akurasinya tidak "
+                    "terbukti. Captcha TIDAK PERNAH ditebak.")
+        return ("err", "login gagal setelah "
+                       f"{max_attempts} percobaan")
+
+    def ensure_login(self, username, password):
+        """GET / dulu (sesi mungkin masih hidup), kalau belum login
+        baru login penuh."""
+        try:
+            home = self.session.get(f"{WMRFAST_HOST}/",
+                                    headers=self._headers(), timeout=30)
+            home_text = home.text if 200 <= home.status_code < 300 else ""
+        except requests.RequestException:
+            home_text = ""
+        if self.is_logged(home_text):
+            return ("ok", home_text)
+        return self.login(username, password)
+
+    # -- OTP subnet (parser saja — lihat docstring login) ---------------
+
+    @staticmethod
+    def detect_subnet_otp(html_text):
+        """True kalau login.php meminta OTP email subnet baru
+        (bot.py handle_subnet_otp: frasa Rusia di respons)."""
+        text = html_text or ""
+        return ("с данной подсети" in text
+                or "выслан код для входа" in text)
+
+    @staticmethod
+    def parse_subnet_otp_params(html):
+        """Parse parameter kirim + cek OTP dari halaman login.php
+        (bot.py handle_subnet_otp): blok ajax_user3.php
+        {t_auth_send: ...} dan ajax.php {check_vhod: 1, ...}.
+        -> dict {send, check} atau None kalau tidak lengkap.
+        TIDAK mengirim apa pun — dipakai engine hanya untuk
+        mendokumentasikan bahwa OTP diminta + parameternya lengkap."""
+        text = html or ""
+        send_m = re.search(
+            r"ajax_user3\.php[\"']\s*,\s*\{\s*t_auth_send\s*:([^}]+)\}",
+            text, re.S)
+        check_m = re.search(
+            r"ajax\.php[\"']\s*,\s*\{\s*check_vhod\s*:\s*1\s*,([^}]+)\}",
+            text, re.S)
+        if not (send_m and check_m):
+            return None
+        s_block = send_m.group(1)
+        c_block = check_m.group(1)
+
+        def _field(block, name, quoted=True):
+            if quoted:
+                m = re.search(r"\b" + name + r"\s*:\s*[\"']([^\"']+)[\"']",
+                              block)
+            else:
+                m = re.search(r"\b" + name + r"\s*:\s*(\d+)", block)
+            return m.group(1) if m else None
+
+        send = {
+            "email": _field(s_block, "email"),
+            "code": _field(s_block, "code"),
+            "code2": _field(s_block, "code2"),
+            "t": _field(s_block, "t", quoted=False),
+            "hash": _field(s_block, "hash"),
+            "u": _field(s_block, "u"),
+        }
+        check = {
+            "user": _field(c_block, "user"),
+            "hash": _field(c_block, "hash"),
+        }
+        if not (send["email"] and send["code"] and send["code2"]
+                and send["t"] and send["hash"] and check["hash"]):
+            return None
+        return {"send": send, "check": check}
+
+    # -- saldo ------------------------------------------------------------
+
+    def fetch_balance(self, html_text=None):
+        """Saldo RUB dari #osn_money, atau None. html_text diberikan
+        -> parse itu (cek is_logged dulu); None -> GET / segar.
+        Kalau None, log SPESIFIK (sesi mati / label tidak ada) —
+        jangan menebak angka dari tempat lain."""
+        if html_text is not None:
+            if not self.is_logged(html_text):
+                self.emit("Saldo WMRFast tidak terbaca: HTML yang "
+                          "diberikan bukan halaman login (tidak ada "
+                          "'#osn_money'/'/logout.php' — sesi mati).")
+                return None
+            value = self.extract_balance(html_text)
+            if value is None:
+                self.emit("Saldo WMRFast tidak terbaca: elemen "
+                          "'#osn_money' tidak ditemukan / tidak ada "
+                          "angka valid di HTML yang diberikan.")
+            return value
+        try:
+            r = self.session.get(f"{WMRFAST_HOST}/",
+                                 headers=self._headers(), timeout=30)
+        except requests.RequestException:
+            return None
+        if not (200 <= r.status_code < 300):
+            return None
+        page = r.text or ""
+        if not self.is_logged(page):
+            self.emit("Saldo WMRFast tidak terbaca: beranda tanpa "
+                      "tanda login — sesi mati.")
+            return None
+        value = self.extract_balance(page)
+        if value is None:
+            self.emit("Saldo WMRFast tidak terbaca: '#osn_money' "
+                      "tidak ditemukan di beranda login.")
+        return value
+
+    # -- daftar tugas ------------------------------------------------------
+
+    @staticmethod
+    def _form_blocks(html_text):
+        """Potongan <form id='serf_form_N'>...</form> (satu per task)."""
+        text = html_text or ""
+        blocks = re.findall(
+            r"<form\b[^>]*\bid\s*=\s*['\"]serf_form_(\d+)['\"][^>]*>"
+            r"(.*?)</form>", text, re.I | re.S)
+        return blocks
+
+    @staticmethod
+    def _form_prices(form_html):
+        """(reward, time) dari span clickprice di satu form."""
+        prices = re.findall(
+            r"class\s*=\s*['\"]clickprice['\"][^>]*>([^<]*)<",
+            form_html or "", re.I)
+        reward = None
+        time_sec = None
+        if len(prices) >= 1:
+            m = re.search(r"[\d.,]+", prices[0])
+            if m:
+                reward = WmrfastClient.parse_amount(m.group(0))
+        if len(prices) >= 2:
+            m = re.search(r"\d+", prices[1])
+            if m:
+                time_sec = int(m.group(0))
+        return reward, time_sec
+
+    @classmethod
+    def parse_youtube_tasks(cls, html_text):
+        """-> list {form_id, task_id, timestamp, hash, title, reward,
+        duration} dari goyt(id, timestamp, 'hash') di
+        serfing_ytn.php (bot.py fetch_youtube_tasks)."""
+        out = []
+        goyt_re = re.compile(
+            r"goyt\(\s*(\d+)\s*,\s*(\d+)\s*,\s*['\"]([^'\"]+)['\"]\s*\)")
+        for form_id, form_html in cls._form_blocks(html_text):
+            link_m = re.search(
+                r"<a\b[^>]*>(.*?)</a>", form_html, re.I | re.S)
+            if not link_m:
+                continue
+            link_html = link_m.group(0)
+            m = goyt_re.search(link_html)
+            if not m:
+                continue
+            task_id, timestamp, task_hash = m.groups()
+            title = re.sub(r"\s+", " ",
+                           re.sub(r"<[^>]+>", " ",
+                                  link_m.group(1))).strip()
+            reward, time_sec = cls._form_prices(form_html)
+            out.append({
+                "form_id": form_id,
+                "task_id": task_id,
+                "timestamp": timestamp,
+                "hash": task_hash,
+                "title": title,
+                "reward": reward if reward is not None else 0.0,
+                "duration": time_sec if time_sec is not None else 0,
+            })
+        return out
+
+    @classmethod
+    def parse_website_tasks(cls, html_text):
+        """-> list {task_id, href, title, reward, duration} dari
+        serfingnew.php (bot.py fetch_website_tasks): link
+        class serf_hash ke view_sitesnew.php + atribut timer."""
+        out = []
+        for form_id, form_html in cls._form_blocks(html_text):
+            link_m = re.search(
+                r"<a\b[^>]*\bclass\s*=\s*['\"]serf_hash['\"][^>]*>"
+                r"(.*?)</a>", form_html, re.I | re.S)
+            if not link_m:
+                continue
+            link_tag = link_m.group(0)
+            href_m = re.search(r"href\s*=\s*['\"]([^'\"]+)['\"]",
+                               link_tag, re.I)
+            if not href_m or "view_sitesnew.php" not in href_m.group(1):
+                continue
+            timer_m = re.search(r"timer\s*=\s*['\"](\d+)['\"]",
+                                link_tag, re.I)
+            duration = int(timer_m.group(1)) if timer_m else 10
+            title = re.sub(r"\s+", " ",
+                           re.sub(r"<[^>]+>", " ",
+                                  link_m.group(1))).strip()
+            reward, _ = cls._form_prices(form_html)
+            out.append({
+                "task_id": form_id,
+                "href": href_m.group(1),
+                "title": title,
+                "reward": reward if reward is not None else 0.0,
+                "duration": duration,
+            })
+        return out
+
+    @staticmethod
+    def parse_view_claim_params(view_html, view_url=""):
+        """(hash, sid) klaim Transitions dari respons
+        view_sitesnew.php (bot.py execute_website_task):
+        localStorage.setItem("hash"/"sid"); fallback query hh/h
+        di URL, sid fallback = task_id (diisi pemanggil)."""
+        text = view_html or ""
+        hash_m = re.search(
+            r"localStorage\.setItem\(\s*[\"']hash[\"']\s*,\s*[\"']"
+            r"([^\"']+)[\"']", text)
+        sid_m = re.search(
+            r"localStorage\.setItem\(\s*[\"']sid[\"']\s*,\s*[\"']?"
+            r"([^\"'\)]+)[\"']?", text)
+        claim_hash = hash_m.group(1) if hash_m else None
+        claim_sid = sid_m.group(1).strip() if sid_m else None
+        if not claim_hash and view_url:
+            qs_m = re.search(r"[?&](?:hh|h)=([^&#]+)", view_url)
+            if qs_m:
+                claim_hash = qs_m.group(1)
+        return claim_hash, claim_sid
+
+    def _fetch_list_page(self, path):
+        """GET halaman daftar kerja. -> (html, None) | (None, "relog")
+        | (None, alasan)."""
+        try:
+            r = self.session.get(f"{WMRFAST_HOST}{path}",
+                                 headers=self._headers(), timeout=30)
+        except requests.RequestException as e:
+            return (None, f"gagal buka {path}: {e}")
+        if not (200 <= r.status_code < 300):
+            return (None, f"{path} HTTP {r.status_code}")
+        if not self.is_logged(r.text):
+            return (None, "relog")
+        return (r.text, None)
+
+    def fetch_youtube_tasks(self):
+        """GET serfing_ytn.php -> (tasks, csrf_headers, balance) |
+        (None, "relog") | (None, alasan). "Нет доступных" = daftar
+        kosong. Saldo dari halaman; fallback baca ulang beranda."""
+        html, err = self._fetch_list_page("/serfing_ytn.php")
+        if err is not None:
+            return (None, err)
+        csrf_headers = self.extract_csrf_headers(html, "serfing_ytn.php")
+        balance = self.extract_balance(html)
+        if balance is None:
+            balance = self.fetch_balance()
+        if "Нет доступных" in html:
+            return ([], csrf_headers, balance)
+        return (self.parse_youtube_tasks(html), csrf_headers, balance)
+
+    def fetch_website_tasks(self):
+        """GET serfingnew.php -> (tasks, csrf_headers, balance) |
+        (None, "relog") | (None, alasan)."""
+        html, err = self._fetch_list_page("/serfingnew.php")
+        if err is not None:
+            return (None, err)
+        csrf_headers = self.extract_csrf_headers(html, "serfingnew.php")
+        balance = self.extract_balance(html)
+        if balance is None:
+            balance = self.fetch_balance()
+        return (self.parse_website_tasks(html), csrf_headers, balance)
+
+    # -- start / klaim -----------------------------------------------------
+
+    def youtube_start(self, task):
+        """POST ajax_vyt.php {load_video:1, id, time, hash, scrt}
+        (bot.py execute_youtube_task) -> ("ok", {wait_s, vid_id,
+        claim_id, yhash, yhash2, tit_time}) | ("err", alasan).
+        Respons "ok|-|wait|-|vid|-|...|-|claim_id|-|yhash|-|yhash2
+        |-|tit_time" dipisah "|-|"."""
+        start_payload = {
+            "load_video": 1,
+            "id": task["task_id"],
+            "time": task["timestamp"],
+            "hash": task["hash"],
+            "scrt": random.randint(100, 600),
+        }
+        try:
+            r = self.session.post(
+                f"{WMRFAST_HOST}/ajax_vyt.php",
+                data=start_payload,
+                headers=self._ajax_headers(
+                    f"{WMRFAST_HOST}/serfing_ytn.php"),
+                timeout=30)
+            raw = r.text if 200 <= r.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"start YouTube gagal: {e}")
+        parts = (raw or "").strip().split("|-|")
+        if not parts or parts[0] != "ok":
+            return ("err", clean_txt(raw)[:120] or "start YouTube gagal")
+        wait_sec = (int(parts[1]) if len(parts) > 1
+                    and parts[1].isdigit() else int(task["duration"] or 0))
+        return ("ok", {
+            "wait_s": wait_sec,
+            "vid_id": parts[2] if len(parts) > 2 else "",
+            "claim_id": parts[4] if len(parts) > 4 else task["task_id"],
+            "yhash": parts[5] if len(parts) > 5 else task["hash"],
+            "yhash2": parts[6] if len(parts) > 6 else "",
+            "tit_time": parts[7] if len(parts) > 7
+                        else task["timestamp"],
+        })
+
+    def youtube_claim(self, task, start_info):
+        """POST ajax_vyt132.php {check_yt_new:1, id, hash, hash2,
+        time, video, timer, vss:2, ct, dur} dengan Referer/Origin
+        bestnetvideo1.blogspot.com (bot.py execute_youtube_task) ->
+        ("paid", earned_RUB) | ("not_paid", teks) | ("err", alasan).
+        "+X руб" di teks = angka kredit; "зачислена" tanpa angka =
+        reward daftar."""
+        wait_sec = int(start_info.get("wait_s") or 0)
+        ct = wait_sec + random.randint(1, 3)
+        dur = ct + random.randint(30, 240)
+        claim_payload = {
+            "check_yt_new": 1,
+            "id": start_info.get("claim_id") or task["task_id"],
+            "hash": start_info.get("yhash") or task["hash"],
+            "hash2": start_info.get("yhash2") or "",
+            "time": start_info.get("tit_time") or task["timestamp"],
+            "video": start_info.get("vid_id") or "",
+            "timer": wait_sec,
+            "vss": 2,
+            "ct": ct,
+            "dur": dur,
+        }
+        claim_headers = {
+            "Origin": WMRFAST_YT_CLAIM_ORIGIN,
+            "Referer": f"{WMRFAST_YT_CLAIM_ORIGIN}/",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        try:
+            r = self.session.post(
+                f"{WMRFAST_HOST}/ajax_vyt132.php",
+                data=claim_payload, headers=claim_headers, timeout=30)
+            raw = r.text if 200 <= r.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"klaim YouTube gagal: {e}")
+        clean_resp = clean_txt(raw)
+        if not clean_resp:
+            return ("err", "respons kosong dari ajax_vyt132.php")
+        m_earned = re.search(r"\+\s*([\d.,]+)\s*руб", clean_resp)
+        if m_earned:
+            earned = self.parse_amount(m_earned.group(1))
+            if earned is not None:
+                return ("paid", earned)
+        if "зачислена" in clean_resp.lower():
+            return ("paid", float(task.get("reward") or 0.0))
+        return ("not_paid", clean_resp[:120])
+
+    def website_start(self, task):
+        """GET view_sitesnew.php (bot.py execute_website_task) ->
+        ("ok", {hash, sid}) | ("err", alasan). Cookie viewserf =
+        task_id (goserf); hash/sid dari localStorage.setItem di
+        respons, fallback query hh/h."""
+        try:
+            self.session.cookies.set("viewserf", str(task["task_id"]),
+                                     domain="wmrfast.com")
+        except Exception:
+            pass
+        view_url = (task["href"] if task["href"].startswith("http")
+                    else f"{WMRFAST_HOST}/{task['href'].lstrip('/')}")
+        try:
+            r = self.session.get(
+                view_url,
+                headers=self._headers(
+                    f"{WMRFAST_HOST}/serfingnew.php"),
+                allow_redirects=False, timeout=30)
+            view_text = r.text if 200 <= r.status_code < 400 else ""
+        except requests.RequestException as e:
+            return ("err", f"buka view_sitesnew gagal: {e}")
+        claim_hash, claim_sid = self.parse_view_claim_params(
+            view_text, view_url)
+        if not claim_hash:
+            return ("err", "hash klaim tidak ditemukan di "
+                           "view_sitesnew.php")
+        return ("ok", {"hash": claim_hash,
+                       "sid": claim_sid or str(task["task_id"])})
+
+    def website_claim(self, claim_info, wait_sec):
+        """POST check_serf_new.php {hash, sid, mt} (bot.py
+        execute_website_task) -> ("paid", earned_RUB) |
+        ("not_paid", teks) | ("err", alasan). Respons "ok|earned"
+        = dibayar; "no4" = terlalu cepat (situs minta tunggu
+        lebih lama)."""
+        claim_payload = {
+            "hash": claim_info["hash"],
+            "sid": claim_info["sid"],
+            "mt": self.generate_mt_token(wait_sec),
+        }
+        try:
+            r = self.session.post(
+                f"{WMRFAST_HOST}/check_serf_new.php",
+                data=claim_payload,
+                headers=self._ajax_headers(
+                    f"{WMRFAST_HOST}/serfingnew.php"),
+                timeout=30)
+            raw = r.text if 200 <= r.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"klaim Transitions gagal: {e}")
+        parts = (raw or "").strip().split("|")
+        if parts and parts[0] == "ok" and len(parts) > 1:
+            earned = self.parse_amount(parts[1])
+            if earned is not None:
+                return ("paid", earned)
+            return ("err", f"klaim ok tapi angka tidak terbaca: "
+                           f"{clean_txt(raw)[:120]}")
+        if parts and parts[0] == "no4":
+            needed = parts[1] if len(parts) > 1 else "?"
+            return ("not_paid", f"terlalu cepat: situs minta "
+                                f"minimal {needed} detik")
+        return ("err", clean_txt(raw)[:120] or "klaim Transitions gagal")
 
 
 # --------------------------------------------------------------------------
@@ -7505,6 +8251,587 @@ class SeoFastEngine:
             }
 
 
+class WmrfastEngine:
+    WMRFAST_TASK_ORDER = ("youtube", "website")
+    # Alasan unsupported — tampil di JSON + /status, BUKAN issues
+    # (keterbatasan yang diketahui, bukan error yang harus diperbaiki).
+    WMRFAST_UNSUPPORTED = {
+        "withdraw": ("Tidak didukung — script bot.py tidak punya "
+                     "withdraw; withdraw tetap manual lewat situs "
+                     "wmrfast.com."),
+        "referral": ("Link pendaftaran (?r=2367798) dikunjungi "
+                     "sebelum setiap login, tapi atribusi server "
+                     "tidak bisa diverifikasi dari client; referral "
+                     "hanya berlaku untuk akun baru yang daftar lewat "
+                     "link — akun lama tidak bisa diubah."),
+    }
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.started_at = time.time()
+        self.phase = "stopped"  # stopped|idle|login|running|backoff|blocked
+        self.enabled = Config.wmrfast_enabled
+        self.running = False
+        self.configured = Config.wmrfast_configured()
+        self.username_masked = (mask_username(Config.wmrfast_username)
+                                if Config.wmrfast_username else "-")
+        self.balance = None
+        self.total_verified_claims = 0
+        self.total_verified_rub = 0.0
+        self.total_failed = 0
+        self.consecutive_fails = 0
+        self.backoff_cycle = 0
+        self.backoff_until = None
+        self.last_claim = None
+        self.history = []  # in-memory saja (tidak dicampur history lain)
+        self.log_lines = deque(maxlen=MAX_LOG_LINES)
+        self.last_tasks = {}  # youtube/website
+        self.client = None
+        self.thread = None
+        self.blocked_reason = None
+        self.blocked_at = None
+        self.blocked_task = None  # "wmrfast-login" | "wmrfast-youtube" | ...
+        # Klaim terverifikasi per jenis (youtube/website).
+        self.task_counts = {}
+
+    # -- log & state ------------------------------------------------------
+
+    def emit(self, text):
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
+        line = f"{stamp} {text}"
+        with self.lock:
+            self.log_lines.append(line)
+        log.info(text)
+
+    def _set_phase(self, phase):
+        with self.lock:
+            self.phase = phase
+
+    def _set_balance(self, value):
+        with self.lock:
+            if value is not None:
+                self.balance = value
+
+    def _set_last_task(self, task, outcome, detail, extra=None):
+        with self.lock:
+            info = {
+                "outcome": outcome,
+                "detail": detail,
+                "time": datetime.now(timezone.utc).astimezone().strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+            }
+            if extra:
+                info.update(extra)
+            self.last_tasks[task] = info
+
+    def _task_stats(self, task):
+        """Ringkasan per jenis untuk JSON: klaim terverifikasi + total
+        RUB."""
+        counts = self.task_counts.get(task, {})
+        return {
+            "verified_claims": counts.get("verified", 0),
+            "verified_rub": round(counts.get("verified_rub", 0.0), 4),
+        }
+
+    def _refresh_config(self):
+        """Baca ulang Config (env dibaca saat import; request_start
+        memanggil ini supaya test/patch Config ikut berlaku)."""
+        self.configured = Config.wmrfast_configured()
+        self.username_masked = (mask_username(Config.wmrfast_username)
+                                if Config.wmrfast_username else "-")
+
+    # -- start / stop ("mode aman") ---------------------------------------
+
+    def request_start(self):
+        """Start manual (POST /wmrfast/control atau tombol /status).
+        -> (ok, pesan)."""
+        with self.lock:
+            self._refresh_config()
+            if not self.configured:
+                return (False, "Isi WMRFAST_USERNAME dan WMRFAST_PASSWORD "
+                               "di Environment Variables Railway dulu, "
+                               "lalu tekan Start lagi.")
+            if self.thread is not None and self.thread.is_alive():
+                return (True, "Engine WMRFast sudah jalan.")
+            self.enabled = True
+            self.blocked_reason = None
+            self.blocked_at = None
+            self.blocked_task = None
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self.run_loop,
+                                           daemon=True, name="wmrfast-loop")
+            self.thread.start()
+            return (True, "Engine WMRFast dimulai.")
+
+    def request_stop(self):
+        """Stop manual. Task yang sedang jalan diselesaikan dulu sampai
+        titik cek berikutnya; thread keluar sendiri. -> (True, pesan)."""
+        with self.lock:
+            self.enabled = False
+            self.stop_event.set()
+            return (True, "Engine WMRFast dihentikan.")
+
+    def start(self):
+        """Jalur boot (WMRFAST_ENABLED=1). Tidak jalan kalau kredensial
+        kosong — phase idle + pesan, bukan crash."""
+        if not self.enabled:
+            return
+        ok, msg = self.request_start()
+        if not ok:
+            self.emit(f"WMRFast: {msg}")
+            self._set_phase("idle")
+
+    # -- loop -------------------------------------------------------------
+
+    def _sleep_interruptible(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.stop_event.is_set():
+                return False
+            time.sleep(min(1.0, end - time.time()))
+        return not self.stop_event.is_set()
+
+    def _enter_backoff(self, reason):
+        delay_min = backoff_delay_min(self.backoff_cycle)
+        self.backoff_cycle += 1
+        self.consecutive_fails = 0
+        self.backoff_until = time.time() + delay_min * 60
+        self._set_phase("backoff")
+        self.emit(f"WMRFast: gagal {MAX_CONSECUTIVE_FAILS}x beruntun "
+                  f"({reason}) — jeda {delay_min} menit, lalu coba lagi "
+                  "otomatis. Bukan berhenti total.")
+        self._sleep_interruptible(delay_min * 60)
+        self.backoff_until = None
+
+    def _enter_blocked(self, reason, task=None):
+        """Tantangan yang tidak bisa di-solve (captcha angka 5 digit
+        di login / OTP email subnet baru): laporkan blocked, loop
+        berhenti. TIDAK ditebak / di-solve / di-retry-loop. User
+        tekan Start lagi setelah tantangan di situs selesai.
+        `task` = id task penyebab ("wmrfast-login" /
+        "wmrfast-youtube" / "wmrfast-website") untuk banner
+        /status."""
+        self.blocked_reason = reason
+        self.blocked_at = (datetime.now(timezone.utc).astimezone()
+                           .strftime("%Y-%m-%d %H:%M:%S"))
+        self.blocked_task = task or "wmrfast-login"
+        self._set_phase("blocked")
+        self.emit(f"WMRFast BLOCKED: {reason}")
+
+    def _make_record(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        return {
+            "uuid": f"wmrfast-{task}-{int(time.time() * 1000)}",
+            "timestamp": time.time(),
+            "time": datetime.now(timezone.utc).astimezone().strftime(
+                "%Y-%m-%d %H:%M:%S"),
+            "task": f"wmrfast-{task}",
+            "reported_reward": reported,
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "verification": verification,
+            "raw_status": raw_status,
+            "error": error,
+        }
+
+    def _record_task(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        record = self._make_record(task, reported, balance_before,
+                                   balance_after, verification, raw_status,
+                                   error)
+        with self.lock:
+            self.history.append(record)
+            self.history = self.history[-MAX_HISTORY:]
+            self.last_claim = record
+            if verification == "VERIFIED":
+                self.total_verified_claims += 1
+                self.total_verified_rub += reported
+                tid = task.split("-")[0]
+                counts = self.task_counts.setdefault(
+                    tid, {"verified": 0, "verified_rub": 0.0})
+                counts["verified"] += 1
+                counts["verified_rub"] += reported
+            elif verification == "FAILED":
+                self.total_failed += 1
+        return record
+
+    def verified_last_24h(self):
+        cutoff = time.time() - 24 * 3600
+        with self.lock:
+            return sum(
+                h.get("reported_reward", 0.0)
+                for h in self.history
+                if h.get("verification") == "VERIFIED"
+                and h.get("timestamp", 0) >= cutoff
+            )
+
+    def login_once(self):
+        """-> ("ok", html_home) | ("captcha", alasan) | ("otp", alasan)
+        | ("err", alasan)."""
+        self._set_phase("login")
+        self.emit("Login ke WMRFast...")
+        kind, payload = self.client.ensure_login(
+            Config.wmrfast_username, Config.wmrfast_password)
+        if kind == "ok":
+            self.emit("Login WMRFast berhasil!")
+            return ("ok", payload)
+        if kind in ("captcha", "otp"):
+            return (kind, payload)
+        self.emit(f"Login WMRFast gagal: {payload}")
+        return ("err", payload)
+
+    def _verify_balance_after(self, balance_before, reported):
+        """Saldo sesudah task + baca-ulang kalau bacaan pertama basi
+        (lihat reread_balance_after). GET / baru tiap bacaan.
+        -> balance_after (atau None)."""
+        balance_after, rereads = reread_balance_after(
+            self.client.fetch_balance, balance_before, reported,
+            self._sleep_interruptible)
+        self._set_balance(balance_after)
+        if rereads:
+            self.emit(f"Saldo sesudah klaim dibaca ulang {rereads}x "
+                      "(bacaan pertama belum menunjukkan delta).")
+        return balance_after
+
+    def _verify_and_record(self, task, label, reported, balance_before):
+        """Verifikasi delta saldo sesudah task + catat record.
+        -> ("verified", detail) | ("unverified", detail). reported
+        boleh None (tidak ada angka laporan — delta sendiri jadi
+        angka, seperti verify_task_reward)."""
+        balance_after = self._verify_balance_after(balance_before,
+                                                   reported)
+        ver_reported, ver = verify_task_reward(
+            reported, balance_before, balance_after)
+        if ver == "VERIFIED":
+            self._record_task(task, ver_reported, balance_before,
+                              balance_after, ver,
+                              f"{task}: {label} +{ver_reported} RUB", None)
+            self.emit(f"WMRFast {label}: VERIFIED +{ver_reported} RUB.")
+            return ("verified", f"+{ver_reported} RUB")
+        self._record_task(task, ver_reported, balance_before,
+                          balance_after, ver,
+                          f"{task}: {label} {ver}", None)
+        return ("unverified",
+                f"{label}: reward tidak terverifikasi ({ver})")
+
+    def _run_youtube_view(self, task):
+        """Satu YouTube (bot.py execute_youtube_task): start ->
+        tunggu timer x1,3+2 (dibatasi 300 detik) -> klaim
+        ajax_vyt132.php -> verifikasi delta saldo. TIDAK ADA nonton
+        video nyata (sesuai script).
+        -> (True, detail) | (False, "stop" | alasan)."""
+        tid = task["task_id"]
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        kind, start_info = self.client.youtube_start(task)
+        if kind != "ok":
+            return (False, f"start gagal: {start_info}")
+        wait_sec = min(
+            int(int(start_info.get("wait_s") or 0)
+                * WMRFAST_YT_WAIT_FACTOR) + WMRFAST_YT_WAIT_EXTRA_S,
+            WMRFAST_WAIT_MAX_S)
+        if not self._sleep_interruptible(wait_sec):
+            return (False, "stop")
+        kind, payload = self.client.youtube_claim(task, start_info)
+        if kind == "err":
+            return (False, f"klaim gagal: {payload}")
+        if kind == "not_paid":
+            self._record_task("youtube", 0.0, balance_before, None,
+                              "FAILED",
+                              f"youtube: klaim ditolak ({payload})",
+                              f"klaim YouTube ditolak: {payload}")
+            return (False, f"klaim ditolak ({payload})")
+        reported = payload if payload and payload > 0 else task.get("reward")
+        ok, detail = self._verify_and_record(
+            "youtube", f"YouTube #{tid}", reported, balance_before)
+        return (ok == "verified", detail)
+
+    def run_youtube_once(self, lists):
+        """Satu putaran YouTube (diurutkan durasi terpendek dulu,
+        seperti script). Gagal satu task TIDAK menghentikan task lain.
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan)
+        | ("stop", 0)."""
+        tasks = sorted((lists or {}).get("youtube") or [],
+                       key=lambda t: int(t.get("duration") or 0))
+        if not tasks:
+            self._set_last_task("youtube", "empty",
+                                "YouTube: tidak ada video tersedia.",
+                                self._task_stats("youtube"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for idx, task in enumerate(tasks):
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            ok, detail = self._run_youtube_view(task)
+            if ok:
+                verified += 1
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"YouTube #{task['task_id']}: gagal ({detail}).")
+            if idx + 1 < len(tasks):
+                if not self._sleep_interruptible(random.uniform(
+                        WMRFAST_DELAY_BETWEEN_TASKS_MIN_S,
+                        WMRFAST_DELAY_BETWEEN_TASKS_MAX_S)):
+                    return ("stop", 0)
+        if verified:
+            detail = (f"YouTube: {verified} video terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("youtube", "ok", detail,
+                                self._task_stats("youtube"))
+            return ("ok", verified)
+        detail = (f"YouTube: {failed} video gagal, tidak ada yang "
+                  "terverifikasi.")
+        self._set_last_task("youtube", "failed", detail,
+                            self._task_stats("youtube"))
+        return ("failed", detail)
+
+    def _run_website_view(self, task):
+        """Satu Transitions (bot.py execute_website_task): GET
+        view_sitesnew.php -> tunggu timer+3 (dibatasi 300 detik) ->
+        klaim check_serf_new.php {hash, sid, mt} -> verifikasi
+        delta saldo.
+        -> (True, detail) | (False, "stop" | alasan)."""
+        tid = task["task_id"]
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        kind, claim_info = self.client.website_start(task)
+        if kind != "ok":
+            return (False, f"start gagal: {claim_info}")
+        wait_sec = min(int(task.get("duration") or 10)
+                       + WMRFAST_WEB_WAIT_EXTRA_S, WMRFAST_WAIT_MAX_S)
+        if not self._sleep_interruptible(wait_sec):
+            return (False, "stop")
+        kind, payload = self.client.website_claim(claim_info, wait_sec)
+        if kind == "err":
+            return (False, f"klaim gagal: {payload}")
+        if kind == "not_paid":
+            self._record_task("website", 0.0, balance_before, None,
+                              "FAILED",
+                              f"website: klaim ditolak ({payload})",
+                              f"klaim Transitions ditolak: {payload}")
+            return (False, f"klaim ditolak ({payload})")
+        reported = payload if payload and payload > 0 else task.get("reward")
+        ok, detail = self._verify_and_record(
+            "website", f"Transitions #{tid}", reported, balance_before)
+        return (ok == "verified", detail)
+
+    def run_website_once(self, lists):
+        """Satu putaran Transitions ke situs (diurutkan durasi
+        terpendek dulu, seperti script).
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan)
+        | ("stop", 0)."""
+        tasks = sorted((lists or {}).get("website") or [],
+                       key=lambda t: int(t.get("duration") or 0))
+        if not tasks:
+            self._set_last_task("website", "empty",
+                                "Transitions: tidak ada situs tersedia.",
+                                self._task_stats("website"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for idx, task in enumerate(tasks):
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            ok, detail = self._run_website_view(task)
+            if ok:
+                verified += 1
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"Transitions #{task['task_id']}: gagal "
+                          f"({detail}).")
+            if idx + 1 < len(tasks):
+                if not self._sleep_interruptible(random.uniform(
+                        WMRFAST_DELAY_BETWEEN_TASKS_MIN_S,
+                        WMRFAST_DELAY_BETWEEN_TASKS_MAX_S)):
+                    return ("stop", 0)
+        if verified:
+            detail = (f"Transitions: {verified} situs terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("website", "ok", detail,
+                                self._task_stats("website"))
+            return ("ok", verified)
+        detail = (f"Transitions: {failed} situs gagal, tidak ada yang "
+                  "terverifikasi.")
+        self._set_last_task("website", "failed", detail,
+                            self._task_stats("website"))
+        return ("failed", detail)
+
+    def run_loop(self):
+        """Loop utama WMRFast. Berjalan sampai stop / proses mati.
+        Satu siklus: login (atau pakai sesi hidup) -> YouTube ->
+        Transitions -> cooldown 1-1,5 jam -> ulang. Sesi mati ->
+        login ulang. Captcha login / OTP subnet baru -> BLOCKED,
+        loop berhenti (bukan spam, bukan retry-loop). Gagal login
+        biasa -> backoff setelah 5x beruntun."""
+        self._refresh_config()
+        if not self.configured:
+            self._set_phase("idle")
+            self.emit("WMRFast idle: isi WMRFAST_USERNAME dan "
+                      "WMRFAST_PASSWORD di Environment Variables "
+                      "Railway, lalu tekan Start.")
+            return
+        self.client = WmrfastClient(self.emit)
+        self.running = True
+        self._set_phase("running")
+        self.emit(f"Engine WMRFast dimulai (username: "
+                  f"{self.username_masked}).")
+        logged_in = False
+        try:
+            while not self.stop_event.is_set():
+                if not logged_in:
+                    kind, payload = self.login_once()
+                    if kind == "captcha":
+                        self._enter_blocked(payload,
+                                            task="wmrfast-login")
+                        return
+                    if kind == "otp":
+                        self._enter_blocked(
+                            "MENUNGGU OTP — " + payload,
+                            task="wmrfast-login")
+                        return
+                    if kind != "ok":
+                        self.consecutive_fails += 1
+                        if (self.consecutive_fails
+                                >= MAX_CONSECUTIVE_FAILS):
+                            self._enter_backoff("login WMRFast gagal")
+                            continue
+                        self.emit("Login WMRFast gagal, mencoba ulang "
+                                  "dalam 10 detik...")
+                        if not self._sleep_interruptible(
+                                LOGIN_FAIL_DELAY_S):
+                            break
+                        continue
+                    self.consecutive_fails = 0
+                    logged_in = True
+                    self._set_phase("running")
+                    bal = self.client.fetch_balance(payload)
+                    self._set_balance(bal)
+                    if bal is not None:
+                        self.emit(f"Saldo WMRFast saat ini: {bal} RUB")
+                    else:
+                        self.emit("Saldo WMRFast tidak terbaca setelah "
+                                  "login (parse #osn_money) — klaim tetap "
+                                  "jalan tapi TIDAK BISA terverifikasi "
+                                  "(UNVERIFIED) sampai saldo terbaca.")
+
+                yt_tasks, yt_csrf, yt_bal = self.client.fetch_youtube_tasks()
+                if self.stop_event.is_set():
+                    break
+                if yt_tasks is None:
+                    if yt_csrf == "relog":
+                        logged_in = False
+                        continue
+                    self.emit(f"WMRFast: daftar YouTube gagal dibaca "
+                              f"({yt_csrf}) — jeda 60 detik.")
+                    if not self._sleep_interruptible(60):
+                        break
+                    continue
+                if yt_bal is not None:
+                    self._set_balance(yt_bal)
+                self.run_youtube_once({"youtube": yt_tasks})
+                if self.stop_event.is_set():
+                    break
+
+                web_tasks, web_csrf, web_bal = (
+                    self.client.fetch_website_tasks())
+                if self.stop_event.is_set():
+                    break
+                if web_tasks is None:
+                    if web_csrf == "relog":
+                        logged_in = False
+                        continue
+                    self.emit(f"WMRFast: daftar Transitions gagal "
+                              f"dibaca ({web_csrf}) — jeda 60 detik.")
+                    if not self._sleep_interruptible(60):
+                        break
+                    continue
+                if web_bal is not None:
+                    self._set_balance(web_bal)
+                self.run_website_once({"website": web_tasks})
+                if self.stop_event.is_set():
+                    break
+
+                # Cooldown script: 1-1,5 jam/siklus.
+                cooldown = random.randint(
+                    WMRFAST_CYCLE_COOLDOWN_MIN_S,
+                    WMRFAST_CYCLE_COOLDOWN_MAX_S)
+                self.emit(f"WMRFast: siklus selesai — cooldown "
+                          f"{cooldown // 60} menit sebelum siklus "
+                          "berikut.")
+                if not self._sleep_interruptible(cooldown):
+                    break
+        finally:
+            self.running = False
+            if self.phase != "blocked":
+                self._set_phase("stopped")
+            self.emit("Engine WMRFast dihentikan.")
+
+    def _health_issues(self):
+        """(health, issues) WMRFast: captcha/OTP blocked + task
+        blocked/failed. Withdraw/referral TIDAK masuk issues —
+        keduanya unsupported yang diketahui, bukan error."""
+        issues = []
+        if self.blocked_reason:
+            issues.append({
+                "task": self.blocked_task or "wmrfast-login",
+                "outcome": "blocked",
+                "detail": self.blocked_reason,
+                "time": self.blocked_at or "",
+            })
+        for tid in self.WMRFAST_TASK_ORDER:
+            info = self.last_tasks.get(tid)
+            if info and info.get("outcome") in ("blocked", "failed"):
+                issues.append({
+                    "task": f"wmrfast-{tid}",
+                    "outcome": info["outcome"],
+                    "detail": info.get("detail", ""),
+                    "time": info.get("time", ""),
+                })
+        return ("degraded" if issues else "ok", issues)
+
+    def snapshot(self):
+        with self.lock:
+            health, issues = self._health_issues()
+            tasks = {}
+            for tid in self.WMRFAST_TASK_ORDER:
+                info = dict(self.last_tasks.get(tid) or {})
+                info.update(self._task_stats(tid))
+                if not self.last_tasks.get(tid):
+                    info.setdefault("outcome", "-")
+                    info.setdefault("detail", "Belum jalan")
+                    info.setdefault("time", "-")
+                tasks[tid] = info
+            return {
+                "enabled": self.enabled,
+                "running": self.running,
+                "status": self.phase,
+                "configured": self.configured,
+                "username": self.username_masked,
+                "balance_rub": self.balance,
+                "total_verified_claims": self.total_verified_claims,
+                "total_verified_rub": round(self.total_verified_rub, 4),
+                "verified_last_24h_rub": round(self.verified_last_24h(), 4),
+                "total_failed": self.total_failed,
+                "consecutive_fails": self.consecutive_fails,
+                "backoff_cycle": self.backoff_cycle,
+                "backoff_until": self.backoff_until,
+                "last_claim": self.last_claim,
+                "recent_log": list(self.log_lines)[-15:],
+                "health": health,
+                "issues": issues,
+                "tasks": tasks,
+                "unsupported": dict(self.WMRFAST_UNSUPPORTED),
+                "blocked_reason": self.blocked_reason,
+                "blocked_task": self.blocked_task,
+            }
+
+
 # --------------------------------------------------------------------------
 # Flask app — GET / (health JSON) dan GET /status (dashboard HTML)
 # --------------------------------------------------------------------------
@@ -7514,6 +8841,7 @@ engine = Engine()
 aviso_engine = AvisoEngine()
 kronaz_engine = KronazEngine()
 seofast_engine = SeoFastEngine()
+wmrfast_engine = WmrfastEngine()
 _engine_started = False
 _engine_start_lock = threading.Lock()
 
@@ -7523,7 +8851,8 @@ def ensure_engine_started():
     Dilewati kalau SATOSHION_ENGINE_AUTOSTART=0 (dipakai test lokal).
     Engine Aviso hanya auto-start kalau AVISO_ENABLED=1 (default 0);
     engine Kronaz hanya auto-start kalau KRONAZ_ENABLED=1 (default 0);
-    engine SeoFast hanya auto-start kalau SEOFAST_ENABLED=1 (default 0)."""
+    engine SeoFast hanya auto-start kalau SEOFAST_ENABLED=1 (default 0);
+    engine WMRFast hanya auto-start kalau WMRFAST_ENABLED=1 (default 0)."""
     global _engine_started
     if os.environ.get("SATOSHION_ENGINE_AUTOSTART", "1") != "1":
         return
@@ -7534,6 +8863,7 @@ def ensure_engine_started():
             aviso_engine.start()
             kronaz_engine.start()
             seofast_engine.start()
+            wmrfast_engine.start()
 
 
 @app.before_request
@@ -7564,19 +8894,22 @@ def health():
     aviso_snap = aviso_engine.snapshot()
     kronaz_snap = kronaz_engine.snapshot()
     seofast_snap = seofast_engine.snapshot()
-    # Health top-level mempertimbangkan KEEMPAT engine (v4.0, v4.2, v4.3):
-    # degraded kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-    # ATAU SeoFast.
+    wmrfast_snap = wmrfast_engine.snapshot()
+    # Health top-level mempertimbangkan KELIMA engine (v4.0, v4.2, v4.3,
+    # v4.4.0): degraded kalau ada blocked/failed di Satoshion, Aviso,
+    # Kronaz, SeoFast, ATAU WMRFast.
     combined_issues = (snap["issues"] + aviso_snap["issues"]
-                       + kronaz_snap["issues"] + seofast_snap["issues"])
+                       + kronaz_snap["issues"] + seofast_snap["issues"]
+                       + wmrfast_snap["issues"])
     snap["health"] = "degraded" if combined_issues else "ok"
     snap["issues"] = combined_issues
     snap["aviso"] = aviso_snap
     snap["kronaz"] = kronaz_snap
     snap["seofast"] = seofast_snap
+    snap["wmrfast"] = wmrfast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.8",
+        "version": "4.4.0",
         **snap,
     })
 
@@ -7743,6 +9076,65 @@ def seofast_control():
     return redirect(f"/status{qs}", code=302)
 
 
+@app.route("/wmrfast/control", methods=["POST"])
+def wmrfast_control():
+    """Start/stop engine WMRFast ("mode aman").
+    Body JSON {"action": "start"|"stop"}; form POST action=start|stop
+    (tombol di /status). Dilindungi STATUS_TOKEN kalau di-set (header
+    X-Status-Token atau ?token=). JSON -> JSON; form -> redirect
+    kembali ke /status (token query dipertahankan kalau ada).
+
+    TIDAK ADA action "pin"/"otp": WMRFast tidak punya alur PIN, dan
+    OTP email subnet baru tidak bisa di-submit dari sini — login
+    server saat ini berhenti di captcha angka 5 digit (MENUNGGU
+    CAPTCHA) sebelum OTP sempat teramati, dan captcha itu tidak bisa
+    di-solve otomatis. Action pin/otp dibalas 400 dengan penjelasan
+    itu, bukan pura-pura diproses."""
+    if not _status_authorized():
+        if request.is_json:
+            return jsonify({"error": "unauthorized"}), 401
+        return ("<h1>401 Unauthorized</h1>"
+                "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
+                401, {"Content-Type": "text/html; charset=utf-8"})
+    action = None
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        action = data.get("action")
+    if not action:
+        action = request.form.get("action")
+    if action == "start":
+        ok, msg = wmrfast_engine.request_start()
+        status = 200 if ok else 400
+    elif action == "stop":
+        ok, msg = wmrfast_engine.request_stop()
+        status = 200
+    elif action in ("pin", "otp"):
+        ok, msg = (False, "WMRFast tidak punya alur PIN — OTP email "
+                          "subnet baru tidak bisa dikirim dari sini: "
+                          "login server saat ini berhenti di captcha "
+                          "angka 5 digit (MENUNGGU CAPTCHA) sebelum "
+                          "OTP sempat teramati, dan captcha itu tidak "
+                          "bisa di-solve otomatis. Kalau engine "
+                          "blocked karena captcha, tunggu jalur solver "
+                          "terbukti lalu tekan Start lagi.")
+        status = 400
+    else:
+        if request.is_json:
+            return jsonify(
+                {"error": "action harus 'start' atau 'stop'"}), 400
+        return ("<h1>400 Bad Request</h1>"
+                "<p>action harus 'start' atau 'stop'.</p>",
+                400, {"Content-Type": "text/html; charset=utf-8"})
+    if request.is_json:
+        return jsonify({"wmrfast": wmrfast_engine.snapshot(),
+                        "message": msg}), status
+    qs = ""
+    tok = request.args.get("token")
+    if tok:
+        qs = f"?token={tok}"
+    return redirect(f"/status{qs}", code=302)
+
+
 STATUS_HTML = """<!DOCTYPE html>
 <html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7795,6 +9187,7 @@ a{{color:#40c4ff}}
 <div class="card"><h2>ENGINE AVISO (SURFING + YOUTUBE, RUB)</h2>{aviso_card}</div>
 <div class="card"><h2>ENGINE KRONAZ (CRANE + BONUS HARIAN, RUB)</h2>{kronaz_card}</div>
 <div class="card"><h2>ENGINE SEOFAST (SURFING + SURAT + TRANSITIONS + YOUTUBE, RUB)</h2>{seofast_card}</div>
+<div class="card"><h2>ENGINE WMRFAST (YOUTUBE + TRANSITIONS, RUB)</h2>{wmrfast_card}</div>
 <div class="card"><h2>LOG TERAKHIR</h2><pre>{log_html}</pre></div>
 <p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier tidur kalau idle (Render 15 menit tanpa traffic masuk; Railway 5–10 menit tanpa traffic keluar): pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
 </div></body></html>"""
@@ -8086,6 +9479,78 @@ def _seofast_card_html(seofast_snap, token_qs):
     )
 
 
+def _wmrfast_card_html(wmrfast_snap, token_qs):
+    """Kartu engine WMRFast di /status: status, saldo RUB, klaim, task
+    per jenis (YouTube/Transitions) + baris unsupported
+    (Withdraw/Referral) + log WMRFast + tombol Start/Stop (form POST
+    ke /wmrfast/control; token query dipertahankan kalau halaman
+    dibuka dengan ?token=). TIDAK ADA formulir PIN/OTP — login
+    berhenti di MENUNGGU CAPTCHA / MENUNGGU OTP."""
+    phase = wmrfast_snap["status"]
+    phase_class = phase if phase in (
+        "running", "waiting", "backoff", "idle", "login", "stopped",
+        "blocked") else "stopped"
+    rows = ""
+    for tid, label in (("youtube", "YouTube"),
+                       ("website", "Transitions")):
+        info = (wmrfast_snap.get("tasks") or {}).get(tid)
+        if info:
+            rows += (f"<tr><th>{label}</th><td>{_esc(info['outcome'].upper())}</td>"
+                     f"<td>{_esc(info['detail'])}</td><td>{_esc(info['time'])}</td></tr>")
+        else:
+            rows += (f"<tr><th>{label}</th><td>—</td>"
+                     f"<td>Belum jalan</td><td>—</td></tr>")
+    for tid, label in (("withdraw", "Withdraw"),
+                       ("referral", "Referral")):
+        reason = (wmrfast_snap.get("unsupported") or {}).get(tid, "")
+        rows += (f"<tr><th>{label}</th><td>TIDAK DIDUKUNG</td>"
+                 f"<td>{_esc(reason)}</td><td>—</td></tr>")
+    tasks_html = ("<table><tr><th>Task</th><th>Status</th>"
+                  "<th>Detail</th><th>Waktu</th></tr>"
+                  f"{rows}</table>")
+    if wmrfast_snap.get("blocked_reason"):
+        tasks_html += (f"<p class=\"note\" style=\"color:#ff5252;margin-top:8px\">"
+                       f"{_esc(wmrfast_snap['blocked_reason'])}</p>")
+    if not wmrfast_snap.get("configured"):
+        tasks_html += ("<p class=\"note\" style=\"margin-top:8px\">"
+                       "Isi WMRFAST_USERNAME dan WMRFAST_PASSWORD di "
+                       "Environment Variables Railway, lalu tekan Start.</p>")
+    last = wmrfast_snap.get("last_claim")
+    last_html = ("<p class=\"note\">Belum ada klaim WMRFast.</p>" if not last
+                 else (f"<p class=\"note\">Terakhir klaim: "
+                       f"{_esc(last.get('time', '-'))} &middot; "
+                       f"{_esc(last.get('task', '-'))} &middot; "
+                       f"{last.get('reported_reward')} RUB &middot; "
+                       f"{_esc(last.get('verification', '-'))}</p>"))
+    running = wmrfast_snap.get("running")
+    start_dis = "disabled" if running else ""
+    stop_dis = "" if running else "disabled"
+    return (
+        f"<p><span class=\"pill {phase_class}\">{_esc(phase.upper())}</span>"
+        f" <span class=\"note\">Enabled: "
+        f"{'ya' if wmrfast_snap.get('enabled') else 'tidak (stopped)'}</span></p>"
+        f"<p style=\"margin-top:10px\">Saldo: <span class=\"big\">"
+        f"{wmrfast_snap['balance_rub'] if wmrfast_snap['balance_rub'] is not None else '-'} "
+        f"<small>RUB</small></span></p>"
+        f"<p class=\"note\">Username: {_esc(wmrfast_snap.get('username', '-'))} "
+        f"&middot; Klaim terverifikasi: {wmrfast_snap['total_verified_claims']} "
+        f"&middot; Total: {wmrfast_snap['total_verified_rub']} RUB "
+        f"&middot; Gagal: {wmrfast_snap['total_failed']} "
+        f"&middot; Gagal beruntun: {wmrfast_snap['consecutive_fails']}</p>"
+        f"<div style=\"margin:12px 0\">{tasks_html}</div>"
+        f"{last_html}"
+        f"<div style=\"display:flex;gap:10px;margin-top:12px\">"
+        f"<form method=\"post\" action=\"/wmrfast/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"start\">"
+        f"<button class=\"start\" type=\"submit\" {start_dis}>▶ START WMRFAST</button></form>"
+        f"<form method=\"post\" action=\"/wmrfast/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"stop\">"
+        f"<button class=\"stop\" type=\"submit\" {stop_dis}>■ STOP WMRFAST</button></form>"
+        f"</div>"
+        f"<pre style=\"margin-top:12px\">{_esc(chr(10).join(wmrfast_snap.get('recent_log') or []) or '(log WMRFast kosong)')}</pre>"
+    )
+
+
 @app.route("/status", methods=["GET"])
 def status_page():
     if not _status_authorized():
@@ -8096,6 +9561,7 @@ def status_page():
     aviso_snap = aviso_engine.snapshot()
     kronaz_snap = kronaz_engine.snapshot()
     seofast_snap = seofast_engine.snapshot()
+    wmrfast_snap = wmrfast_engine.snapshot()
     # Token query yang dipakai untuk membuka halaman ini (kalau valid)
     # dipertahankan di action form Start/Stop supaya tombol tetap
     # berfungsi saat STATUS_TOKEN di-set.
@@ -8123,13 +9589,14 @@ def status_page():
         last_claim_html = "<p class=\"note\">Belum ada klaim.</p>"
         last_time = "-"
     extra = snap.get("extra_tasks") or {}
-    # Banner kesehatan (v3.1, diperluas v4.0 + v4.2 + v4.3): MENCOLOK di atas supaya
+    # Banner kesehatan (v3.1, diperluas v4.0 + v4.2 + v4.3 + v4.4.0): MENCOLOK di atas supaya
     # error langsung ketahuan dari /status — "ADA MASALAH: Wheel
     # BLOCKED — <detail>; Aviso Login BLOCKED — <detail>" atau "Semua
-    # task normal" (hijau). Issues digabung dari KEEMPAT engine.
+    # task normal" (hijau). Issues digabung dari KELIMA engine.
     issues = ((snap.get("issues") or []) + (aviso_snap.get("issues") or [])
               + (kronaz_snap.get("issues") or [])
-              + (seofast_snap.get("issues") or []))
+              + (seofast_snap.get("issues") or [])
+              + (wmrfast_snap.get("issues") or []))
     if issues:
         labels = {"wheel": "Wheel", "hack": "Hack", "faucet": "Faucet",
                   "checkin": "Check-in", "mining": "Mining",
@@ -8146,7 +9613,10 @@ def status_page():
                   "seofast-surfing": "SeoFast Surfing",
                   "seofast-mails": "SeoFast Surat",
                   "seofast-transitions": "SeoFast Transitions",
-                  "seofast-youtube": "SeoFast YouTube"}
+                  "seofast-youtube": "SeoFast YouTube",
+                  "wmrfast-login": "WMRFast Login",
+                  "wmrfast-youtube": "WMRFast YouTube",
+                  "wmrfast-website": "WMRFast Transitions"}
         items = "; ".join(
             f"{labels.get(i['task'], i['task'])} "
             f"{_esc(i['outcome'].upper())} — {_esc(i['detail'])}"
@@ -8198,6 +9668,7 @@ def status_page():
         aviso_card=_aviso_card_html(aviso_snap, token_qs),
         kronaz_card=_kronaz_card_html(kronaz_snap, token_qs),
         seofast_card=_seofast_card_html(seofast_snap, token_qs),
+        wmrfast_card=_wmrfast_card_html(wmrfast_snap, token_qs),
         log_html=_esc("\n".join(snap["recent_log"]) or "(log kosong)"),
     )
     return html, 200, {"Content-Type": "text/html; charset=utf-8"}
