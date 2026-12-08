@@ -4,6 +4,44 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.2 — Kunjungan pra-login SeoFast, bot #4 (8 Des 2026, 15:58 WIB)
+
+Perintah user 15:58 WIB ("Tambahkan referral ke server juga"): link
+pendaftaran SeoFast `https://seo-fast.ru/?r=3212676` (kode 3212676,
+dari user 15:16 WIB) sudah ada di APK v2.3.0, tapi belum ada di engine
+SeoFast server — engine server tidak punya `visit_referral`.
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **280/280 PASS** (~19 dtk) — naik dari 276 (v4.3.1) setelah **4 test baru** SeoFast; 4 test pengunci versi diperbarui `"4.3.1"` → `"4.3.2"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| Login/klaim SeoFast sungguhan | **BELUM** — kunjungan pra-login hanya terverifikasi mock; atribusi server tidak bisa diverifikasi dari client |
+| Push / deploy | MENUNGGU — diisi setelah push (commit SHA + verifikasi remote) |
+
+### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
+
+- **Kunjungan pra-login SeoFast** (`SeoFastClient.visit_referral`
+  baru + konstanta `SEOFAST_REFERRAL_URL` /
+  `SEOFAST_REFERRAL_CODE` baru): GET
+  `https://seo-fast.ru/?r=3212676` sebelum SETIAP login — dipanggil
+  di baris pertama `SeoFastClient.login()` (pola yang sama dengan
+  `KronazClient.login()`), jadi semua jalur login (termasuk login
+  ulang lewat `ensure_login`) melewatinya; sesi yang masih hidup
+  tidak memanggil `login()`, jadi tidak ada kunjungan (sama seperti
+  Kronaz). Gagal (HTTP bukan 2xx / transport) → warning di log,
+  login TETAP lanjut. Pesan log TIDAK memakai kata "referral"
+  (permintaan user untuk SeoFast) — memakai "Kunjungan pra-login
+  SeoFast OK/gagal". Nama method + konstanta adalah pengenal
+  internal saja (tidak muncul di JSON `/status`).
+- **Versi:** `"4.3.1"` → `"4.3.2"` (`server.py`, endpoint `GET /`).
+
+### Test baru (4)
+
+- `TestSeoFastClient` (4): (a) login OK + link dikunjungi SEBELUM
+  `/login` (urutan panggilan); (b) kunjungan gagal (HTTP 500) →
+  login tetap OK; (c) konstanta URL + kode benar
+  (`SEOFAST_REFERRAL_URL` / `SEOFAST_REFERRAL_CODE`); (d) pesan log
+  kunjungan (OK + gagal) tidak pernah mengandung kata "referral".
+
 ## v4.3.1 — Perbaikan Kronaz Crane, bot #3 (8 Des 2026, 15:07–15:15 WIB)
 
 Perintah user 15:07 WIB ("Kronaz perbaiki dong"): Crane engine tetap

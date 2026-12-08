@@ -303,7 +303,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 - Field **`health`** top-level mempertimbangkan **ketiga** engine
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.1"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.2"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -411,7 +411,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **keempat** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  ATAU SeoFast. `version` sekarang `"4.3.1"`.
+  ATAU SeoFast. `version` sekarang `"4.3.2"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -438,9 +438,12 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   — terutama apakah Surfing/YouTube benar-benar dibayar tanpa
   membuka URL/video (kredit server-side), dan apakah SmartCaptcha
   muncul saat login dari IP server.
-- **Tidak ada referral SeoFast di engine ini** — investigasi tidak
-  menemukan link referral SeoFast (tidak seperti Aviso/Kronaz), jadi
-  tidak ada kunjungan referral yang dikarang.
+- **Kunjungan pra-login SeoFast (v4.3.2)** — sebelum SETIAP login,
+  engine GET link pendaftaran `https://seo-fast.ru/?r=3212676`
+  (kode `3212676`, dari user 8 Des 2026 15:16 WIB; situs asli
+  terverifikasi) — sama seperti Satoshion/Aviso/Kronaz. Gagal
+  (HTTP bukan 2xx / transport) tidak memblokir login. Atribusi
+  server tidak bisa diverifikasi dari client.
 
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
@@ -797,7 +800,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   **`"aviso"`**, **`"kronaz"`**, dan **`"seofast"`** dengan snapshot
   masing-masing engine (lihat bagian Engine Aviso / Engine Kronaz /
   Engine SeoFast). Field lama
-  tidak berubah; `version` sekarang `"4.3.1"`.
+  tidak berubah; `version` sekarang `"4.3.2"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau
@@ -818,7 +821,8 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
   (langkah berat antre satu per satu). **Sisi server selesai di v4.0
   (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
-  SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz).** Sisi APK (Aviso
+  SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz) + v4.3.2
+  (kunjungan pra-login SeoFast).** Sisi APK (Aviso
   sebagai bot #2, v2.1.0) masih dibangun terpisah; bot kelima dan
   seterusnya menunggu script dari user.
 

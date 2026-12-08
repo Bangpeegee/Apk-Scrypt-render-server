@@ -485,7 +485,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.1")
+        self.assertEqual(data["version"], "4.3.2")
 
 
 class TestHealth(unittest.TestCase):
@@ -2136,7 +2136,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.1")
+        self.assertEqual(data["version"], "4.3.2")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3861,7 +3861,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.1")
+        self.assertEqual(data["version"], "4.3.2")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -4341,6 +4341,55 @@ class TestSeoFastClient(unittest.TestCase):
         kind, payload = client.login("user@example.com", "secret")
         self.assertEqual(kind, "ok")
         self.assertIn("Выход", payload)
+
+    def test_login_ok_and_referral_visited(self):
+        seen = []
+
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://seo-fast.ru/?r=3212676":
+                return FakeResponse("ref ok")
+            return self._login_handler()(method, url, **kwargs)
+
+        client = self._client(handler)
+        kind, payload = client.login("user@example.com", "secret")
+        self.assertEqual(kind, "ok")
+        self.assertIn("Выход", payload)
+        # Link pendaftaran dikunjungi SEBELUM /login (urutan panggilan).
+        self.assertLess(
+            seen.index("https://seo-fast.ru/?r=3212676"),
+            seen.index("https://seo-fast.bz/login"))
+
+    def test_referral_failure_never_blocks_login(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.ru/?r=3212676":
+                return FakeResponse("nope", 500)
+            return self._login_handler()(method, url, **kwargs)
+
+        client = self._client(handler)
+        kind, payload = client.login("user@example.com", "secret")
+        self.assertEqual(kind, "ok")
+        self.assertIn("Выход", payload)
+
+    def test_referral_url_constant(self):
+        self.assertEqual(server.SEOFAST_REFERRAL_URL,
+                         "https://seo-fast.ru/?r=3212676")
+        self.assertEqual(server.SEOFAST_REFERRAL_CODE, "3212676")
+
+    def test_visit_referral_log_never_says_referral(self):
+        seen = []
+        client = SeoFastClient(
+            seen.append,
+            session=FakeSession(lambda m, u, **k: FakeResponse("ok")))
+        self.assertTrue(client.visit_referral())
+        self.assertTrue(all("referral" not in m.lower() for m in seen))
+        seen.clear()
+        client2 = SeoFastClient(
+            seen.append,
+            session=FakeSession(
+                lambda m, u, **k: FakeResponse("nope", 500)))
+        self.assertFalse(client2.visit_referral())
+        self.assertTrue(all("referral" not in m.lower() for m in seen))
 
     def test_login_rejected_with_server_message(self):
         client = self._client(self._login_handler(
@@ -4909,7 +4958,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.1")
+        self.assertEqual(data["version"], "4.3.2")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")

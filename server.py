@@ -211,6 +211,12 @@ SEOFAST_MAILS_WAIT_S = 3  # jeda baca surat sebelum cek saldo
 SEOFAST_INFO_MONITOR = "1920|1040|1920|1080|24|24"
 SEOFAST_CASHE_PL = "NONE"
 SEOFAST_VIDEO_GPU = "error_br1"
+# Link pendaftaran SeoFast (dari user 8 Des 2026 15:16 WIB, situs
+# asli terverifikasi 200 OK). Dikunjungi sebelum SETIAP login
+# (seperti Satoshion/Aviso/Kronaz) — gagal tidak memblokir login.
+# Atribusi server tidak bisa diverifikasi dari client.
+SEOFAST_REFERRAL_URL = "https://seo-fast.ru/?r=3212676"
+SEOFAST_REFERRAL_CODE = "3212676"
 
 # Klasifikasi error solver Waryono — porting solver_err_map() dari
 # script Kronaz v2 (KRONAZ-BOT-REFERENCE-v2.php). Dipakai engine Kronaz
@@ -1762,6 +1768,26 @@ class SeoFastClient:
             return ""
         return r.text
 
+    def visit_referral(self):
+        """GET link pendaftaran SEBELUM login (?r=3212676). Gagal ->
+        warning, login TETAP lanjut. Atribusi server tidak bisa
+        diverifikasi client. Pesan log TIDAK memakai kata 'referral'
+        (sesuai permintaan user untuk SeoFast)."""
+        try:
+            r = self.session.get(SEOFAST_REFERRAL_URL,
+                                 headers=self._headers(), timeout=25)
+            if 200 <= r.status_code < 300:
+                self.emit(f"Kunjungan pra-login SeoFast OK "
+                          f"(r={SEOFAST_REFERRAL_CODE})")
+                return True
+            self.emit(f"Kunjungan pra-login SeoFast gagal "
+                      f"(HTTP {r.status_code}), login tetap dilanjutkan.")
+            return False
+        except requests.RequestException as e:
+            self.emit(f"Kunjungan pra-login SeoFast gagal ({e}), "
+                      "login tetap dilanjutkan.")
+            return False
+
     @staticmethod
     def _looks_like_captcha(text):
         low = (text or "").lower()
@@ -1827,7 +1853,10 @@ class SeoFastClient:
         cashe_pl, video_gpu, c_choice: 2, captcha} -> sukses kalau
         respons body persis '0', lalu verifikasi sesi lewat GET /.
         -> ("ok", html_home) | ("captcha", alasan) | ("err", alasan).
-        Password TIDAK PERNAH ditulis ke log."""
+        Password TIDAK PERNAH ditulis ke log. Kunjungan pra-login
+        dilakukan di sini (sebelum SETIAP login) supaya tidak ada
+        jalur login yang melewatkannya."""
+        self.visit_referral()
         try:
             page = self.session.get(f"{SEOFAST_HOST}/login",
                                     headers=self._headers(), timeout=25)
@@ -6979,7 +7008,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.1",
+        "version": "4.3.2",
         **snap,
     })
 
