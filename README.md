@@ -217,6 +217,116 @@ otomatis setelah deploy/reboot sampai user tekan Start.
   request login diterima situs). Klaim pertama dengan kredensial
   asli adalah bukti yang menentukan.
 
+## Engine Kronaz — bot #3 (Crane + Surfing + YouTube + Mining-Collect) — v4.2.0, 8 Des 2026
+
+Engine ketiga di service yang sama (thread latar independen dari
+Satoshion dan Aviso), untuk **kronaz.com** — situs PTC Rusia keluarga
+Aviso ("Новый Букс KRONAZ"). Dibangun dari dua sumber: script PHP CLI
+Termux `bot.php` v1 dan v2 (`KRONAZ-BOT-REFERENCE.php` /
+`KRONAZ-BOT-REFERENCE-v2.php` di repo APK) **plus** discovery langsung
+dari bundle JavaScript frontend kronaz.com (`*-ui.mjs`, `app.js`) —
+dan di mana keduanya bertentangan, **frontend yang dipakai**
+(contoh: script v2 melewati `/captcha/verify` dan mengirim
+`captchaToken` mentah; frontend membuktikan alurnya prepare →
+solve → **verify** → claim dengan captcha sebagai objek `{id}`).
+
+### Cara kerja per jenis tugas
+
+Urutan tiap siklus: **Bonus harian → Crane (kalau sudah waktunya) →
+Surfing → YouTube → Mining → tidur 30–60 detik.** Kegagalan satu
+jenis tidak menghentikan jenis lain dan tidak menambah
+`consecutive_fails` utama (hanya login + Crane yang menambahnya).
+
+| Jenis | Aturan |
+|---|---|
+| **Login** | POST `/api/auth/login` `{identifier, password}` (Referer `/login`) → user; cookies dipertahankan. Sesi diverifikasi lewat GET `/api/me` (saldo kopeck /100 = RUB, level). |
+| **Referral** | Kunjungi `https://kronaz.com/?ref=13859` sebelum SETIAP login (hardcode `13859`). Login **tidak pernah diblokir** kalau kunjungan referral gagal. Di UI **tidak ada tulisan "referral"** (permintaan user) — kunjungan tetap jalan di belakang layar. Atribusi server tidak bisa diverifikasi dari client. |
+| **Bonus harian** | POST `/api/experience/daily` 1x/hari (dari script). |
+| **Crane** | GET `/api/crane` → tunggu cooldown (`last.next_at - now`) → POST `/api/crane/prepare {requestId}` → kalau challenge `required: true` dan tipe `turnstile`, solve via **Waryono** (`WARYONO_API_KEY`, `action:"crane_claim"`, `cData: nonce`, deadline 300 detik, poll tiap 3 detik, token valid ≥100 karakter) → POST `/api/crane/captcha/verify {requestId, captcha: {id, token}}` → POST `/api/crane/claim {requestId, captcha: {id}}` (objek, bukan token mentah). Kalau verify 404 (endpoint tidak ada) → fallback `captchaToken` gaya script v2. Kalau challenge `pictures`/`math`/`combined` → **BLOCKED dengan alasan spesifik, jangan ditebak** (solver Turnstile tidak bisa). Kalau `prepare` tidak required → claim langsung. Kalau Crane belum aktif (`access.required > access.completed` — "Активация крана", butuh selesaikan N tugas dulu) → status `locked`, jangan spam claim. → tunggu sampai `flight.land` → POST `/api/crane/finish {claimId}` (coba sampai 4x; "ещё продолжается"/"Падение" = masih jatuh) → verifikasi via GET `/api/crane` (klaim terakhir id == claimId DAN reward > 0) + **delta saldo ≥ reward**. Cooldown sesudah ronde = cooldown crane + acak 13–18 detik. Tidak ada batas klaim (loop selamanya). Keep-alive ringan GET `/api/me` tiap 90 detik saat menunggu lama. |
+| **Surfing** | GET `/api/surfing/` (daftar kampanye) → POST `/api/surfing/start {id}` → `{id, left, openUrl}` → **GET openUrl** (server bisa menolak kalau URL tidak pernah dimuat) → heartbeat POST `/api/surfing/pulse {id, windowOpen, visibleAway}` **tiap 2 detik** sampai timer habis (state != `active` = view batal → POST `/api/surfing/cancel`, tanpa claim) → POST `/api/surfing/claim {id}` → `{reward}` → verifikasi via delta saldo. Tanpa captcha. |
+| **YouTube** | GET `/api/youtube/` → POST `/api/youtube/start {id}` → `{id, left, openUrl}` → GET openUrl → tunggu timer. **TIDAK ADA endpoint klaim** di frontend (jangan karang `/youtube/claim`) — server kemungkinan mengkredit otomatis setelah timer. Verifikasi hanya via delta saldo; kalau tidak ada kredit → **belum terverifikasi, bukan sukses**. Tanpa captcha; frontend tidak me-embed player YouTube (video dibuka di popup). |
+| **Mining — Collect saja** | GET `/api/mining` tiap 30 menit → `{machines[], round, balances, room, config, enabled, preview}`. Collect hanya mesin **TERPASANG** (`x !== null`) dengan blok ≥ **0,01** (blok = min(capacity, chargeUnits + elapsedJam × power); elapsedJam = (nowServer − data.now)/3600000): POST `/api/mining/action {"action":"collect","id":<machineId>,"requestId":"<uuid-v4>"}` → respons = state mining lengkap yang baru. Verifikasi dari respons: chargeUnits mesin kembali ≈ 0 **DAN** `round.collected` bertambah. **Collect TIDAK langsung menambah saldo RUB** — collect hanya memindahkan blok ke hitungan ronde; RUB masuk OTOMATIS saat settlement ronde (00:00 dan 12:00 MSK) berdasarkan share = blok user / total blok. Yang dilaporkan: blok terkumpul + share % + estimasi RUB ronde berjalan (`round.estimate`) + waktu settlement berikutnya (`round.ends`). **Jangan pernah** laporkan "RUB didapat" per collect. Interval harus < ~3 jam (`config.storageHours` = 3 jam; kalau penuh, akumulasi BERHENTI dan produksi terbuang). Tanpa captcha, tanpa prepare, tanpa timer, tanpa cooldown collect. **Aksi lain (buy/place/store/upgrade/expand/decor) TIDAK diimplementasikan** — beli miner = transaksi, butuh persetujuan user per aksi. Syarat awal: minimal SATU mesin terpasang; room awal + satu mesin gratis tapi harus dipasang di sel sekali secara manual — kalau tidak ada mesin terpasang, engine melapor jelas "tidak ada mesin terpasang — pasang mesin gratis/beli di situs dulu", bukan spam collect kosong. `enabled === false` → "mining ditutup sementara"; `preview === true` (mode tes, bukan rubel asli) → engine **MENOLAK** jalan. Respons 428 = email belum dikonfirmasi → dilaporkan sebagai alasan spesifik itu. |
+| **Mining — Claim langsung** | Setelah ronde berakhir (`round.ends` lewat), cek `history[]`: kalau ada entri `claimed === null` (reward tertahan belum dikreditkan), panggil **SATU KALI** POST `/api/mining/action {"action":"claim","requestId":"<uuid-v4>"}` (tanpa id ronde — persis frontend) dan verifikasi via **delta saldo** (GET `/api/me` sebelum vs sesudah). Kalau delta naik sebesar amount → claim **TERBUKTI** bekerja, dilaporkan "klaim langsung ke saldo". Kalau claim tidak berpengaruh / error / tidak ada entri tertahan → dilaporkan jujur bahwa settlement otomatis 12 jam adalah timing situs dan tidak bisa dipaksa; engine tetap mengandalkan settlement otomatis. **Jangan laporkan "RUB didapat" dari claim tanpa bukti delta saldo.** (Efek claim belum terbukti sampai ada reward tertahan sungguhan yang diklaim dan delta-nya terverifikasi.) |
+| **Captcha (Turnstile)** | Solve via **Waryono** (`WARYONO_API_KEY`) memakai `SOLVER_LOCK` bersama — solve tidak pernah bersamaan dengan Aviso. Error solver diklasifikasi: **fatal** (key tidak diisi/tidak valid, saldo tidak cukup, method tidak dikenali) → engine berhenti dengan pesan; **rate limit/cooldown/slot penuh** → tunggu 60 detik lalu retry; unsolvable/timeout → retry (maks 3x). Kalau `WARYONO_API_KEY` kosong dan prepare required → engine **pause di state menunggu** dengan alasan jelas "WARYONO_API_KEY belum diisi" (bukan BLOCKED terminal, bukan retry tanpa henti, bukan tebak). **Jangan pakai `SOLVER_API_KEY` Skipcha untuk Waryono.** Token divalidasi seperti script v2 (strip `OK|`, panjang ≥100, charset `[A-Za-z0-9._~+/=-]+`, tidak diawali `ERROR|CAPCHA|WRONG|OK|INTERNAL`). |
+| **2FA / PIN** | Seperti Aviso v4.1: tantangan login PIN/2FA → engine masuk state **`waiting_for_pin`** (BUKAN blocked terminal): engine **berhenti mencoba login** sampai user mengirim kode lewat formulir di `/status` atau `POST /kronaz/control {"action": "pin", "code": "..."}`. Kode salah → tetap menunggu + pesan error, tanpa retry otomatis. PIN **TIDAK PERNAH** ditulis ke log/JSON. |
+| **Verifikasi reward (RUB, desimal)** | Saldo dari GET `/api/me` (kopeck /100), sebelum vs sesudah tiap task. VERIFIED hanya kalau delta saldo ≥ reward (epsilon kecil); reward 0 bukan pemasukan; saldo tidak terbaca → UNVERIFIED. Reward Crane mikro-RUB (/1.000.000). |
+| **Tidak dikenali = tidak ada POST** | Halaman/payload tidak dikenali → task BLOCKED dengan alasan spesifik. Endpoint tidak ditebak. |
+
+### Yang TIDAK didukung (jujur, tampil di JSON + /status)
+
+| Jenis | Alasan |
+|---|---|
+| **Letters** | GET `/api/letters/`; POST `/api/letters/read {id}` → `{id, choices[], url, ...}`; POST `/api/letters/answer {token, choice}` — harus **BACA isi surat lalu jawab soal pilihan ganda dengan benar** (jawaban salah = error, harus ulang); tidak ada endpoint klaim (kemungkinan kredit otomatis setelah timer). Otomasi butuh pemahaman bacaan (non-deterministik) → tidak diimplementasikan sebagai klaim otomatis. |
+| **Tasks / Jobs** | GET `/api/jobs/list`, `/api/jobs/detail?id=`, POST `/api/jobs/start {id, requestId}` (buka situs advertiser), POST `/api/jobs/upload {id, image}` (bukti screenshot maks 3×3MB), keputusan approve/reject oleh advertiser (review manusia). Tiap tugas = kerja manual berbeda di situs pihak ketiga + laporan + screenshot + review manusia → **tidak ada jalan HTTP deterministik**. |
+| **Tap** | Tidak ada endpoint Tap (nol referensi "tap" di semua JS/HTML; `/tap` → 404). Kartu "Tap" memakai gambar crane — **Tap = game Crane**. Jangan buat endpoint Tap. |
+
+### Start / Stop ("mode aman")
+
+- **Default STOPPED.** Env `KRONAZ_ENABLED=0` (default): setelah deploy
+  atau reboot, engine Kronaz tidak jalan sampai ditekan Start.
+  `KRONAZ_ENABLED=1` = auto-start (tidak disarankan kalau belum yakin
+  kredensial benar).
+- **Start:** `POST /kronaz/control` JSON `{"action": "start"}` atau
+  tombol **START KRONAZ** di `/status`. Kalau kredensial kosong, dibalas
+  400 dengan pesan jelas (bukan crash).
+- **Stop:** `POST /kronaz/control` JSON `{"action": "stop"}` atau tombol
+  **STOP KRONAZ** di `/status`. Task yang sedang jalan diselesaikan
+  dulu sampai titik cek berikutnya; thread keluar sendiri.
+- **Proteksi token:** kalau `STATUS_TOKEN` di-set, `/kronaz/control`
+  butuh header `X-Status-Token` atau `?token=` yang sama (salah/tanpa
+  token → 401). Kalau `STATUS_TOKEN` kosong, endpoint terbuka seperti
+  `/` dan `/status` saat ini.
+- **Form POST** (tombol di `/status`) me-redirect kembali ke `/status`
+  (token query dipertahankan kalau halaman dibuka dengan `?token=`).
+- **Satoshion dan Aviso tidak disentuh:** engine lain jalan terus
+  seperti biasa selama Kronaz di-start/stop; satu-satunya yang dibagi
+  adalah lock solver (solve captcha antre satu per satu).
+
+### Yang tampil di status
+
+- `GET /` JSON tambah field **`"kronaz"`**: `{enabled, running, status,
+  configured, username (disamarkan), balance_rub, total_verified_claims,
+  total_verified_rub, verified_last_24h_rub, total_failed,
+  consecutive_fails, backoff_cycle, backoff_until, last_claim,
+  recent_log, health, issues, tasks, blocked_reason, pin_error,
+  waiting_reason, blocked_task, mining_info, unsupported}`.
+  `tasks` berisi per jenis (`bonus`, `crane`, `surfing`, `youtube`,
+  `mining`, `mining_claim`) dengan status + klaim terverifikasi per
+  jenis; `unsupported` berisi `{letters, jobs, tap}` dengan alasan.
+  `status` bisa `"waiting_for_pin"` (butuh kode PIN) atau
+  `"waiting"` (mis. menunggu `WARYONO_API_KEY`).
+- Field **`health`** top-level mempertimbangkan **ketiga** engine:
+  `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
+  Kronaz. `version` sekarang `"4.2.0"`.
+- Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
+  klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
+  Letters/Jobs/Tap, info Mining (blok, share %, estimasi RUB, waktu
+  settlement), log Kronaz, tombol Start/Stop + formulir PIN saat
+  menunggu) dan banner **ADA MASALAH** ikut menampilkan masalah Kronaz.
+
+### Batas jujur (baca sebelum pakai)
+
+- **Solve captcha + "nonton" palsu + fingerprint = pelanggaran ToS
+  kronaz.com.** Akun bisa di-ban dan saldo hilang. Ini risiko yang
+  sama seperti script Termux aslinya — server tidak mengubahnya.
+- **Bayaran per task pecahan rubel** (Crane mikro-RUB, Surfing/
+  YouTube pecahan rubel). Jangan harap cuan besar dari sini.
+- **Referral hanya berlaku untuk akun baru** yang daftar lewat link
+  `?ref=13859`; akun lama tidak bisa diubah jadi referral. Di UI
+  tidak ada tulisan "referral".
+- **Endpoint dipetik dari script + bundle JS frontend**, bukan dari
+  dokumentasi resmi kronaz.com. Kalau situs mengubah struktur/
+  endpoint, task jadi BLOCKED (bukan ditebak) sampai kode disesuaikan
+  dengan bentuk baru yang teramati.
+- **Klaim sungguhan Kronaz belum pernah jalan dari server ini.**
+  Yang terverifikasi: test mock 69 test Kronaz + live run lokal
+  dengan kredensial dummy. Klaim pertama dengan kredensial asli
+  adalah bukti yang menentukan — terutama Crane (alur verify vs
+  captchaToken), kredit otomatis YouTube, dan efek claim Mining.
+- **Mining Collect tidak menambah RUB langsung** — RUB masuk saat
+  settlement ronde (00:00/12:00 MSK). Jangan salah baca angka blok
+  sebagai RUB.
+
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
 `GET /` dan `GET /status` dipakai widget APK untuk menampilkan data
@@ -224,8 +334,8 @@ server. Supaya tidak semua orang bisa membaca status bot kamu, isi
 env var `STATUS_TOKEN` dengan token bebas (mis. string acak panjang)
 di dashboard hosting — **token ini BUKAN API key solver, jangan
 samakan; dan jangan tulis di repo/chat.** Token yang sama juga
-melindungi `POST /aviso/control` (start/stop engine Aviso) kalau
-di-set.
+melindungi `POST /aviso/control` (start/stop engine Aviso) dan
+`POST /kronaz/control` (start/stop engine Kronaz) kalau di-set.
 
 - Kalau `STATUS_TOKEN` **kosong** (default): endpoint tetap publik
   seperti sekarang (backward compatible).
@@ -336,7 +446,7 @@ Render, buka service → **Environment** → isi:
 | `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
 | `AVISO_USERNAME` | Username login aviso.bz (untuk engine Aviso v4.0; kosong = Aviso mati) | `<username-aviso-kamu>` |
 | `AVISO_PASSWORD` | Password login aviso.bz (jangan tulis di repo/chat) | `<password-aviso-kamu>` |
-| `WARYONO_API_KEY` | API key Waryono untuk captcha Aviso (opsional; kosong = task kena captcha di-skip) | `<api-key-waryono-kamu>` |
+| `WARYONO_API_KEY` | API key Waryono untuk captcha Aviso + Kronaz (opsional; kosong = task kena captcha di-skip / engine pause menunggu) | `<api-key-waryono-kamu>` |
 | `AVISO_ENABLED` | `0` = Aviso STOPPED setelah deploy (default, mode aman), `1` = auto-start | `0` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
@@ -462,7 +572,7 @@ Railway, buka service → **Variables** → isi (sama seperti Render):
 | `STATUS_TOKEN` | Token pelindung endpoint `/` dan `/status` (kosong = publik) | `<token-acak-panjang>` |
 | `AVISO_USERNAME` | Username login aviso.bz (untuk engine Aviso v4.0; kosong = Aviso mati) | `<username-aviso-kamu>` |
 | `AVISO_PASSWORD` | Password login aviso.bz (jangan tulis di repo/chat) | `<password-aviso-kamu>` |
-| `WARYONO_API_KEY` | API key Waryono untuk captcha Aviso (opsional; kosong = task kena captcha di-skip) | `<api-key-waryono-kamu>` |
+| `WARYONO_API_KEY` | API key Waryono untuk captcha Aviso + Kronaz (opsional; kosong = task kena captcha di-skip / engine pause menunggu) | `<api-key-waryono-kamu>` |
 | `AVISO_ENABLED` | `0` = Aviso STOPPED setelah deploy (default, mode aman), `1` = auto-start | `0` |
 
 > **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
@@ -544,14 +654,19 @@ lanjut klaim dengan jeda kecil.
 | `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
 | `EXTRA_TASKS` | Tidak | `1` | `1` = Wheel/Hack/Faucet/Check-in/Mining nyala, `0` = mati. |
 | `MINING_COLLECT_INTERVAL_HOURS` | Tidak | `6` | Interval minimum antar Collect Mining (jam, minimal 1). |
-| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. Juga melindungi `POST /aviso/control`. |
+| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. Juga melindungi `POST /aviso/control` dan `POST /kronaz/control`. |
 | `AVISO_USERNAME` | Tidak* | (kosong) | Username login aviso.bz. *Wajib kalau mau pakai engine Aviso. |
 | `AVISO_PASSWORD` | Tidak* | (kosong) | Password login aviso.bz. *Wajib kalau mau pakai engine Aviso. Tidak pernah ditulis ke log. |
-| `WARYONO_API_KEY` | Tidak | (kosong) | API key Waryono untuk captcha Aviso (hCaptcha/Turnstile). Kosong = task yang kena captcha di-skip. BUKAN `SOLVER_API_KEY` (itu tetap untuk Satoshion/Skipcha). |
+| `WARYONO_API_KEY` | Tidak | (kosong) | API key Waryono untuk captcha Aviso + Kronaz (hCaptcha/Turnstile). Kosong = task yang kena captcha di-skip / engine pause menunggu. BUKAN `SOLVER_API_KEY` (itu tetap untuk Satoshion/Skipcha). |
 | `AVISO_ENABLED` | Tidak | `0` | `0` = engine Aviso STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
+| `KRONAZ_EMAIL` | Tidak* | (kosong) | Email login kronaz.com. *Wajib kalau mau pakai engine Kronaz. |
+| `KRONAZ_PASSWORD` | Tidak* | (kosong) | Password login kronaz.com. *Wajib kalau mau pakai engine Kronaz. Tidak pernah ditulis ke log. |
+| `KRONAZ_ENABLED` | Tidak | `0` | `0` = engine Kronaz STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
-## Kesehatan server (v4.0, 8 Des 2026)
+> Belum punya `WARYONO_API_KEY`? Ketik `/dailycheckin` di bot [@ski_control_api_Bot](https://t.me/ski_control_api_Bot?start=_tgr_jb1rkpIzZmY1) untuk token gratis.
+
+## Kesehatan server (v4.2.0, 8 Des 2026)
 
 Supaya error langsung ketahuan tanpa membaca log panjang:
 
@@ -559,10 +674,11 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   task yang blocked/failed, `"degraded"` kalau ada) dan **`issues`**:
   list `{task, outcome, detail, time}` untuk setiap extra task yang
   outcome-nya `blocked` atau `failed` (kosong kalau tidak ada).
-  Sejak v4.0, `health`/`issues` mempertimbangkan **kedua engine**
-  (Satoshion + Aviso) dan ada field **`"aviso"`** dengan snapshot
-  engine Aviso (lihat bagian Engine Aviso). Field lama tidak berubah;
-  `version` sekarang `"4.0.0"`.
+  Sejak v4.0, `health`/`issues` mempertimbangkan **ketiga engine**
+  (Satoshion + Aviso + Kronaz, sejak v4.2) dan ada field
+  **`"aviso"`** dan **`"kronaz"`** dengan snapshot masing-masing
+  engine (lihat bagian Engine Aviso / Engine Kronaz). Field lama
+  tidak berubah; `version` sekarang `"4.2.0"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau
@@ -582,13 +698,13 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
 - Multi-bot paralel (bot kedua) — sesuai keputusan 8 Des 2026: bot jalan
   bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
   (langkah berat antre satu per satu). **Sisi server selesai di v4.0
-  (engine Aviso).** Sisi APK (Aviso sebagai bot #2, v2.1.0) masih
-  dibangun terpisah; bot ketiga dan seterusnya menunggu script dari
-  user.
+  (engine Aviso) dan v4.2.0 (engine Kronaz, bot #3).** Sisi APK (Aviso
+  sebagai bot #2, v2.1.0) masih dibangun terpisah; bot keempat dan
+  seterusnya menunggu script dari user.
 
 ## Lisensi / tanggung jawab
 
 Pakai dengan risiko sendiri. Bot ini berinteraksi dengan situs pihak
-ketiga (satoshion.top, api.skipcha.online, api.waryono.my.id) dan
-kepatuhan terhadap aturan situs-situs itu adalah tanggung jawab pemilik
-akun.
+ketiga (satoshion.top, api.skipcha.online, api.waryono.my.id,
+aviso.bz, kronaz.com) dan kepatuhan terhadap aturan situs-situs itu
+adalah tanggung jawab pemilik akun.

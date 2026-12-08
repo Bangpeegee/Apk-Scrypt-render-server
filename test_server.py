@@ -253,6 +253,34 @@ class TestWaryonoSolver(unittest.TestCase):
         self.assertEqual(seen["json"]["domain"], "https://satoshion.top")
         self.assertEqual(seen["json"]["sitekey"], server.SATOSHION_SITEKEY)
 
+    def test_solve_generic_with_action_and_cdata(self):
+        """Kronaz: solve_generic(action='crane_claim', cdata=nonce)
+        mengirim field action + cData ke in.php (script v2). Tanpa
+        action/cdata (Aviso) payload tetap seperti dulu."""
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            if "in.php" in url:
+                seen["json"] = kwargs.get("json")
+                return FakeResponse('{"status": 1, "request": "req-k"}')
+            return FakeResponse(json.dumps(
+                {"status": 1, "request": "t" * 150}))
+        s = WaryonoSolver("key-dummy", FakeSession(handler),
+                          poll_interval=0.01, timeout=5)
+        token = s.solve_generic("turnstile", "0x4AAAAAAA", "kronaz.com",
+                                lambda m: None, action="crane_claim",
+                                cdata="nonce-9")
+        self.assertEqual(token, "t" * 150)
+        self.assertEqual(seen["json"]["action"], "crane_claim")
+        self.assertEqual(seen["json"]["cData"], "nonce-9")
+        self.assertEqual(seen["json"]["domain"], "kronaz.com")
+        # Tanpa action/cdata: field tidak dikirim (Aviso).
+        seen.clear()
+        s.solve_generic("turnstile", "sitekey-x", "aviso.bz",
+                        lambda m: None)
+        self.assertNotIn("action", seen["json"])
+        self.assertNotIn("cData", seen["json"])
+
     def test_balance_string_decimal(self):
         def handler(method, url, **kwargs):
             return FakeResponse('{"status": 1, "balance": "9554.1"}')
@@ -449,12 +477,12 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
-    def test_health_json_version_4_1(self):
+    def test_health_json_version_4_2(self):
         client = server.app.test_client()
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.1.0")
+        self.assertEqual(data["version"], "4.2.0")
 
 
 class TestHealth(unittest.TestCase):
@@ -1903,7 +1931,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.1.0")
+        self.assertEqual(data["version"], "4.2.0")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -2161,6 +2189,1471 @@ class TestAvisoPin(unittest.TestCase):
         data = client.get("/").get_json()
         self.assertEqual(data["health"], "degraded")
         self.assertEqual(data["aviso"]["status"], "waiting_for_pin")
+
+
+# ---------------------------------------------------------------------------
+# Kronaz (v4.2) — engine ketiga (kronaz.com, Crane + bonus harian, RUB)
+# ---------------------------------------------------------------------------
+
+KRONAZ_USER = {"id": 7, "login": "kronazuser", "balance": 12345,
+               "experience": {"level": 3}}
+
+
+def _kronaz_crane_state(now_ms, next_at_ms, last_id=101, reward=2500,
+                        rescued=1, land_ms=None, access_completed=3,
+                        access_required=3):
+    return {
+        "last": {"id": last_id, "reward": reward, "rescued": rescued,
+                 "next_at": next_at_ms,
+                 "flight": json.dumps(
+                     {"land": now_ms if land_ms is None else land_ms})},
+        "now": now_ms, "level": 3, "levelBonuses": [0, 5, 10],
+        "access": {"required": access_required,
+                   "completed": access_completed},
+    }
+
+
+class TestKronazParsers(unittest.TestCase):
+    def test_balance_kopeck_to_rub(self):
+        self.assertEqual(
+            server.KronazClient.balance_rub({"balance": 12345}), 123.45)
+        self.assertEqual(
+            server.KronazClient.balance_rub({"balance": "12345"}), 123.45)
+        self.assertIsNone(server.KronazClient.balance_rub({}))
+        self.assertIsNone(server.KronazClient.balance_rub(None))
+
+    def test_micro_to_rub_decimal(self):
+        # Reward Crane mikro-RUB: desimal jangan pernah di-cast int.
+        self.assertEqual(server.KronazClient.micro_to_rub(2500), 0.0025)
+        self.assertEqual(server.KronazClient.micro_to_rub("1000000"), 1.0)
+        self.assertEqual(server.KronazClient.micro_to_rub(70), 0.00007)
+        self.assertIsNone(server.KronazClient.micro_to_rub(None))
+
+    def test_cooldown_s(self):
+        now_ms = int(time.time() * 1000)
+        state = _kronaz_crane_state(now_ms, now_ms + 45000)
+        self.assertEqual(server.KronazClient.cooldown_s(state), 45.0)
+        state2 = _kronaz_crane_state(now_ms, now_ms - 60000)
+        self.assertEqual(server.KronazClient.cooldown_s(state2), 0.0)
+        self.assertEqual(server.KronazClient.cooldown_s({}), 0.0)
+
+    def test_claimed_state_flight_string(self):
+        now_ms = int(time.time() * 1000)
+        state = _kronaz_crane_state(now_ms, now_ms + 120000, last_id=55)
+        st = server.KronazClient.claimed_state(state, 55)
+        self.assertIsNotNone(st)
+        self.assertEqual(st["reward_rub"], 0.0025)
+        self.assertEqual(st["rescued"], 1)
+        self.assertEqual(st["land"], now_ms)
+        self.assertEqual(st["now"], now_ms)
+
+    def test_claimed_state_flight_dict(self):
+        now_ms = int(time.time() * 1000)
+        state = _kronaz_crane_state(now_ms, now_ms + 120000, last_id=55)
+        state["last"]["flight"] = {"land": now_ms}
+        st = server.KronazClient.claimed_state(state, 55)
+        self.assertEqual(st["land"], now_ms)
+
+    def test_claimed_state_wrong_id_none(self):
+        now_ms = int(time.time() * 1000)
+        state = _kronaz_crane_state(now_ms, now_ms + 120000, last_id=55)
+        self.assertIsNone(server.KronazClient.claimed_state(state, 99))
+        self.assertIsNone(server.KronazClient.claimed_state({}, 55))
+
+    def test_fall_wait_s(self):
+        now_ms = int(time.time() * 1000)
+        claim = {"flight": json.dumps({"land": now_ms + 3000})}
+        self.assertAlmostEqual(
+            server.KronazClient.fall_wait_s(claim, now_ms), 3.0, places=1)
+        self.assertEqual(server.KronazClient.fall_wait_s({}), 2.0)
+        # Land jauh di masa depan -> dibatasi 300 detik (pengaman).
+        claim_far = {"flight": json.dumps({"land": now_ms + 3600_000})}
+        self.assertEqual(
+            server.KronazClient.fall_wait_s(claim_far, now_ms), 300.0)
+
+    def test_level_bonus_pct(self):
+        now_ms = int(time.time() * 1000)
+        state = _kronaz_crane_state(now_ms, now_ms)
+        self.assertEqual(server.KronazClient.level_bonus_pct(state), 10)
+        state["level"] = 99
+        self.assertEqual(server.KronazClient.level_bonus_pct(state), 0)
+        self.assertEqual(server.KronazClient.level_bonus_pct({}), 0)
+
+    def test_is_session_dead(self):
+        self.assertTrue(server.KronazClient.is_session_dead({"_code": 401}))
+        self.assertTrue(server.KronazClient.is_session_dead(
+            {"error": "Unauthorized"}))
+        self.assertTrue(server.KronazClient.is_session_dead(
+            {"error": "session expired"}))
+        self.assertFalse(server.KronazClient.is_session_dead(
+            {"error": "busy"}))
+        self.assertFalse(server.KronazClient.is_session_dead({"ok": True}))
+
+    def test_challenge_detectors(self):
+        self.assertTrue(server.KronazClient._looks_like_captcha(
+            "captcha required"))
+        self.assertTrue(server.KronazClient._looks_like_captcha(
+            "пройдите капчу"))
+        self.assertFalse(server.KronazClient._looks_like_captcha(
+            "busy, try later"))
+        self.assertTrue(server.KronazClient._looks_like_pin(
+            "2fa required"))
+        self.assertTrue(server.KronazClient._looks_like_pin(
+            "введите код подтверждения"))
+        self.assertFalse(server.KronazClient._looks_like_pin(
+            "wrong password"))
+
+
+class TestKronazClient(unittest.TestCase):
+    def _client(self, handler):
+        return server.KronazClient(lambda m: None,
+                                   session=FakeSession(handler))
+
+    def test_login_ok_and_referral_visited(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("ref ok")
+            if url == "https://kronaz.com/api/me":
+                return FakeResponse(json.dumps({"user": KRONAZ_USER}))
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, user = client.ensure_login("kronaz@example.com", "pw")
+        self.assertEqual(kind, "ok")
+        self.assertEqual(user["login"], "kronazuser")
+        # ensure_login memakai sesi hidup -> TIDAK POST /api/auth/login.
+        posts = [c for c in client.session.calls if c[0] == "POST"]
+        self.assertEqual(posts, [])
+
+    def test_login_via_auth_endpoint_and_referral_first(self):
+        seen = []
+
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("ref ok")
+            if url == "https://kronaz.com/api/me":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            if url == "https://kronaz.com/api/auth/login":
+                data = kwargs.get("json") or {}
+                self.assertEqual(data.get("identifier"),
+                                 "kronaz@example.com")
+                return FakeResponse(json.dumps({"user": KRONAZ_USER}))
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, user = client.ensure_login("kronaz@example.com", "pw")
+        self.assertEqual(kind, "ok")
+        # Referral dikunjungi SEBELUM login (urutan panggilan).
+        self.assertLess(seen.index("https://kronaz.com/?ref=13859"),
+                        seen.index("https://kronaz.com/api/auth/login"))
+
+    def test_login_failed_message(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("ref ok")
+            if url == "https://kronaz.com/api/me":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            if url == "https://kronaz.com/api/auth/login":
+                return FakeResponse(
+                    json.dumps({"error": "Неверные данные"}))
+            return FakeResponse("not found", 404)
+
+        kind, msg = self._client(handler).login("kronaz@example.com", "x")
+        self.assertEqual(kind, "err")
+        self.assertIn("Неверные данные", msg)
+
+    def test_login_pin_detected(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("ref ok")
+            if url == "https://kronaz.com/api/me":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            if url == "https://kronaz.com/api/auth/login":
+                return FakeResponse(json.dumps({"error": "2fa required"}))
+            return FakeResponse("not found", 404)
+
+        kind, payload = self._client(handler).login("k@example.com", "x")
+        self.assertEqual(kind, "pin")
+        self.assertIsNone(payload)
+
+    def test_login_captcha_detected(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("ref ok")
+            if url == "https://kronaz.com/api/me":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            if url == "https://kronaz.com/api/auth/login":
+                return FakeResponse(
+                    json.dumps({"error": "captcha required"}))
+            return FakeResponse("not found", 404)
+
+        kind, msg = self._client(handler).login("k@example.com", "x")
+        self.assertEqual(kind, "captcha")
+        self.assertIn("captcha", msg.lower())
+
+    def test_referral_failure_never_blocks_login(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("nope", 500)
+            if url == "https://kronaz.com/api/me":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            if url == "https://kronaz.com/api/auth/login":
+                return FakeResponse(json.dumps({"user": KRONAZ_USER}))
+            return FakeResponse("not found", 404)
+
+        kind, _ = self._client(handler).login("k@example.com", "pw")
+        self.assertEqual(kind, "ok")
+
+    def test_daily_bonus_ok_and_relog(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/experience/daily":
+                return FakeResponse(json.dumps({"ok": True}))
+            return FakeResponse("not found", 404)
+
+        kind, detail = self._client(handler).daily_bonus()
+        self.assertEqual(kind, "ok")
+        self.assertIn("diklaim", detail)
+
+        def handler401(method, url, **kwargs):
+            if url == "https://kronaz.com/api/experience/daily":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            return FakeResponse("not found", 404)
+
+        kind2, _ = self._client(handler401).daily_bonus()
+        self.assertEqual(kind2, "relog")
+
+
+class TestKronazCrane(unittest.TestCase):
+    """Satu ronde Crane penuh (mock Kronaz): claim -> tunggu jatuh ->
+    finish -> verifikasi delta saldo."""
+
+    def _engine(self, handler):
+        eng = server.KronazEngine()
+        eng.client = server.KronazClient(lambda m: None,
+                                         session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        # Keep-alive ikut di-mock: kalau tidak, _sleep_with_keepalive
+        # busy-loop memanggil me() ribuan kali (sleep mock instan,
+        # waktu tidak maju) dan merusak urutan bacaan saldo fixture.
+        eng._sleep_with_keepalive = lambda s: True
+        return eng
+
+    def _flow_handler(self, balance_after=10250, finish_texts=("OK",),
+                      claim_error=False, prepare=None):
+        now_ms = int(time.time() * 1000)
+        state = {"me_calls": 0, "finish_calls": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                state["me_calls"] += 1
+                bal = 10000 if state["me_calls"] == 1 else balance_after
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/crane":
+                if method == "GET":
+                    # GET pertama: state awal (tanpa cooldown);
+                    # GET berikut: hasil klaim (last.id == 55).
+                    state["crane_gets"] = state.get("crane_gets", 0) + 1
+                    if state["crane_gets"] == 1:
+                        return FakeResponse(json.dumps(
+                            _kronaz_crane_state(now_ms, now_ms - 60000)))
+                    return FakeResponse(json.dumps(
+                        _kronaz_crane_state(now_ms, now_ms + 120000,
+                                            last_id=55)))
+                return FakeResponse("not found", 404)
+            if url == "https://kronaz.com/api/crane/prepare":
+                # Default: tidak butuh captcha (claim langsung).
+                return FakeResponse(json.dumps(
+                    prepare if prepare is not None
+                    else {"required": False}))
+            if url == "https://kronaz.com/api/crane/captcha/verify":
+                return FakeResponse(json.dumps({"ok": True}))
+            if url == "https://kronaz.com/api/crane/claim":
+                if claim_error:
+                    return FakeResponse(
+                        json.dumps({"error": "busy"}))
+                state["claimed"] = True
+                return FakeResponse(json.dumps(
+                    {"claim": {"id": 55, "reward": 2500,
+                               "flight": json.dumps({"land": now_ms})},
+                     "now": now_ms}))
+            if url == "https://kronaz.com/api/crane/finish":
+                idx = min(state["finish_calls"], len(finish_texts) - 1)
+                state["finish_calls"] += 1
+                return FakeResponse(finish_texts[idx])
+            return FakeResponse("not found", 404)
+
+        return handler
+
+    def test_crane_verified(self):
+        eng = self._engine(self._flow_handler())
+        outcome, wait = eng.run_crane_once()
+        self.assertEqual(outcome, "ok")
+        # Jeda pasca-ronde = cooldown segar (120 dtk) + acak 13-18.
+        self.assertGreaterEqual(wait, 133)
+        self.assertLessEqual(wait, 138)
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.0025)
+        self.assertEqual(eng.balance, 102.5)
+        rec = eng.last_claim
+        self.assertEqual(rec["verification"], "VERIFIED")
+        self.assertEqual(rec["task"], "kronaz-crane")
+
+    def test_crane_finish_still_falling_retries(self):
+        eng = self._engine(self._flow_handler(
+            finish_texts=("ещё продолжается", "Падение", "OK")))
+        outcome, _ = eng.run_crane_once()
+        self.assertEqual(outcome, "ok")
+        finishes = [c for c in eng.client.session.calls
+                    if c[1].endswith("/api/crane/finish")]
+        self.assertEqual(len(finishes), 3)
+
+    def test_crane_unverified_when_delta_short(self):
+        # Saldo tidak naik walau klaim "selesai" -> UNVERIFIED, bukan
+        # pemasukan (aturan verifikasi yang sama seperti Aviso).
+        eng = self._engine(self._flow_handler(balance_after=10000))
+        outcome, _ = eng.run_crane_once()
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+
+    def test_crane_claim_fails_6x_no_finish(self):
+        eng = self._engine(self._flow_handler(claim_error=True))
+        outcome, wait = eng.run_crane_once()
+        # Claim gagal 6x -> ("wait", cooldown segar) seperti script
+        # (bukan "failed": ini jeda cooldown, bukan kegagalan hitung).
+        self.assertEqual(outcome, "wait")
+        self.assertGreaterEqual(wait, 20.0)
+        claims = [c for c in eng.client.session.calls
+                  if c[1].endswith("/api/crane/claim")]
+        self.assertEqual(len(claims), 6)
+        finishes = [c for c in eng.client.session.calls
+                    if c[1].endswith("/api/crane/finish")]
+        self.assertEqual(finishes, [])
+
+    def test_crane_relog_when_session_dead(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/crane":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        self.assertEqual(eng.run_crane_once(), ("relog", 0))
+
+    def test_crane_cooldown_waited_then_claims(self):
+        now_ms = int(time.time() * 1000)
+        sleeps = []
+        me_calls = {"n": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                me_calls["n"] += 1
+                bal = 10000 if me_calls["n"] == 1 else 10250
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/crane" and method == "GET":
+                return FakeResponse(json.dumps(
+                    _kronaz_crane_state(now_ms, now_ms + 45000,
+                                        last_id=55)))
+            if url == "https://kronaz.com/api/crane/claim":
+                return FakeResponse(json.dumps(
+                    {"claim": {"id": 55, "reward": 2500,
+                               "flight": json.dumps({"land": now_ms})},
+                     "now": now_ms}))
+            if url == "https://kronaz.com/api/crane/finish":
+                return FakeResponse("OK")
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        eng._sleep_interruptible = lambda s: sleeps.append(s) or True
+        # Cooldown + fall wait lewat _sleep_with_keepalive: mock
+        # pencatat (bukan True polos) supaya sleeps terisi.
+        eng._sleep_with_keepalive = lambda s: sleeps.append(s) or True
+        outcome, wait = eng.run_crane_once()
+        self.assertEqual(outcome, "ok")
+        # Jeda pasca-ronde = cooldown segar (45 dtk) + acak 13-18.
+        self.assertGreaterEqual(wait, 58)
+        self.assertLessEqual(wait, 63)
+        # Cooldown 45 detik benar-benar ditunggu (bukan dilewati).
+        self.assertTrue(any(s >= 45.0 for s in sleeps),
+                        f"cooldown tidak ditunggu: {sleeps}")
+
+
+class TestKronazCranePrepare(unittest.TestCase):
+    """v4.2 (alur frontend): prepare -> solve Turnstile -> verify ->
+    claim {captcha:{id}} -> finish -> verifikasi v2 (id + reward)."""
+
+    def _engine(self, handler):
+        eng = server.KronazEngine()
+        eng.client = server.KronazClient(lambda m: None,
+                                         session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        eng._sleep_with_keepalive = lambda s: True
+        return eng
+
+    def _base_handler(self, prepare, verify_status=200,
+                      verify_body=None, claim_captures=None):
+        """Fake Crane lengkap dengan prepare + verify. claim_captures
+        (list) menampung body JSON tiap POST claim untuk diperiksa."""
+        now_ms = int(time.time() * 1000)
+        state = {"me_calls": 0, "crane_gets": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                state["me_calls"] += 1
+                bal = 10000 if state["me_calls"] == 1 else 10250
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/crane" and method == "GET":
+                state["crane_gets"] += 1
+                if state["crane_gets"] == 1:
+                    return FakeResponse(json.dumps(
+                        _kronaz_crane_state(now_ms, now_ms - 60000)))
+                return FakeResponse(json.dumps(
+                    _kronaz_crane_state(now_ms, now_ms + 120000,
+                                        last_id=55)))
+            if url == "https://kronaz.com/api/crane/prepare":
+                return FakeResponse(json.dumps(prepare))
+            if url == "https://kronaz.com/api/crane/captcha/verify":
+                body = verify_body if verify_body is not None \
+                    else {"ok": True}
+                return FakeResponse(json.dumps(body), verify_status)
+            if url == "https://kronaz.com/api/crane/claim":
+                if claim_captures is not None:
+                    claim_captures.append(kwargs.get("json") or {})
+                return FakeResponse(json.dumps(
+                    {"claim": {"id": 55, "reward": 2500,
+                               "flight": json.dumps({"land": now_ms})},
+                     "now": now_ms}))
+            if url == "https://kronaz.com/api/crane/finish":
+                return FakeResponse("OK")
+            return FakeResponse("not found", 404)
+
+        return handler
+
+    def test_prepare_required_turnstile_solve_verify_claim(self):
+        """Prepare butuh Turnstile -> solve (mock) -> verify -> claim
+        dengan captcha OBJEK {id} (bukan token mentah) -> VERIFIED."""
+        token = "x" * 150  # token valid: >= 100 karakter
+        captures = []
+        prepare = {"required": True, "id": "chg-1", "type": "turnstile",
+                   "siteKey": "0x4AAAAAAA", "action": "crane_claim",
+                   "cData": "nonce-1", "nonce": "nonce-1"}
+        eng = self._engine(self._base_handler(
+            prepare, claim_captures=captures))
+        eng._solve_crane_turnstile = lambda *a: (token, None)
+        orig_key = server.Config.waryono_key
+        server.Config.waryono_key = "dummy-key"
+        try:
+            outcome, _ = eng.run_crane_once()
+        finally:
+            server.Config.waryono_key = orig_key
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(eng.total_verified_claims, 1)
+        # Claim dikirim dengan captcha objek {id} (alur frontend).
+        self.assertEqual(len(captures), 1)
+        self.assertEqual(captures[0].get("captcha"), {"id": "chg-1"})
+        self.assertNotIn("captchaToken", captures[0])
+        # Verify dipanggil sekali dengan token hasil solve.
+        verifies = [c for c in eng.client.session.calls
+                    if c[1].endswith("/api/crane/captcha/verify")]
+        self.assertEqual(len(verifies), 1)
+
+    def test_prepare_required_pictures_blocked_no_guess(self):
+        """Tantangan pictures -> blocked dengan alasan spesifik;
+        solver TIDAK dipanggil, TIDAK ada tebakan."""
+        prepare = {"required": True, "id": "chg-2", "type": "pictures",
+                   "prompt": "Pilih gambar", "images": []}
+        eng = self._engine(self._base_handler(prepare))
+        eng._solve_crane_turnstile = lambda *a: (_ for _ in ()).throw(
+            AssertionError("solver tidak boleh dipanggil"))
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "blocked")
+        self.assertIn("pictures", reason)
+        claims = [c for c in eng.client.session.calls
+                  if c[1].endswith("/api/crane/claim")]
+        self.assertEqual(claims, [])
+
+    def test_prepare_required_no_waryono_key_waits(self):
+        """Prepare butuh captcha tapi WARYONO_API_KEY kosong -> task
+        'waiting' + waiting_reason jelas; bukan blocked, bukan gagal
+        (tidak menambah consecutive_fails di run_loop — di sini cek
+        outcome + waiting_reason saja)."""
+        prepare = {"required": True, "id": "chg-3", "type": "turnstile",
+                   "siteKey": "0x4AAAAAAA", "action": "crane_claim",
+                   "cData": "nonce-3"}
+        eng = self._engine(self._base_handler(prepare))
+        orig_key = server.Config.waryono_key
+        server.Config.waryono_key = ""
+        try:
+            outcome, reason = eng.run_crane_once()
+        finally:
+            server.Config.waryono_key = orig_key
+        self.assertEqual(outcome, "waiting")
+        self.assertIn("WARYONO_API_KEY", reason)
+
+    def test_solver_fatal_blocks_engine(self):
+        """Solver fatal (saldo habis) -> blocked dengan pesan solver."""
+        prepare = {"required": True, "id": "chg-4", "type": "turnstile",
+                   "siteKey": "0x4AAAAAAA", "action": "crane_claim",
+                   "cData": "nonce-4"}
+        eng = self._engine(self._base_handler(prepare))
+        eng._solve_crane_turnstile = lambda *a: (
+            None, ("fatal", "Waryono: ERROR_ZERO_BALANCE"))
+        orig_key = server.Config.waryono_key
+        server.Config.waryono_key = "dummy-key"
+        try:
+            outcome, reason = eng.run_crane_once()
+        finally:
+            server.Config.waryono_key = orig_key
+        self.assertEqual(outcome, "blocked")
+        self.assertIn("ERROR_ZERO_BALANCE", reason)
+
+    def test_crane_locked_when_not_activated(self):
+        """Gate aktivasi: completed < required -> 'locked', jangan
+        spam claim."""
+        now_ms = int(time.time() * 1000)
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/crane" and method == "GET":
+                return FakeResponse(json.dumps(
+                    _kronaz_crane_state(now_ms, now_ms - 60000,
+                                        access_completed=1,
+                                        access_required=3)))
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "locked")
+        self.assertIn("1/3", reason)
+        claims = [c for c in eng.client.session.calls
+                  if c[1].endswith("/api/crane/claim")]
+        self.assertEqual(claims, [])
+
+    def test_verify_404_falls_back_to_captcha_token(self):
+        """Verify 404 (endpoint tidak ada) -> fallback captchaToken
+        gaya script v2; klaim tetap jalan."""
+        token = "y" * 150
+        captures = []
+        prepare = {"required": True, "id": "chg-5", "type": "turnstile",
+                   "siteKey": "0x4AAAAAAA", "action": "crane_claim",
+                   "cData": "nonce-5"}
+        eng = self._engine(self._base_handler(
+            prepare, verify_status=404,
+            verify_body={"error": "not found"}, claim_captures=captures))
+        eng._solve_crane_turnstile = lambda *a: (token, None)
+        orig_key = server.Config.waryono_key
+        server.Config.waryono_key = "dummy-key"
+        try:
+            outcome, _ = eng.run_crane_once()
+        finally:
+            server.Config.waryono_key = orig_key
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(len(captures), 1)
+        self.assertEqual(captures[0].get("captchaToken"), token)
+        self.assertNotIn("captcha", captures[0])
+
+    def test_waryono_error_classification(self):
+        self.assertEqual(
+            server.classify_waryono_error("Waryono: ERROR_ZERO_BALANCE"),
+            "fatal")
+        self.assertEqual(
+            server.classify_waryono_error("ERROR_NO_SLOT_AVAILABLE"),
+            "rate")
+        self.assertEqual(
+            server.classify_waryono_error("ERROR_CAPTCHA_UNSOLVABLE"),
+            "retry")
+        self.assertEqual(server.classify_waryono_error("hal aneh"),
+                         "retry")
+
+    def test_turnstile_token_validation(self):
+        self.assertTrue(server.valid_turnstile_token("a" * 150))
+        self.assertTrue(server.valid_turnstile_token("OK|" + "b" * 120))
+        self.assertFalse(server.valid_turnstile_token("pendek"))
+        self.assertFalse(server.valid_turnstile_token("ERROR_X" * 30))
+        self.assertFalse(server.valid_turnstile_token("a" * 99))
+
+
+class TestKronazSurfing(unittest.TestCase):
+    """v4.2: Surfing (frontend surf-ui.mjs) — start -> GET openUrl ->
+    pulse tiap 2 detik -> claim -> verifikasi delta saldo."""
+
+    def _engine(self, handler):
+        eng = server.KronazEngine()
+        eng.client = server.KronazClient(lambda m: None,
+                                         session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        return eng
+
+    def _handler(self, pulse_states=("active", "active"),
+                 claim_reward=150, me_balances=(10000, 10150),
+                 start_left=4):
+        state = {"pulses": 0, "me": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                bal = me_balances[min(state["me"],
+                                      len(me_balances) - 1)]
+                state["me"] += 1
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/surfing/":
+                return FakeResponse(json.dumps(
+                    {"campaigns": [{"id": 11, "title": "Toko A"}]}))
+            if url == "https://kronaz.com/api/surfing/start":
+                return FakeResponse(json.dumps(
+                    {"id": 11, "left": start_left,
+                     "openUrl": "https://example.com/ad"}))
+            if url == "https://example.com/ad":
+                return FakeResponse("<html>iklan</html>")
+            if url == "https://kronaz.com/api/surfing/pulse":
+                state["pulses"] += 1
+                idx = min(state["pulses"] - 1, len(pulse_states) - 1)
+                st = pulse_states[idx]
+                left = max(0, start_left - 2 * state["pulses"])
+                return FakeResponse(json.dumps(
+                    {"state": st, "left": left}))
+            if url == "https://kronaz.com/api/surfing/claim":
+                return FakeResponse(json.dumps({"reward": claim_reward}))
+            if url == "https://kronaz.com/api/surfing/cancel":
+                return FakeResponse(json.dumps({"ok": True}))
+            return FakeResponse("not found", 404)
+
+        return state, handler
+
+    def test_surf_view_verified(self):
+        state, handler = self._handler()
+        eng = self._engine(handler)
+        outcome, n = eng.run_surfing_once()
+        self.assertEqual((outcome, n), ("ok", 1))
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertAlmostEqual(eng.total_verified_rub, 1.5)
+        # openUrl benar-benar di-GET; pulse tiap 2 detik (left 4 ->
+        # 2 pulse di loop + 1 heartbeat terakhir); claim 1x.
+        urls = [c[1] for c in eng.client.session.calls]
+        self.assertIn("https://example.com/ad", urls)
+        pulses = [c for c in eng.client.session.calls
+                  if c[1].endswith("/api/surfing/pulse")]
+        self.assertEqual(len(pulses), 3)
+        claims = [c for c in eng.client.session.calls
+                  if c[1].endswith("/api/surfing/claim")]
+        self.assertEqual(len(claims), 1)
+
+    def test_surf_view_cancelled_no_claim(self):
+        state, handler = self._handler(pulse_states=("cancelled",))
+        eng = self._engine(handler)
+        outcome, _ = eng.run_surfing_once()
+        self.assertEqual(outcome, "failed")
+        claims = [c for c in eng.client.session.calls
+                  if c[1].endswith("/api/surfing/claim")]
+        self.assertEqual(claims, [])
+        cancels = [c for c in eng.client.session.calls
+                   if c[1].endswith("/api/surfing/cancel")]
+        self.assertEqual(len(cancels), 1)
+        self.assertEqual(eng.total_verified_claims, 0)
+
+    def test_surf_zero_reward_not_income(self):
+        state, handler = self._handler(claim_reward=0,
+                                       me_balances=(10000, 10000))
+        eng = self._engine(handler)
+        outcome, _ = eng.run_surfing_once()
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "ZERO_REWARD")
+
+    def test_surf_empty_list(self):
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/surfing/":
+                return FakeResponse(json.dumps({"campaigns": []}))
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        self.assertEqual(eng.run_surfing_once(), ("empty", 0))
+
+
+class TestKronazYouTube(unittest.TestCase):
+    """v4.2: YouTube (frontend youtube-ui.mjs) — start -> GET openUrl ->
+    tunggu timer -> verifikasi delta. TIDAK ADA endpoint claim."""
+
+    def _engine(self, handler):
+        eng = server.KronazEngine()
+        eng.client = server.KronazClient(lambda m: None,
+                                         session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        eng._sleep_with_keepalive = lambda s: True
+        return eng
+
+    def _handler(self, me_balances=(10000, 10080), start_left=5):
+        state = {"me": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                bal = me_balances[min(state["me"],
+                                      len(me_balances) - 1)]
+                state["me"] += 1
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/youtube/":
+                return FakeResponse(json.dumps(
+                    {"campaigns": [{"id": 21, "title": "Video B"}]}))
+            if url == "https://kronaz.com/api/youtube/start":
+                return FakeResponse(json.dumps(
+                    {"id": 21, "left": start_left,
+                     "openUrl": "https://example.com/v"}))
+            if url == "https://example.com/v":
+                return FakeResponse("<html>video</html>")
+            if url == "https://kronaz.com/api/youtube/cancel":
+                return FakeResponse(json.dumps({"ok": True}))
+            return FakeResponse("not found", 404)
+
+        return handler
+
+    def test_youtube_verified_via_delta_no_claim_endpoint(self):
+        eng = self._engine(self._handler())
+        outcome, n = eng.run_youtube_once()
+        self.assertEqual((outcome, n), ("ok", 1))
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.8)
+        # TIDAK ADA panggilan /youtube/claim (endpoint tidak ada —
+        # jangan dikarang).
+        urls = [c[1] for c in eng.client.session.calls]
+        self.assertNotIn("https://kronaz.com/api/youtube/claim", urls)
+        self.assertIn("https://example.com/v", urls)
+
+    def test_youtube_no_credit_unverified_not_success(self):
+        eng = self._engine(self._handler(me_balances=(10000, 10000)))
+        outcome, _ = eng.run_youtube_once()
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+
+
+class TestKronazMining(unittest.TestCase):
+    """v4.2: Mining-Collect + Mining-Claim (frontend mining-ui.mjs).
+    Collect: mesin terpasang >= 0,01 blok, verifikasi charge reset +
+    round.collected naik. Claim: history claimed=null + ronde lewat,
+    verifikasi delta saldo. TIDAK ADA aksi beli/place/upgrade/dll."""
+
+    def _engine(self, handler):
+        eng = server.KronazEngine()
+        eng.client = server.KronazClient(lambda m: None,
+                                         session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        eng._sleep_with_keepalive = lambda s: True
+        return eng
+
+    def _mining_state(self, now_ms, machines, round_collected=100,
+                      ends_ms=None, history=None, enabled=True,
+                      preview=False):
+        return {
+            "machines": machines,
+            "round": {"collected": round_collected,
+                      "ends": (ends_ms if ends_ms is not None
+                               else now_ms + 3600000),
+                      "share": 2.5, "estimate": 5000},
+            "balances": {"main": 10000, "advertising": 0},
+            "history": history or [],
+            "enabled": enabled, "preview": preview, "now": now_ms,
+        }
+
+    def _handler(self, mining_states, me_balances=(10000, 10000),
+                 mining_code=200):
+        """mining_states: list state yang dikembalikan berurutan untuk
+        GET /api/mining; POST /api/mining/action mengembalikan state
+        terakhir (collect: charge mesin -> 0, collected +blok)."""
+        state = {"gets": 0, "me": 0, "actions": []}
+        now_ms = int(time.time() * 1000)
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                bal = me_balances[min(state["me"],
+                                      len(me_balances) - 1)]
+                state["me"] += 1
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/mining":
+                if mining_code != 200:
+                    return FakeResponse(
+                        json.dumps({"error": "email not confirmed"}),
+                        mining_code)
+                idx = min(state["gets"], len(mining_states) - 1)
+                state["gets"] += 1
+                return FakeResponse(json.dumps(mining_states[idx]))
+            if url == "https://kronaz.com/api/mining/action":
+                body = kwargs.get("json") or {}
+                state["actions"].append(body)
+                last = mining_states[-1]
+                if body.get("action") == "collect":
+                    # Tiru server: charge mesin -> 0, collected naik.
+                    import copy
+                    new = copy.deepcopy(last)
+                    for m in new["machines"]:
+                        if m.get("id") == body.get("id"):
+                            m["chargeUnits"] = 0
+                    new["round"]["collected"] = (
+                        new["round"]["collected"] + 5.0)
+                    return FakeResponse(json.dumps(new))
+                return FakeResponse(json.dumps(last))
+            return FakeResponse("not found", 404)
+
+        return state, handler
+
+    def test_collect_placed_machine_verified(self):
+        now_ms = int(time.time() * 1000)
+        machines = [{"id": 1, "x": 0, "y": 0, "chargeUnits": 5.0,
+                     "capacity": 10, "power": 1}]
+        st, handler = self._handler(
+            [self._mining_state(now_ms, machines)])
+        eng = self._engine(handler)
+        outcome, n = eng.run_mining_once()
+        self.assertEqual((outcome, n), ("ok", 1))
+        # Collect dipanggil 1x dengan payload benar (action + id +
+        # requestId uuid).
+        self.assertEqual(len(st["actions"]), 1)
+        act = st["actions"][0]
+        self.assertEqual(act.get("action"), "collect")
+        self.assertEqual(act.get("id"), 1)
+        self.assertIn("requestId", act)
+        # Blok tercatat; TIDAK masuk total RUB (blok bukan RUB).
+        snap = eng.snapshot()
+        mining = snap["tasks"]["mining"]
+        self.assertEqual(mining["blocks_collected"], 5.0)
+        self.assertEqual(mining["round_collected"], 105.0)
+        self.assertEqual(eng.total_verified_rub, 0.0)
+        # TIDAK ADA aksi beli/place/upgrade/claim/dll.
+        forbidden = {"buy", "place", "store", "upgrade", "expand",
+                     "decor", "claim"}
+        used = {a.get("action") for a in st["actions"]}
+        self.assertFalse(used & forbidden, f"aksi terlarang: {used}")
+
+    def test_collect_skips_inventory_and_small_charge(self):
+        now_ms = int(time.time() * 1000)
+        machines = [{"id": 2, "x": None, "y": None, "chargeUnits": 9.0,
+                     "capacity": 10, "power": 1},
+                    {"id": 3, "x": 1, "y": 0, "chargeUnits": 0.005,
+                     "capacity": 10, "power": 1}]
+        st, handler = self._handler(
+            [self._mining_state(now_ms, machines)])
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "empty")
+        self.assertEqual(st["actions"], [])
+
+    def test_no_machines_empty_message(self):
+        now_ms = int(time.time() * 1000)
+        st, handler = self._handler([self._mining_state(now_ms, [])])
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "empty")
+        self.assertIn("tidak ada mesin terpasang",
+                      eng.last_tasks["mining"]["detail"])
+
+    def test_preview_refused(self):
+        now_ms = int(time.time() * 1000)
+        machines = [{"id": 1, "x": 0, "y": 0, "chargeUnits": 5.0,
+                     "capacity": 10, "power": 1}]
+        st, handler = self._handler(
+            [self._mining_state(now_ms, machines, preview=True)])
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("preview", eng.last_tasks["mining"]["detail"])
+        self.assertEqual(st["actions"], [])
+
+    def test_disabled_mining(self):
+        now_ms = int(time.time() * 1000)
+        st, handler = self._handler(
+            [self._mining_state(now_ms, [], enabled=False)])
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("ditutup sementara",
+                      eng.last_tasks["mining"]["detail"])
+
+    def test_428_email_unconfirmed(self):
+        now_ms = int(time.time() * 1000)
+        st, handler = self._handler(
+            [self._mining_state(now_ms, [])], mining_code=428)
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("428", eng.last_tasks["mining"]["detail"])
+
+    def test_claim_held_reward_verified(self):
+        """History claimed=null + ronde lewat -> claim 1x, delta
+        saldo 25 RUB (ekspektasi 2500 kopeck) -> VERIFIED."""
+        now_ms = int(time.time() * 1000)
+        history = [{"ends": now_ms - 1000, "amount": 2500,
+                    "claimed": None}]
+        machines = [{"id": 1, "x": 0, "y": 0, "chargeUnits": 0.0,
+                     "capacity": 10, "power": 1}]
+        st, handler = self._handler(
+            [self._mining_state(now_ms, machines, history=history,
+                                ends_ms=now_ms - 1000)],
+            me_balances=(10000, 12500))
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "ok")
+        claims = [a for a in st["actions"]
+                  if a.get("action") == "claim"]
+        self.assertEqual(len(claims), 1)
+        self.assertNotIn("id", claims[0])  # claim tanpa id mesin/ronde
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertAlmostEqual(eng.total_verified_rub, 25.0)
+        rec = eng.last_claim
+        self.assertEqual(rec["task"], "kronaz-mining-claim")
+        self.assertEqual(rec["verification"], "VERIFIED")
+
+    def test_claim_row_visible_in_snapshot_and_status_card(self):
+        """Claim dilaporkan sebagai baris tasks 'mining_claim' sendiri
+        (bukan hanya last_claim/log): snapshot + kartu /status."""
+        now_ms = int(time.time() * 1000)
+        history = [{"ends": now_ms - 1000, "amount": 2500,
+                    "claimed": None}]
+        machines = [{"id": 1, "x": 0, "y": 0, "chargeUnits": 0.0,
+                     "capacity": 10, "power": 1}]
+        st, handler = self._handler(
+            [self._mining_state(now_ms, machines, history=history,
+                                ends_ms=now_ms - 1000)],
+            me_balances=(10000, 12500))
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "ok")
+        snap = eng.snapshot()
+        claim = snap["tasks"]["mining_claim"]
+        self.assertEqual(claim["outcome"], "verified")
+        self.assertEqual(claim["verified_claims"], 1)
+        self.assertAlmostEqual(claim["verified_rub"], 25.0)
+        self.assertIn("TERBUKTI", claim["detail"])
+        orig = server.kronaz_engine
+        server.kronaz_engine = eng
+        try:
+            html = server.app.test_client().get("/status").data.decode()
+            self.assertIn("Mining Claim", html)
+            self.assertIn("TERBUKTI", html)
+        finally:
+            server.kronaz_engine = orig
+
+    def test_claim_not_called_when_all_claimed(self):
+        now_ms = int(time.time() * 1000)
+        history = [{"ends": now_ms - 1000, "amount": 2500,
+                    "claimed": now_ms - 500}]
+        machines = [{"id": 1, "x": 0, "y": 0, "chargeUnits": 0.0,
+                     "capacity": 10, "power": 1}]
+        st, handler = self._handler(
+            [self._mining_state(now_ms, machines, history=history,
+                                ends_ms=now_ms - 1000)])
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "empty")
+        claims = [a for a in st["actions"]
+                  if a.get("action") == "claim"]
+        self.assertEqual(claims, [])
+
+    def test_claim_no_delta_honest(self):
+        """Claim dipanggil tapi saldo tidak naik -> TIDAK ada RUB
+        yang dicatat; laporan jujur settlement tidak bisa dipaksa."""
+        now_ms = int(time.time() * 1000)
+        history = [{"ends": now_ms - 1000, "amount": 2500,
+                    "claimed": None}]
+        machines = [{"id": 1, "x": 0, "y": 0, "chargeUnits": 0.0,
+                     "capacity": 10, "power": 1}]
+        st, handler = self._handler(
+            [self._mining_state(now_ms, machines, history=history,
+                                ends_ms=now_ms - 1000)],
+            me_balances=(10000, 10000))
+        eng = self._engine(handler)
+        outcome, _ = eng.run_mining_once()
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.total_verified_rub, 0.0)
+        self.assertIn("tidak bisa dipaksa",
+                      eng.last_tasks["mining"]["detail"])
+
+    def test_collectible_blocks_helper(self):
+        self.assertEqual(
+            server.KronazClient.mining_collectible_blocks(
+                {"id": 1, "x": 0, "y": 0, "chargeUnits": 5.0}), 5.0)
+        self.assertEqual(
+            server.KronazClient.mining_collectible_blocks(
+                {"id": 2, "x": None, "chargeUnits": 9.0}), 0.0)
+        self.assertEqual(
+            server.KronazClient.mining_collectible_blocks(
+                {"id": 3, "x": 1, "chargeUnits": 0.005}), 0.005)
+
+    def test_unclaimed_history_filter(self):
+        now_ms = int(time.time() * 1000)
+        state = {"now": now_ms,
+                 "history": [
+                     {"ends": now_ms - 1000, "amount": 100,
+                      "claimed": None},
+                     {"ends": now_ms - 1000, "amount": 200,
+                      "claimed": now_ms - 500},
+                     {"ends": now_ms + 3600000, "amount": 300,
+                      "claimed": None}]}
+        out = server.KronazClient.mining_unclaimed_history(state)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["amount"], 100)
+
+
+class TestKronazUnsupported(unittest.TestCase):
+    """v4.2: Letters/Jobs/Tap dilaporkan unsupported di JSON + /status;
+    bukan issues (keterbatasan diketahui, bukan error)."""
+
+    def test_snapshot_lists_unsupported_not_issues(self):
+        eng = server.KronazEngine()
+        snap = eng.snapshot()
+        uns = snap["unsupported"]
+        self.assertIn("letters", uns)
+        self.assertIn("jobs", uns)
+        self.assertIn("tap", uns)
+        self.assertIn("pilihan ganda", uns["letters"])
+        self.assertIn("review manusia", uns["jobs"])
+        self.assertIn("Crane", uns["tap"])
+        self.assertEqual(snap["health"], "ok")
+        self.assertEqual(snap["issues"], [])
+        self.assertEqual(snap["waiting_reason"], None)
+
+    def test_status_page_shows_unsupported_rows(self):
+        orig = server.kronaz_engine
+        server.kronaz_engine = server.KronazEngine()
+        try:
+            html = server.app.test_client().get("/status").data.decode()
+            self.assertIn("TIDAK DIDUKUNG", html)
+            self.assertIn("Letters", html)
+            self.assertIn("Tasks", html)
+            self.assertIn("Surfing", html)
+            self.assertIn("YouTube", html)
+            self.assertIn("Mining Collect", html)
+        finally:
+            server.kronaz_engine = orig
+
+
+class TestKronazEngineControl(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+        self._orig_token = server.Config.status_token
+        self._orig_email = server.Config.kronaz_email
+        self._orig_pass = server.Config.kronaz_password
+        self._orig_enabled = server.Config.kronaz_enabled
+        self._orig_engine = server.kronaz_engine
+        server.Config.status_token = ""
+        server.Config.kronaz_email = "kronaz@example.com"
+        server.Config.kronaz_password = "pass1"
+        server.Config.kronaz_enabled = False
+
+    def tearDown(self):
+        try:
+            server.kronaz_engine.request_stop()
+        except Exception:
+            pass
+        server.kronaz_engine = self._orig_engine
+        server.Config.kronaz_enabled = self._orig_enabled
+        server.Config.kronaz_password = self._orig_pass
+        server.Config.kronaz_email = self._orig_email
+        server.Config.status_token = self._orig_token
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+    def _stub_loop(self, eng):
+        def loop():
+            eng.running = True
+            eng.stop_event.wait()
+            eng.running = False
+        eng.run_loop = loop
+
+    def _wait(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_default_stopped(self):
+        # KRONAZ_ENABLED default 0 -> engine tidak jalan otomatis.
+        eng = server.KronazEngine()
+        self.assertFalse(eng.enabled)
+        self.assertFalse(eng.running)
+        self.assertEqual(eng.phase, "stopped")
+
+    def test_start_without_credentials_400(self):
+        server.Config.kronaz_email = ""
+        server.Config.kronaz_password = ""
+        server.kronaz_engine = server.KronazEngine()
+        client = server.app.test_client()
+        r = client.post("/kronaz/control",
+                        json={"action": "start"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("KRONAZ_EMAIL", r.get_json()["message"])
+
+    def test_start_stop_json(self):
+        eng = server.KronazEngine()
+        self._stub_loop(eng)
+        server.kronaz_engine = eng
+        client = server.app.test_client()
+        r = client.post("/kronaz/control", json={"action": "start"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        snap = r.get_json()["kronaz"]
+        self.assertTrue(snap["enabled"])
+        self.assertEqual(snap["username"], "kr*****@example.com")
+        r2 = client.post("/kronaz/control", json={"action": "stop"})
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(self._wait(lambda: not eng.running))
+
+    def test_invalid_action_400(self):
+        client = server.app.test_client()
+        r = client.post("/kronaz/control", json={"action": "pause"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_control_token_protection(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.post("/kronaz/control",
+                        json={"action": "stop"}).status_code, 401)
+        self.assertEqual(
+            client.post("/kronaz/control",
+                        json={"action": "stop"},
+                        headers={"X-Status-Token": "salah"})
+            .status_code, 401)
+        eng = server.KronazEngine()
+        self._stub_loop(eng)
+        server.kronaz_engine = eng
+        r = client.post("/kronaz/control", json={"action": "start"},
+                        headers={"X-Status-Token": "tok-xyz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        client.post("/kronaz/control", json={"action": "stop"},
+                    headers={"X-Status-Token": "tok-xyz"})
+
+    def test_form_post_redirects_to_status(self):
+        eng = server.KronazEngine()
+        self._stub_loop(eng)
+        server.kronaz_engine = eng
+        client = server.app.test_client()
+        r = client.post("/kronaz/control",
+                        data={"action": "start"})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/status"))
+        self.assertTrue(self._wait(lambda: eng.running))
+        r2 = client.post("/kronaz/control", data={"action": "stop"})
+        self.assertEqual(r2.status_code, 302)
+
+    def test_health_json_has_kronaz_and_version(self):
+        client = server.app.test_client()
+        data = client.get("/").get_json()
+        self.assertEqual(data["version"], "4.2.0")
+        self.assertIn("kronaz", data)
+        self.assertFalse(data["kronaz"]["enabled"])
+        self.assertEqual(data["kronaz"]["status"], "stopped")
+        # Alur Satoshion + Aviso tidak berubah: field lama tetap ada.
+        self.assertIn("balance_sats", data)
+        self.assertIn("total_verified_claims", data)
+        self.assertIn("aviso", data)
+
+    def test_combined_health_degraded_when_kronaz_blocked(self):
+        eng = server.KronazEngine()
+        server.kronaz_engine = eng
+        eng._set_last_task("crane", "blocked",
+                           "Crane: tantangan captcha")
+        client = server.app.test_client()
+        try:
+            data = client.get("/").get_json()
+            self.assertEqual(data["health"], "degraded")
+            tasks = [i["task"] for i in data["issues"]]
+            self.assertIn("kronaz-crane", tasks)
+            html = client.get("/status").data.decode()
+            self.assertIn("ADA MASALAH", html)
+            self.assertIn("Kronaz Crane", html)
+            self.assertIn("START KRONAZ", html)
+            self.assertIn("STOP KRONAZ", html)
+        finally:
+            eng.last_tasks = {}
+
+    def test_status_page_shows_kronaz_card(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("ENGINE KRONAZ", html)
+        self.assertIn("START KRONAZ", html)
+
+
+class TestKronazPin(unittest.TestCase):
+    """v4.2: login kena PIN -> waiting_for_pin, PIN dikirim lewat
+    /kronaz/control (JSON/form) atau formulir /status. PIN tidak
+    pernah muncul di log/JSON. Kode dummy "123456" hanya untuk test.
+
+    JUJUR: bot.php TIDAK PUNYA endpoint kirim PIN, jadi "PIN benar"
+    di sini berarti percobaan login ulang setelah kode berhasil
+    (situs tidak lagi minta PIN) — bukan submit kode ke endpoint."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+        self._orig_token = server.Config.status_token
+        self._orig_email = server.Config.kronaz_email
+        self._orig_pass = server.Config.kronaz_password
+        self._orig_enabled = server.Config.kronaz_enabled
+        self._orig_engine = server.kronaz_engine
+        server.Config.status_token = ""
+        server.Config.kronaz_email = "kronaz@example.com"
+        server.Config.kronaz_password = "pass1"
+        server.Config.kronaz_enabled = False
+        self._engines = []
+        self._patcher = None
+
+    def tearDown(self):
+        for eng in self._engines:
+            try:
+                eng.request_stop()
+            except Exception:
+                pass
+            t = getattr(eng, "thread", None)
+            if t is not None:
+                t.join(timeout=3)
+        if self._patcher is not None:
+            try:
+                self._patcher.stop()
+            except Exception:
+                pass
+        server.kronaz_engine = self._orig_engine
+        server.Config.kronaz_enabled = self._orig_enabled
+        server.Config.kronaz_password = self._orig_pass
+        server.Config.kronaz_email = self._orig_email
+        server.Config.status_token = self._orig_token
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+    def _wait(self, cond, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def _handler_factory(self, always_pin=False):
+        """Fake Kronaz: login pertama kena PIN ("2fa required");
+        login berikutnya (setelah PIN dikirim) berhasil — kecuali
+        always_pin=True (situs tetap minta PIN). Crane dibuat
+        SUKSES (klaim terverifikasi) supaya engine tetap "running"
+        setelah login — kalau Crane selalu gagal, engine cepat masuk
+        backoff dan fase "running" tidak sempat teramati."""
+        state = {"authed": False, "logins": 0, "me_calls": 0,
+                 "crane_gets": 0}
+
+        def handler(method, url, **kwargs):
+            now_ms = int(time.time() * 1000)
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("ref ok")
+            if url == "https://kronaz.com/api/me":
+                if state["authed"]:
+                    state["me_calls"] += 1
+                    bal = 12345 if state["me_calls"] == 1 else 12345.25
+                    return FakeResponse(json.dumps(
+                        {"user": dict(KRONAZ_USER, balance=bal)}))
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            if url == "https://kronaz.com/api/auth/login":
+                state["logins"] += 1
+                if always_pin or state["logins"] == 1:
+                    return FakeResponse(
+                        json.dumps({"error": "2fa required"}))
+                state["authed"] = True
+                return FakeResponse(json.dumps({"user": KRONAZ_USER}))
+            if url == "https://kronaz.com/api/experience/daily":
+                return FakeResponse(json.dumps({"ok": True}))
+            if url == "https://kronaz.com/api/crane" and method == "GET":
+                state["crane_gets"] += 1
+                if state["crane_gets"] == 1:
+                    return FakeResponse(json.dumps(
+                        _kronaz_crane_state(now_ms, now_ms - 60000)))
+                return FakeResponse(json.dumps(
+                    _kronaz_crane_state(now_ms, now_ms + 120000,
+                                        last_id=55)))
+            if url == "https://kronaz.com/api/crane/prepare":
+                return FakeResponse(json.dumps({"required": False}))
+            if url == "https://kronaz.com/api/crane/claim":
+                return FakeResponse(json.dumps(
+                    {"claim": {"id": 55, "reward": 2500,
+                               "flight": json.dumps({"land": now_ms})},
+                     "now": now_ms}))
+            if url == "https://kronaz.com/api/crane/finish":
+                return FakeResponse("OK")
+            return FakeResponse("not found", 404)
+
+        return state, handler
+
+    def _start_engine(self, always_pin=False):
+        """Jalankan run_loop ASLI dengan HTTP fake. Patch
+        requests.Session selama test supaya client engine memakai
+        FakeSession."""
+        _, handler = self._handler_factory(always_pin=always_pin)
+        self._patcher = mock.patch.object(
+            server.requests, "Session",
+            return_value=FakeSession(handler))
+        self._patcher.start()
+        eng = server.KronazEngine()
+        eng._sleep_interruptible = lambda s: True
+        eng._sleep_with_keepalive = lambda s: True
+        self._engines.append(eng)
+        t = threading.Thread(target=eng.run_loop, daemon=True)
+        eng.thread = t
+        t.start()
+        self.assertTrue(
+            self._wait(lambda: eng.phase == "waiting_for_pin"),
+            "engine tidak masuk waiting_for_pin")
+        return eng
+
+    def test_engine_waits_for_pin(self):
+        eng = self._start_engine()
+        self.assertEqual(eng.phase, "waiting_for_pin")
+        self.assertTrue(eng.thread.is_alive())
+        snap = eng.snapshot()
+        self.assertEqual(snap["status"], "waiting_for_pin")
+        self.assertEqual(snap["health"], "degraded")
+        issues = [i for i in snap["issues"]
+                  if i["task"] == "kronaz-login"]
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["outcome"], "waiting_for_pin")
+        # Tanpa PIN, engine tetap menunggu (tidak spam login):
+        # tidak ada POST login kedua setelah masuk waiting_for_pin.
+        posts = [c for c in eng.client.session.calls
+                 if c[0] == "POST"
+                 and c[1].endswith("/api/auth/login")]
+        self.assertEqual(len(posts), 1)  # hanya POST login pertama
+
+    def test_pin_correct_retries_login_and_continues(self):
+        eng = self._start_engine()
+        ok, msg = eng.request_pin("123456")
+        self.assertTrue(ok)
+        self.assertIn("dicoba ulang", msg)
+        self.assertTrue(
+            self._wait(lambda: eng.phase == "running"),
+            "engine tidak lanjut setelah PIN")
+        # Saldo dibaca saat login (123.45 RUB); ronde Crane yang
+        # sudah jalan bisa menaikkannya sedikit (123.4525 RUB).
+        self.assertIsNotNone(eng.balance)
+        self.assertGreaterEqual(eng.balance, 123.45)
+        self.assertIsNone(eng.pin_error)
+
+    def test_pin_still_challenged_stays_waiting_and_code_never_logged(self):
+        eng = self._start_engine(always_pin=True)
+        ok, msg = eng.request_pin("123456")
+        self.assertTrue(ok)
+        self.assertTrue(
+            self._wait(lambda: eng.pin_error is not None),
+            "pin_error tidak terisi saat tantangan tetap muncul")
+        self.assertEqual(eng.phase, "waiting_for_pin")
+        self.assertTrue(eng.thread.is_alive())
+        self.assertIn("masih muncul", eng.pin_error)
+        # PIN TIDAK PERNAH muncul di log/JSON.
+        blob = json.dumps(eng.snapshot()) + "\n".join(eng.log_lines)
+        self.assertNotIn("123456", blob)
+
+    def test_pin_control_json_and_form(self):
+        eng = self._start_engine()
+        server.kronaz_engine = eng
+        client = server.app.test_client()
+        # Form POST dengan PIN -> redirect 302 (bukan 400 — form
+        # selalu redirect); engine lanjut setelah login ulang.
+        r = client.post("/kronaz/control",
+                        data={"action": "pin", "code": "123456"})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/status"))
+        self.assertTrue(self._wait(lambda: eng.phase == "running"))
+        # PIN tidak muncul di respons JSON kontrol.
+        r2 = client.post("/kronaz/control",
+                         json={"action": "stop"})
+        self.assertEqual(r2.status_code, 200)
+        self.assertNotIn("123456", r2.get_data(as_text=True))
+
+    def test_pin_control_token_protection(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.post("/kronaz/control",
+                        json={"action": "pin", "code": "123456"})
+            .status_code, 401)
+        self.assertEqual(
+            client.post("/kronaz/control",
+                        json={"action": "pin", "code": "123456"},
+                        headers={"X-Status-Token": "salah"})
+            .status_code, 401)
+        eng = self._start_engine()
+        server.kronaz_engine = eng
+        r = client.post("/kronaz/control",
+                        json={"action": "pin", "code": "123456"},
+                        headers={"X-Status-Token": "tok-xyz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.phase == "running"))
+
+    def test_pin_when_not_waiting_400(self):
+        client = server.app.test_client()
+        r = client.post("/kronaz/control",
+                        json={"action": "pin", "code": "123456"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("tidak sedang menunggu", r.get_json()["message"])
+
+    def test_pin_empty_code_400(self):
+        eng = self._start_engine()
+        server.kronaz_engine = eng
+        client = server.app.test_client()
+        r = client.post("/kronaz/control",
+                        json={"action": "pin", "code": "   "})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(eng.phase, "waiting_for_pin")
+
+    def test_status_page_shows_pin_form_when_waiting(self):
+        eng = self._start_engine()
+        server.kronaz_engine = eng
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("WAITING_FOR_PIN", html)
+        self.assertIn("KIRIM PIN", html)
+        self.assertIn("Kode PIN dari email", html)
+        self.assertIn("ADA MASALAH", html)
+        data = client.get("/").get_json()
+        self.assertEqual(data["health"], "degraded")
+        self.assertEqual(data["kronaz"]["status"], "waiting_for_pin")
+
+    def test_captcha_challenge_blocks_engine(self):
+        """Tantangan captcha murni -> blocked (bukan waiting_for_pin),
+        loop berhenti, TIDAK ditebak/solve."""
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/?ref=13859":
+                return FakeResponse("ref ok")
+            if url == "https://kronaz.com/api/me":
+                return FakeResponse('{"error":"Unauthorized"}', 401)
+            if url == "https://kronaz.com/api/auth/login":
+                return FakeResponse(
+                    json.dumps({"error": "captcha required"}))
+            return FakeResponse("not found", 404)
+
+        patcher = mock.patch.object(
+            server.requests, "Session",
+            return_value=FakeSession(handler))
+        patcher.start()
+        self._patcher = patcher
+        eng = server.KronazEngine()
+        eng._sleep_interruptible = lambda s: True
+        eng._sleep_with_keepalive = lambda s: True
+        self._engines.append(eng)
+        t = threading.Thread(target=eng.run_loop, daemon=True)
+        eng.thread = t
+        t.start()
+        self.assertTrue(
+            self._wait(lambda: eng.phase == "blocked"),
+            "engine tidak masuk blocked saat captcha")
+        self.assertIn("captcha", (eng.blocked_reason or "").lower())
+        self.assertEqual(eng.snapshot()["health"], "degraded")
+        # Loop berhenti (bukan jalan terus): thread keluar sendiri.
+        t.join(timeout=3)
+        self.assertFalse(t.is_alive())
 
 
 if __name__ == "__main__":

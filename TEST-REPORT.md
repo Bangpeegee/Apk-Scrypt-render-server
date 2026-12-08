@@ -4,6 +4,217 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.2 — Engine Kronaz, bot #3 (8 Des 2026, 13:22–13:55 WIB)
+
+Kronaz (kronaz.com, PTC Rusia keluarga Aviso) diintegrasikan sebagai
+engine ketiga setelah user menyetujui 13:22 WIB ("Tambahkan seperti
+tadi yaa, klo bisa di per rapih lagi agar gak berantakan yaa").
+Scope berkembang selama build: v2 script (13:30 WIB) menambah
+prepare + captcha Turnstile; all-task kecuali Mining (13:32 WIB);
+Mining-Collect saja (13:37 WIB); Mining-Claim langsung ke saldo
+(13:40 WIB). Sumber kebenaran: script v1 + v2 **dan** bundle JS
+frontend kronaz.com (discovery 13:33 + 13:39 WIB) — di mana keduanya
+bertentangan, frontend yang dipakai (alur verify + captcha objek
+`{id}`, bukan captchaToken mentah ala script v2).
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **199/199 PASS** (4,1–5,3 dtk) — naik dari 129 (v4.1); **70 test baru** |
+| Live run lokal (server beneran, kredensial dummy) | **PASS** — server jalan v4.2.0, Kronaz STOPPED default, start/stop + PIN 400 saat tidak menunggu, Satoshion + Aviso tidak regresi, PIN/key tidak muncul di log |
+| Klaim sungguhan Kronaz | **BELUM** — butuh kredensial asli + deploy v4.2 + tekan Start (+ PIN kalau diminta) |
+| Push / deploy | **TIDAK DILAKUKAN** — parent yang verifikasi + push (repo `Bangpeegee/Apk-Scrypt-render-server`) |
+
+### Yang dibangun (file: `server.py`, `test_server.py`, `README.md`)
+
+- `KronazClient`: login `POST /api/auth/login`, `GET /api/me`
+  (kopeck /100 = RUB), bonus `POST /api/experience/daily`, Crane
+  (`crane_state`, `crane_prepare`, `crane_captcha_verify`,
+  `crane_claim` dengan captcha objek `{id}` **atau** fallback
+  `captchaToken`, `crane_finish`, `crane_access`), Surfing
+  (`surfing_list/start/pulse/claim/cancel`, `open_url`), YouTube
+  (`youtube_list/start/cancel` — **tidak ada** claim endpoint, jangan
+  dikarang), Mining (`mining_state`, `mining_action`,
+  `mining_collect`, `mining_claim`, `mining_collectible_blocks`,
+  `mining_unclaimed_history`). Referral `?ref=13859` sebelum setiap
+  login (hardcode, login tidak diblokir kalau gagal; tanpa tulisan
+  "referral" di UI). UA Chrome 137 Android. SSL tetap diverifikasi
+  (TIDAK meniru `CURLOPT_SSL_VERIFYPEER=0` dari script v2).
+- `KronazEngine`: urutan siklus Bonus → Crane → Surfing → YouTube →
+  Mining → tidur 30–60 detik; hanya login + Crane yang menambah
+  `consecutive_fails` (backoff 5→10→20→30 menit); per-jenis
+  `task_counts` + `blocked_task`/`waiting_reason`; `snapshot()` dengan
+  `tasks` per jenis, `unsupported` (Letters/Jobs/Tap), `mining_info`
+  (blok, share %, estimasi RUB, waktu settlement); `_health_issues`
+  (letters/jobs BUKAN issues); keep-alive ringan GET `/api/me` tiap
+  90 detik saat menunggu lama (tanpa cache saldo 45 detik ala script
+  — bacaan verifikasi harus segar).
+- Crane: prepare → solve Turnstile via Waryono (deadline 300 detik,
+  poll 3 detik, token ≥100 karakter, `action:"crane_claim"`,
+  `cData: nonce`) → **verify** → claim `{captcha:{id}}` → tunggu
+  `flight.land` → finish (maks 4x) → verifikasi GET `/api/crane`
+  (last id == claimId DAN reward > 0) + delta saldo. Cooldown pasca
+  ronde = cooldown crane + acak 13–18 detik. Gate akses Crane
+  (required/completed) → status `locked`, bukan spam claim.
+  Challenge `pictures`/`math`/`combined` → BLOCKED spesifik, jangan
+  ditebak. Tanpa `WARYONO_API_KEY` saat prepare required → state
+  `waiting` dengan alasan jelas.
+- `WaryonoSolver.solve_generic(method, sitekey, domain, emit, action,
+  cdata)`: meneruskan `action`/`cData` ke payload `in.php`
+  (backward compatible — Aviso memanggil tanpa keduanya).
+  `classify_waryono_error(msg)` → fatal/rate/retry; `valid_turnstile_token`
+  (strip `OK|`, ≥100 karakter, charset terbatas, tolak prefix
+  ERROR/CAPCHA/WRONG/OK/INTERNAL).
+- Surfing: start → GET openUrl → pulse tiap 2 detik → claim setelah
+  timer → delta saldo. YouTube: start → GET openUrl → tunggu timer →
+  delta saldo saja (kredit otomatis server, belum terverifikasi live).
+- Mining-Collect: poll GET `/api/mining` tiap 30 menit, collect hanya
+  mesin terpasang dengan blok ≥ 0,01; verifikasi chargeUnits ≈ 0 DAN
+  `round.collected` bertambah. **Collect TIDAK menambah RUB langsung**
+  — RUB masuk saat settlement ronde (00:00/12:00 MSK); yang
+  dilaporkan blok + share % + estimasi RUB + waktu settlement.
+  Gate: preview (mode tes) → MENOLAK; enabled false → ditutup
+  sementara; 428 → email belum dikonfirmasi; tidak ada mesin
+  terpasang → pesan jelas. Aksi buy/place/store/upgrade/expand/decor
+  **TIDAK** diimplementasikan.
+- Mining-Claim: setelah `round.ends` lewat, cek `history[]` —
+  kalau ada entri `claimed === null`, panggil claim SATU KALI
+  (`{action:"claim", requestId}` tanpa id ronde) dan verifikasi via
+  delta saldo GET `/api/me` sebelum vs sesudah. Delta naik sebesar
+  amount → TERBUKTI "klaim langsung ke saldo"; tidak berpengaruh /
+  error / tidak ada entri tertahan → jujur: settlement otomatis 12
+  jam adalah timing situs. **Tanpa bukti delta, jangan laporkan "RUB
+  didapat" dari claim.**
+- `POST /kronaz/control {"action": "start"|"stop"|"pin"}` +
+  `GET /` objek `"kronaz"` + kartu ENGINE KRONAZ di `/status`
+  (rincian per jenis + baris TIDAK DIDUKUNG + info Mining + formulir
+  PIN saat menunggu) + tombol START/STOP. `waiting_for_pin` seperti
+  Aviso v4.1 (PIN tidak pernah di-log). `KRONAZ_ENABLED` default `0`
+  = STOPPED. `version` `"4.2.0"`. Top-level `health` mempertimbangkan
+  ketiga engine. Satu worker gunicorn tetap.
+
+### Test baru (70)
+
+- `TestKronazCrane` (+8 vs v1): verified (cooldown 120 + 13–18 →
+  wait 133–138), finish-retries, unverified, claim-fails-6x →
+  `("wait", ≥20)`, cooldown 45 detik ditunggu lalu klaim, session
+  dead → relog, delta kurang → UNVERIFIED, locked (Crane belum
+  aktif, tanpa claim).
+- `TestKronazCranePrepare` (8): turnstile solve→verify→claim dengan
+  captcha objek `{id}` (tanpa captchaToken) → VERIFIED; pictures →
+  blocked, solver tidak pernah dipanggil, tanpa claim; tanpa Waryono
+  key → waiting + alasan `WARYONO_API_KEY`; solver fatal
+  (`ERROR_ZERO_BALANCE`) → blocked; verify 404 → fallback
+  captchaToken → ok; klasifikasi error; validasi token.
+- `TestWaryonoSolver` (+1): `solve_generic` mengirim `action` +
+  `cData` ke `in.php`; tanpa keduanya field tidak dikirim (Aviso).
+- `TestKronazSurfing` (4): view terverifikasi (openUrl di-GET +
+  3 pulse + 1 claim); view batal → cancel, tanpa claim; reward 0 →
+  ZERO_REWARD; daftar kosong.
+- `TestKronazYouTube` (2): terverifikasi via delta + **tidak ada**
+  panggilan `/youtube/claim` (ditegaskan); tanpa kredit → UNVERIFIED.
+- `TestKronazMining` (12): collect mesin terpasang terverifikasi
+  (blok 5,0 + `round.collected` 100→105, **tanpa** panggilan
+  buy/place/store/upgrade/expand/decor/claim); skip inventaris +
+  charge kecil; tanpa mesin (pesan jelas); preview ditolak;
+  disabled; 428; claim reward tertahan terverifikasi (+25 RUB,
+  claim sekali, tanpa id); claim tidak dipanggil kalau semua sudah
+  claimed; claim tanpa delta → jujur; helper blok + filter history;
+  **baris `mining_claim` terlihat di snapshot + kartu `/status`**
+  (outcome `verified`, 1 klaim, +25 RUB, detail "TERBUKTI").
+- `TestKronazUnsupported` (2): snapshot `unsupported` (letters/jobs/
+  tap) + health ok tanpa issues; `/status` menampilkan TIDAK
+  DIDUKUNG + alasan.
+- `TestKronazPin` (9): tantangan captcha → blocked spesifik;
+  waiting_for_pin (1 POST login, tanpa spam); PIN benar → lanjut
+  running + saldo; PIN salah → tetap menunggu + `pin_error` +
+  **kode tidak muncul di log/JSON**; PIN benar setelah salah tetap
+  bisa; kontrol JSON/form (302); proteksi token (401); PIN saat
+  tidak menunggu → 400; PIN kosong → 400; `/status` menampilkan
+  formulir PIN saat menunggu.
+- `TestKronazEngineControl` (9): default STOPPED; start/stop JSON;
+  start tanpa kredensial → 400; aksi invalid → 400; proteksi token;
+  form POST → redirect; `GET /` berisi `kronaz` + version
+  `"4.2.0"`; `/status` menampilkan kartu ENGINE KRONAZ; health
+  gabungan `degraded` saat Kronaz blocked.
+
+### Live run lokal (kredensial dummy, tanpa klaim sungguhan)
+
+Server dijalankan di port 18100 (`SATOSHION_EMAIL=dummy@example.com`,
+`SOLVER_API_KEY=dummy`, `AVISO_USERNAME=dummyuser`,
+`AVISO_PASSWORD=dummypass`, `WARYONO_API_KEY=` kosong,
+`KRONAZ_EMAIL=kronaz-dummy@example.com`,
+`KRONAZ_PASSWORD=dummypass`, `KRONAZ_ENABLED=0`):
+
+- `GET /` 200: `version "4.2.0"`, `kronaz.status="stopped"`,
+  `running=false`, `enabled=false`, `configured=true`, username
+  tersamar `kr*****@example.com`, `tasks` berisi
+  bonus/crane/mining/mining_claim/surfing/youtube, `unsupported` berisi
+  jobs/letters/tap.
+- `POST /kronaz/control {"action":"pin","code":"123456"}` saat tidak
+  menunggu → **400** ("Engine Kronaz tidak sedang menunggu kode PIN.").
+- `POST /kronaz/control {"action":"start"}` 200; engine
+  `running=true`, `status="login"` (login dummy ke situs nyata).
+- `POST /kronaz/control {"action":"stop"}` 200.
+- `/status` 200: kartu ENGINE KRONAZ tampil (tombol START/STOP,
+  baris TIDAK DIDUKUNG Letters/Jobs/Tap, info Mining); formulir
+  **KIRIM PIN tidak tampil** saat tidak menunggu.
+- **Satoshion + Aviso tidak regresi:** kedua engine jalan bersamaan
+  (status `login`, health `ok`, login dummy gagal anggun).
+- **PIN/key tidak bocor:** nilai kode dummy dari live run muncul
+  **0x** di log server (`/tmp/kronaz42-live.log`).
+- Server live-run dimatikan setelah tes (port 18100 kosong, tidak ada
+  proses python tersisa).
+
+### Bug yang ditemukan & diperbaiki saat test v4.2
+
+- **Fallback captchaToken tertimpa captcha objek `{id}`:** setelah
+  verify 404, `captcha = {"id": ...}` tetap diisi tanpa syarat
+  sehingga `crane_claim` mengirim captcha objek (prioritas) dan
+  `captchaToken` tidak pernah terkirim (1 test gagal). Perbaikan:
+  captcha objek hanya diisi kalau verify sukses; jalur fallback
+  hanya mengisi `captcha_token`. Test ulang: PASS.
+- **Test cooldown gagal verifikasi + makan 45 detik real-time:**
+  `_sleep_with_keepalive` busy-loop memanggil `me()` ribuan kali
+  karena `_sleep_interruptible` di-mock instan (waktu tidak maju)
+  dan bacaan saldo fixture rusak (balance_before sudah 10250).
+  Perbaikan di test: mock `_sleep_with_keepalive` juga (cooldown
+  test memakai mock pencatat). Suite turun dari 56 detik ke ~4
+  detik. Bukan bug engine (produksi `_sleep_interruptible` tidur
+  sungguhan).
+- **Test solver `solve_generic`:** token `"t" * 150` tertulis literal
+  di string JSON (bukan 150 karakter) — diperbaiki dengan
+  `json.dumps`.
+- **Log YouTube `+0.7999999999999972 RUB`:** artefak float dari delta
+  saldo — `emit` kini membulatkan ke 4 desimal (nilai tersimpan
+  sudah dibulatkan di snapshot).
+- **Peringatan `muse.edit` old_text tidak unik** (sesi ini):
+  AvisoEngine dan KronazEngine punya method bernama sama
+  (`_set_last_task`, `_record_task`, `_refresh_config`) — edit
+  tanpa konteks kelas mengedit match pertama. Semua edit v4.2
+  dijangkar dengan konteks kelas (`kronaz-` / `Config.kronaz_*`).
+  Verifikasi: suite penuh 198/198 PASS membuktikan Aviso tidak
+  regresi.
+
+### Yang masih BLOCKED / belum terverifikasi (jujur)
+
+- **Klaim sungguhan Kronaz (Crane/Surfing/YouTube/Mining) belum
+  pernah jalan.** Endpoint dipetik dari script + bundle JS
+  frontend, bukan dokumentasi resmi kronaz.com. Bukti pertama yang
+  menentukan: deploy v4.2 + tekan Start dengan kredensial asli →
+  amati Crane pertama (apakah alur verify + captcha `{id}`
+  diterima situs, atau fallback captchaToken yang jalan), Surfing
+  (pulse 2 detik + claim), YouTube (apakah kredit otomatis masuk
+  setelah timer), Mining (collect blok + settlement ronde).
+- **Efek claim Mining belum terbukti** sampai ada reward tertahan
+  sungguhan (`claimed === null` setelah `round.ends`) yang diklaim
+  dan delta saldonya terverifikasi. Sampai saat itu, settlement
+  otomatis 12 jam adalah timing situs.
+- **PIN sungguhan Kronaz belum pernah dikirim.** Jalur PIN mengikuti
+  pola Aviso v4.1 (belum teramati di kronaz.com).
+- **Kredit otomatis YouTube belum terverifikasi live** (timing +
+  besarannya).
+- **ToS, referral, atribusi** — sama seperti Aviso v4.0/v4.1.
+
 ## v4.1 — Dukungan PIN login Aviso (8 Des 2026, 11:54 WIB)
 
 Aviso mengirim kode PIN ke email untuk login perangkat/IP baru **walau

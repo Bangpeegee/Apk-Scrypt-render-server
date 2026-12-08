@@ -26,6 +26,31 @@ Python yang jalan di Render free tier:
     atau POST /aviso/control {"action": "pin", "code": "..."}.
     Aviso mengirim PIN ke email untuk login perangkat/IP baru walau
     2FA mati (PIN berlaku 1 jam). PIN TIDAK PERNAH ditulis ke log.
+  - v4.2: engine Kronaz KETIGA (kronaz.com — SEMUA tugas kecuali
+    yang tidak bisa via HTTP), thread latar independen. Alur dari
+    frontend kronaz.com (bukan hanya script): Crane pakai prepare ->
+    solve Turnstile via Waryono -> verify -> claim {captcha:{id}} ->
+    finish -> verifikasi (id + reward > 0); Surfing (start -> GET
+    openUrl -> pulse tiap 2 detik -> claim -> verifikasi delta);
+    YouTube (start -> GET openUrl -> tunggu timer -> verifikasi delta,
+    TIDAK ADA endpoint claim — jangan dikarang); Mining-Collect
+    (GET /api/mining -> collect mesin terpasang >= 0,01 blok, verifikasi
+    charge reset + round.collected naik — collect TIDAK langsung
+    menambah RUB, RUB masuk saat settlement ronde 00:00/12:00 MSK) +
+    Mining-Claim (setelah round.ends, kalau ada history claimed=null,
+    claim 1x + verifikasi delta saldo — kalau tidak berpengaruh,
+    laporkan jujur settlement otomatis tidak bisa dipaksa). Letters
+    TIDAK DIDUKUNG (butuh baca + jawab soal pilihan ganda) dan Jobs
+    TIDAK DIDUKUNG (kerja manual + screenshot + review manusia) —
+    keduanya dilaporkan sebagai unsupported, bukan pura-pura jalan.
+    Tap = game Crane (tidak ada endpoint /tap). Default STOPPED
+    (KRONAZ_ENABLED=0); start/stop/PIN lewat POST /kronaz/control +
+    tombol di /status. Tantangan PIN/2FA -> "waiting_for_pin" (PIN
+    dikirim ulang = 1x coba login lagi; script TIDAK PUNYA endpoint
+    kirim PIN, jadi PIN tidak bisa di-submit ke situs — lihat README).
+    Tantangan pictures/math -> blocked dengan alasan spesifik, TIDAK
+    ditebak. WARYONO_API_KEY kosong + prepare butuh captcha -> phase
+    menunggu dengan alasan jelas (bukan blocked, bukan retry).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -60,6 +85,7 @@ import random
 import re
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from urllib.parse import urljoin
@@ -91,6 +117,86 @@ AVISO_REFERRAL_CODE = "cryptoretjeh"
 # situs menerima nilai-nilai ini di script; jangan diubah sembarangan.
 AVISO_UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36")
+
+# Kronaz (v4.2) — engine ketiga. kronaz.com: PTC Rusia sekeluarga Aviso
+# ("Новый Букс KRONAZ"). API JSON murni, UA Chrome 137 Android (script
+# v2). Saldo akun dalam KOPECK (/100 = RUB); reward Crane dalam
+# MIKRO-RUB (/1.000.000 = RUB) — desimal, jangan cast int. Reward
+# Surfing/YouTube dalam kopeck (/100 = RUB, asumsi satuan uang situs).
+# Mining: blok (desimal), power MP (1 MP = 1 blok/jam), uang kopeck.
+KRONAZ_HOST = "https://kronaz.com"
+KRONAZ_REFERRAL_URL = "https://kronaz.com/?ref=13859"
+KRONAZ_REFERRAL_CODE = "13859"
+KRONAZ_UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
+KRONAZ_MICRO = 1000000.0
+KRONAZ_MAX_CLAIM_TRIES = 6
+KRONAZ_MAX_FINISH_TRIES = 4
+KRONAZ_FALL_WAIT_EXTRA_S = 0.8  # script: tunggu land + 0.8 dtk
+KRONAZ_FALL_WAIT_MAX_S = 300  # pengaman: jangan tunggu jatuh > 5 menit
+KRONAZ_CD_MIN_S = 13  # script v2: jeda setelah ronde = cooldown + 13-18 dtk
+KRONAZ_CD_MAX_S = 18
+KRONAZ_SOLVER_TIMEOUT_S = 300  # script v2: deadline poll Turnstile 300 dtk
+KRONAZ_SOLVER_POLL_S = 3.0  # script v2: poll solver tiap ~3 dtk
+KRONAZ_WAIT_RECHECK_S = 600  # tanpa WARYONO_API_KEY: cek ulang tiap 10 mnt
+KRONAZ_KEEPALIVE_S = 90  # script v2: keep-alive (GET /api/me) tiap 90 dtk
+KRONAZ_SURF_PULSE_S = 2.0  # frontend: heartbeat surfing tiap 2 detik
+KRONAZ_VIEW_OPEN_TIMEOUT_S = 25  # GET openUrl (situs/video advertiser)
+KRONAZ_MINING_CHECK_INTERVAL_S = 1800  # poll GET /api/mining tiap 30 mnt
+# (HARUS < ~3 jam: storage default config.storageHours = 3 jam; kalau
+# penuh, akumulasi berhenti dan produksi terbuang).
+KRONAZ_MINING_COLLECT_MIN_BLOCKS = 0.01  # frontend: tombol collect
+# aktif kalau chargeUnits >= 0,01 blok.
+KRONAZ_CRANE_ACCESS_REQUIRED_DEFAULT = 3  # frontend: aktivasi kran
+# butuh menyelesaikan N tugas dulu (access.required, default 3).
+
+# Klasifikasi error solver Waryono — porting solver_err_map() dari
+# script Kronaz v2 (KRONAZ-BOT-REFERENCE-v2.php). Dipakai engine Kronaz
+# untuk memutuskan: fatal -> engine berhenti (blocked); rate -> tunggu
+# lalu retry; retry -> coba lagi (dibatasi per ronde).
+WARYONO_FATAL_ERRORS = {
+    "ERROR_KEY_DOES_NOT_EXIST", "ERROR_WRONG_USER_KEY",
+    "ERROR_ZERO_BALANCE", "ERROR_NO_SUCH_METHOD",
+    "ERROR_BAD_PARAMETERS", "ERROR_METHOD_NOT_SPECIFIED",
+    "ERROR_WRONG_METHOD", "ERROR_BAD_REQUEST",
+}
+WARYONO_RATE_ERRORS = {
+    "ERROR_REQUEST_COOLDOWN", "ERROR_TOO_MANY_REQUESTS",
+    "ERROR_RATE_LIMIT", "ERROR_NO_SLOT_AVAILABLE",
+    "ERROR_SLOT_NOT_AVAILABLE",
+}
+
+
+def classify_waryono_error(message):
+    """-> "fatal" | "rate" | "retry" dari teks error solver (cocokkan
+    substring — SolveError membawa pesan mentah "Waryono: ERROR_...").
+    Tidak dikenal -> "retry" (bukan fatal: jangan matikan engine untuk
+    error yang belum dipetakan)."""
+    text = (message or "").upper()
+    for code in WARYONO_FATAL_ERRORS:
+        if code in text:
+            return "fatal"
+    for code in WARYONO_RATE_ERRORS:
+        if code in text:
+            return "rate"
+    return "retry"
+
+
+def valid_turnstile_token(token):
+    """Validasi token Turnstile seperti sol_tok() di script v2: buang
+    prefix "OK|", panjang >= 100, charset token, dan BUKAN pesan error
+    (ERROR/CAPCHA/WRONG/OK/INTERNAL). Token invalid -> retry solve,
+    bukan dikirim ke situs."""
+    tok = (token or "").strip()
+    if tok.upper().startswith("OK|"):
+        tok = tok[3:].strip()
+    if len(tok) < 100:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=\-]+", tok):
+        return False
+    if re.match(r"^(ERROR|CAPCHA|WRONG|OK|INTERNAL)", tok, re.I):
+        return False
+    return True
 
 # SATU lock bersama untuk SEMUA panggilan solver captcha (Skipcha +
 # Waryono, engine Satoshion + Aviso): solve tidak pernah jalan
@@ -179,6 +285,17 @@ class Config:
     aviso_enabled = os.environ.get("AVISO_ENABLED", "0").strip().lower() in (
         "1", "true", "yes", "on")
 
+    # Kronaz (v4.2) — kredensial HANYA lewat env var.
+    # KRONAZ_EMAIL / KRONAZ_PASSWORD: akun kronaz.com user (diisi
+    # sendiri di Railway; email disamarkan di log/JSON).
+    # KRONAZ_ENABLED: "1" = engine Kronaz jalan otomatis setelah
+    # deploy; default "0" = STOPPED (mode aman — start manual lewat
+    # POST /kronaz/control atau tombol di /status).
+    kronaz_email = os.environ.get("KRONAZ_EMAIL", "").strip()
+    kronaz_password = os.environ.get("KRONAZ_PASSWORD", "").strip()
+    kronaz_enabled = os.environ.get("KRONAZ_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+
     @classmethod
     def configured(cls):
         return bool(cls.email and cls.solver_key)
@@ -186,6 +303,10 @@ class Config:
     @classmethod
     def aviso_configured(cls):
         return bool(cls.aviso_username and cls.aviso_password)
+
+    @classmethod
+    def kronaz_configured(cls):
+        return bool(cls.kronaz_email and cls.kronaz_password)
 
 
 # --------------------------------------------------------------------------
@@ -664,19 +785,26 @@ class WaryonoSolver:
             emit(f"Cek saldo gagal ({label}): respons tidak dikenal.")
         return None
 
-    def solve_generic(self, method, sitekey, domain, emit):
+    def solve_generic(self, method, sitekey, domain, emit, action=None,
+                      cdata=None):
         """Solve generik (dipakai Aviso: hcaptcha / turnstile dengan
-        domain aviso.bz). Method diteruskan apa adanya ke Waryono."""
+        domain aviso.bz; dipakai Kronaz: turnstile kronaz.com dengan
+        action="crane_claim" + cData=nonce dari prepare). Method
+        diteruskan apa adanya ke Waryono. action/cdata opsional supaya
+        pemanggil lama (Aviso, tanpa action) tidak berubah."""
         emit(f"Minta solve {method} ke Waryono...")
-        return self._solve(method, sitekey, domain, emit)
+        return self._solve(method, sitekey, domain, emit, action, cdata)
 
-    def _solve(self, method, sitekey, domain, emit):
+    def _solve(self, method, sitekey, domain, emit, action=None,
+               cdata=None):
         # Satu lock bersama (SOLVER_LOCK): solve captcha tidak pernah
         # jalan bersamaan dari dua engine — antre satu per satu.
         with SOLVER_LOCK:
-            return self._solve_inner(method, sitekey, domain, emit)
+            return self._solve_inner(method, sitekey, domain, emit,
+                                     action, cdata)
 
-    def _solve_inner(self, method, sitekey, domain, emit):
+    def _solve_inner(self, method, sitekey, domain, emit, action=None,
+                     cdata=None):
         payload = {
             "apikey": self.api_key,
             "methods": method,
@@ -684,6 +812,12 @@ class WaryonoSolver:
             "sitekey": sitekey,
             "json": 1,
         }
+        # Kronaz v2: action="crane_claim", cData=nonce dari prepare.
+        # Hanya dikirim kalau diisi (Aviso tidak pakai field ini).
+        if action:
+            payload["action"] = action
+        if cdata:
+            payload["cData"] = cdata
         try:
             r = self.http.post(f"{WARYONO_API}/in.php", json=payload, timeout=30)
         except requests.RequestException as e:
@@ -1969,6 +2103,546 @@ class AvisoClient:
         return ("err", clean_txt(str(data_j.get("html") or "gagal")))
 
 
+# --------------------------------------------------------------------------
+# Client HTTP kronaz.com — porting 1:1 dari KRONAZ-BOT-REFERENCE.php
+# (bot.php). API JSON murni: login -> /api/me -> Crane (claim/finish)
+# -> bonus harian. TIDAK ADA captcha di script — kalau situs
+# menampilkan tantangan captcha/2FA, client MELAPORKAN (bukan
+# menebak endpoint atau men-solve).
+# --------------------------------------------------------------------------
+
+
+class KronazClient:
+    def __init__(self, emit, session=None):
+        # session bisa di-inject (test). Solver Turnstile TIDAK di
+        # sini: engine yang memegang WaryonoSolver (SOLVER_LOCK
+        # bersama) dan memanggil solve_generic dengan action/cData
+        # dari prepare; client hanya mengirim token hasil solve.
+        self.emit = emit
+        self.session = session if session is not None else requests.Session()
+        self.session.headers.update({"User-Agent": KRONAZ_UA})
+
+    def _headers(self, referer=None):
+        return {
+            "User-Agent": KRONAZ_UA,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+            "Origin": KRONAZ_HOST,
+            "Referer": referer or f"{KRONAZ_HOST}/",
+            "Content-Type": "application/json",
+        }
+
+    def _request(self, method, url, payload=None, referer=None):
+        """HTTP -> dict (JSON + "_code"); gagal transport ->
+        {"_transport": ..., "_code": 0}; bukan JSON -> {"_raw": ...}."""
+        try:
+            if method == "POST":
+                r = self.session.post(
+                    url, json=payload if payload is not None else {},
+                    headers=self._headers(referer), timeout=30)
+            else:
+                r = self.session.get(url, headers=self._headers(referer),
+                                     timeout=30)
+        except requests.RequestException as e:
+            return {"_transport": str(e), "_code": 0}
+        try:
+            data = json.loads(r.text) if r.text else {}
+        except ValueError:
+            return {"_raw": (r.text or "")[:400], "_code": r.status_code}
+        if not isinstance(data, dict):
+            return {"_raw": (r.text or "")[:400], "_code": r.status_code}
+        data["_code"] = r.status_code
+        return data
+
+    def _request_raw(self, method, url, payload=None, referer=None):
+        """HTTP -> TEKS mentah (finish Crane mengembalikan string,
+        bukan JSON — seperti script: cek "ещё продолжается")."""
+        try:
+            if method == "POST":
+                r = self.session.post(
+                    url, json=payload if payload is not None else {},
+                    headers=self._headers(referer), timeout=30)
+            else:
+                r = self.session.get(url, headers=self._headers(referer),
+                                     timeout=30)
+        except requests.RequestException:
+            return ""
+        return r.text or ""
+
+    def api(self, path, data=None, referer=None):
+        """GET kalau data None, POST JSON kalau tidak (persis script:
+        api($path, $data, $referer))."""
+        if data is None:
+            return self._request("GET", f"{KRONAZ_HOST}{path}",
+                                 referer=referer)
+        return self._request("POST", f"{KRONAZ_HOST}{path}", data, referer)
+
+    @staticmethod
+    def _err_text(resp):
+        """Pesan error dari respons API (field error/message), atau
+        teks mentah yang dipotong."""
+        if isinstance(resp, dict):
+            for key in ("error", "message", "msg"):
+                if resp.get(key):
+                    return clean_txt(str(resp[key]))
+            if resp.get("_transport"):
+                return clean_txt(str(resp["_transport"]))
+            if resp.get("_raw"):
+                return clean_txt(str(resp["_raw"])[:200])
+        return clean_txt(str(resp)[:200]) if resp else "gagal"
+
+    @staticmethod
+    def _looks_like_captcha(text):
+        low = (text or "").lower()
+        return any(k in low for k in (
+            "captcha", "капч", "hcaptcha", "turnstile",
+            "cloudflare", "cf-turnstile"))
+
+    @staticmethod
+    def _looks_like_pin(text):
+        low = (text or "").lower()
+        return any(k in low for k in (
+            "2fa", "two-factor", "two factor", "verification code",
+            "код подтверждения", "confirm code", "код из письма"))
+
+    @staticmethod
+    def is_session_dead(resp):
+        """401, atau pesan sesi habis / belum login. Dipakai engine
+        untuk re-login (SESSION_DEAD), bukan dihitung gagal."""
+        if not isinstance(resp, dict):
+            return False
+        if resp.get("_code") == 401:
+            return True
+        low = (str(resp.get("error") or resp.get("message") or "")
+               .lower())
+        return any(k in low for k in (
+            "unauthorized", "не авторизован", "login required",
+            "требуется авториза", "session expired", "сессия истекла",
+            "not authenticated", "требуется вход"))
+
+    def visit_referral(self):
+        """GET link referral SEBELUM login (?ref=13859). Gagal ->
+        warning, login TETAP lanjut. Atribusi server tidak bisa
+        diverifikasi client."""
+        try:
+            r = self.session.get(KRONAZ_REFERRAL_URL,
+                                 headers=self._headers(), timeout=25)
+            if 200 <= r.status_code < 300:
+                self.emit(f"Referral Kronaz diterapkan "
+                          f"(ref={KRONAZ_REFERRAL_CODE})")
+                return True
+            self.emit(f"Referral Kronaz gagal diterapkan "
+                      f"(HTTP {r.status_code}), login tetap dilanjutkan.")
+            return False
+        except requests.RequestException as e:
+            self.emit(f"Referral Kronaz gagal diterapkan ({e}), "
+                      "login tetap dilanjutkan.")
+            return False
+
+    @staticmethod
+    def balance_rub(user):
+        """Saldo akun (kopeck) -> RUB desimal, atau None."""
+        if not isinstance(user, dict):
+            return None
+        value = parse_decimal_lenient(user.get("balance"))
+        if value is None:
+            return None
+        return value / 100.0
+
+    @staticmethod
+    def micro_to_rub(value):
+        """Reward Crane (mikro-RUB) -> RUB desimal, atau None."""
+        parsed = parse_decimal_lenient(value)
+        if parsed is None:
+            return None
+        return parsed / KRONAZ_MICRO
+
+    def me(self):
+        """GET /api/me -> user dict, atau {} (sesi mati / gagal)."""
+        d = self.api("/api/me")
+        if not isinstance(d, dict) or "_transport" in d:
+            return {}
+        user = d.get("user")
+        return user if isinstance(user, dict) else {}
+
+    def login(self, email, password):
+        """Login email/password (identifier + password, Referer
+        /login). Kunjungan referral dilakukan di sini (sebelum SETIAP
+        login — termasuk login ulang setelah PIN) supaya tidak ada
+        jalur login yang melewatkannya.
+        -> ("ok", user) | ("pin", None) | ("captcha", alasan)
+        | ("err", alasan). Password TIDAK PERNAH ditulis ke log."""
+        self.visit_referral()
+        d = self.api("/api/auth/login",
+                     {"identifier": email, "password": password},
+                     f"{KRONAZ_HOST}/login")
+        if isinstance(d, dict) and isinstance(d.get("user"), dict):
+            return ("ok", d["user"])
+        err = self._err_text(d)
+        if self._looks_like_captcha(err) or self._looks_like_captcha(
+                json.dumps(d, ensure_ascii=False)):
+            return ("captcha", f"tantangan captcha: {err}")
+        if self._looks_like_pin(err) or self._looks_like_pin(
+                json.dumps(d, ensure_ascii=False)):
+            return ("pin", None)
+        if self.is_session_dead(d):
+            return ("err", err or "sesi tidak terbentuk")
+        return ("err", err or "login gagal")
+
+    def ensure_login(self, email, password):
+        """GET /api/me dulu (sesi mungkin masih hidup), kalau belum
+        login baru login penuh."""
+        user = self.me()
+        if user.get("id"):
+            return ("ok", user)
+        return self.login(email, password)
+
+    def crane_state(self):
+        """GET /api/crane -> dict mentah (last/next_at/level/dll)."""
+        return self.api("/api/crane", None, f"{KRONAZ_HOST}/crane")
+
+    def daily_bonus(self):
+        """POST /api/experience/daily (body JSON kosong, seperti
+        script: json_encode([]) — body kosong diterima endpoint).
+        -> ("ok", detail) | ("err", detail) | ("relog", detail)."""
+        d = self.api("/api/experience/daily", {},
+                     f"{KRONAZ_HOST}/experience")
+        if self.is_session_dead(d):
+            return ("relog", self._err_text(d))
+        if isinstance(d, dict) and "_transport" in d:
+            return ("err", self._err_text(d))
+        if isinstance(d, dict) and d.get("error"):
+            return ("err", self._err_text(d))
+        if isinstance(d, dict) and d.get("ok"):
+            return ("ok", "bonus harian diklaim")
+        detail = ""
+        if isinstance(d, dict):
+            detail = clean_txt(str(d.get("message") or ""))
+        return ("ok", detail or "bonus harian sudah diklaim / tidak ada")
+
+    def crane_prepare(self, request_id, refresh=False):
+        """POST /api/crane/prepare {requestId} (frontend:
+        crane-ui.mjs + crane-captcha-ui.mjs) -> challenge dict:
+        {required, id, type, siteKey, action, cData, nonce, prompt,
+        images, image, secondaryType} atau {required: false}.
+        refresh=True = minta challenge baru (tombol "Perbarui")."""
+        payload = {"requestId": request_id}
+        if refresh:
+            payload["refresh"] = True
+        return self.api("/api/crane/prepare", payload,
+                        f"{KRONAZ_HOST}/crane")
+
+    def crane_captcha_verify(self, request_id, captcha):
+        """POST /api/crane/captcha/verify {requestId, captcha} dengan
+        captcha = {id, token?, answer?} (frontend). Sukses -> claim
+        boleh jalan dengan captcha {id}. Gagal 404/unknown -> pemanggil
+        boleh fallback ke captchaToken gaya script v2 (lihat
+        run_crane_once); gagal lain -> jangan claim."""
+        return self.api("/api/crane/captcha/verify",
+                        {"requestId": request_id, "captcha": captcha},
+                        f"{KRONAZ_HOST}/crane")
+
+    def crane_claim(self, request_id=None, captcha=None,
+                    captcha_token=None):
+        """POST /api/crane/claim. Alur FRONTEND (dipakai dulu):
+        {requestId, captcha: {id}} — captcha sebagai OBJEK {id}, bukan
+        string token mentah. Fallback gaya script v2 (HANYA kalau
+        /captcha/verify terbukti tidak tersedia): {requestId,
+        captchaToken}. Tanpa captcha: {requestId} saja."""
+        body = {"requestId": request_id or str(uuid.uuid4())}
+        if captcha is not None:
+            body["captcha"] = captcha
+        elif captcha_token is not None:
+            body["captchaToken"] = captcha_token
+        return self.api("/api/crane/claim", body,
+                        f"{KRONAZ_HOST}/crane")
+
+    def crane_finish(self, claim_id):
+        """POST /api/crane/finish {claimId} -> TEKS mentah. Script v2
+        mengecek string JSON-encoded respons untuk "ещё продолжается"
+        (masih jatuh) atau "Падение" — teks mentah ini mengandung
+        string yang sama, jadi pengecekan substring di pemanggil
+        bekerja untuk keduanya."""
+        return self._request_raw(
+            "POST", f"{KRONAZ_HOST}/api/crane/finish",
+            {"claimId": claim_id}, f"{KRONAZ_HOST}/crane")
+
+    @staticmethod
+    def crane_access(state):
+        """Gate aktivasi Crane (frontend: dialog "Активация крана"):
+        state["access"] = {required, completed}. -> (required,
+        completed); default required=3 kalau field tidak ada."""
+        access = (state or {}).get("access") or {}
+        try:
+            required = int(access.get("required")
+                           or KRONAZ_CRANE_ACCESS_REQUIRED_DEFAULT)
+        except (TypeError, ValueError):
+            required = KRONAZ_CRANE_ACCESS_REQUIRED_DEFAULT
+        try:
+            completed = int(access.get("completed") or 0)
+        except (TypeError, ValueError):
+            completed = 0
+        return (required, completed)
+
+    @staticmethod
+    def _parse_flight(flight):
+        """flight bisa string JSON atau dict -> {"land": ms}."""
+        if isinstance(flight, str):
+            try:
+                flight = json.loads(flight)
+            except ValueError:
+                return {}
+        return flight if isinstance(flight, dict) else {}
+
+    @classmethod
+    def claimed_state(cls, state, claim_id):
+        """Verifikasi klaim dari GET /api/crane terbaru — aturan v2
+        (script + frontend): last.id harus == claim_id DAN reward > 0.
+        TIDAK ada cek rescued/landed lagi (itu aturan v1, sudah
+        diganti v2). -> {"reward_rub","land","rescued","next_at","now"}
+        atau None (id tidak cocok)."""
+        if not isinstance(state, dict):
+            return None
+        last = state.get("last") or {}
+        try:
+            if int(last.get("id") or 0) != int(claim_id or 0):
+                return None
+        except (TypeError, ValueError):
+            return None
+        flight = cls._parse_flight(last.get("flight"))
+        try:
+            now = int(state.get("now") or time.time() * 1000)
+        except (TypeError, ValueError):
+            now = int(time.time() * 1000)
+        return {
+            "reward_rub": cls.micro_to_rub(last.get("reward")),
+            "land": int(flight.get("land") or 0),
+            "rescued": int(last.get("rescued") or 0),
+            "next_at": int(last.get("next_at") or 0),
+            "now": now,
+        }
+
+    # -- Surfing / YouTube (frontend surf-ui.mjs, youtube-ui.mjs) -----
+    # List: GET /api/surfing/ dan GET /api/youtube/ -> {campaigns:[...]}
+    # (atau bare list). Campaign minimal {id, title}. Reward kampanye
+    # dalam kopeck (/100 = RUB, asumsi satuan uang situs — sama seperti
+    # saldo); klaim Surfing mengembalikan {reward} yang diverifikasi
+    # via delta saldo. YouTube TIDAK PUNYA endpoint claim (jangan
+    # dikarang): kredit otomatis server setelah timer habis.
+
+    @staticmethod
+    def _campaigns(resp):
+        """Ambil list campaign dari respons list (dict["campaigns"]
+        atau bare list). Bentuk lain -> [] (pemanggil skip, bukan
+        crash)."""
+        if isinstance(resp, list):
+            return [c for c in resp if isinstance(c, dict)]
+        if isinstance(resp, dict):
+            for key in ("campaigns", "items", "list", "videos", "sites"):
+                value = resp.get(key)
+                if isinstance(value, list):
+                    return [c for c in value if isinstance(c, dict)]
+        return []
+
+    def surfing_list(self):
+        """GET /api/surfing/ -> (campaigns, status): status None kalau
+        OK, "relog" kalau sesi mati (401), "failed" kalau transport /
+        bukan JSON. List kosong ([]) + status None = memang tidak ada
+        kampanye — bukan error."""
+        resp = self.api("/api/surfing/", None, f"{KRONAZ_HOST}/surf")
+        if self.is_session_dead(resp):
+            return ([], "relog")
+        if isinstance(resp, dict) and ("_transport" in resp
+                                      or "_raw" in resp):
+            return ([], "failed")
+        return (self._campaigns(resp), None)
+
+    def surfing_start(self, campaign_id):
+        """POST /api/surfing/start {id} -> {id, left, openUrl,
+        isolatedWindow}."""
+        return self.api("/api/surfing/start", {"id": int(campaign_id)},
+                        f"{KRONAZ_HOST}/surf")
+
+    def surfing_pulse(self, campaign_id, window_open=True,
+                      visible_away=False):
+        """POST /api/surfing/pulse {id, windowOpen, visibleAway} —
+        heartbeat TIAP 2 DETIK selama view (frontend). state !=
+        'active' = view batal -> pemanggil cancel + berhenti."""
+        return self.api("/api/surfing/pulse",
+                        {"id": int(campaign_id), "windowOpen": bool(window_open),
+                         "visibleAway": bool(visible_away)},
+                        f"{KRONAZ_HOST}/surf")
+
+    def surfing_claim(self, campaign_id):
+        """POST /api/surfing/claim {id} -> {reward} (kopeck)."""
+        return self.api("/api/surfing/claim", {"id": int(campaign_id)},
+                        f"{KRONAZ_HOST}/surf")
+
+    def surfing_cancel(self, campaign_id):
+        """POST /api/surfing/cancel {id} (best-effort saat view batal)."""
+        return self.api("/api/surfing/cancel", {"id": int(campaign_id)},
+                        f"{KRONAZ_HOST}/surf")
+
+    def youtube_list(self):
+        """GET /api/youtube/ -> (campaigns, status), sama seperti
+        surfing_list: None = OK, "relog" = sesi mati, "failed" =
+        transport/bukan JSON."""
+        resp = self.api("/api/youtube/", None, f"{KRONAZ_HOST}/youtube")
+        if self.is_session_dead(resp):
+            return ([], "relog")
+        if isinstance(resp, dict) and ("_transport" in resp
+                                      or "_raw" in resp):
+            return ([], "failed")
+        return (self._campaigns(resp), None)
+
+    def youtube_start(self, campaign_id):
+        """POST /api/youtube/start {id} -> {id, left, openUrl}."""
+        return self.api("/api/youtube/start", {"id": int(campaign_id)},
+                        f"{KRONAZ_HOST}/youtube")
+
+    def youtube_cancel(self, campaign_id):
+        """POST /api/youtube/cancel {id} (best-effort saat batal)."""
+        return self.api("/api/youtube/cancel", {"id": int(campaign_id)},
+                        f"{KRONAZ_HOST}/youtube")
+
+    def open_url(self, url):
+        """GET URL advertiser/video (openUrl dari start) supaya server
+        melihat URL pernah dimuat — frontend membuka popup ke URL ini;
+        server BISA menolak klaim kalau URL tidak pernah dimuat.
+        -> True kalau HTTP 2xx/3xx, False kalau gagal (pemanggil tetap
+        lanjut + catat warning; isi URL tidak dipakai)."""
+        if not url:
+            return False
+        try:
+            r = self.session.get(url, headers=self._headers(
+                f"{KRONAZ_HOST}/"), timeout=KRONAZ_VIEW_OPEN_TIMEOUT_S)
+            return 200 <= r.status_code < 400
+        except requests.RequestException:
+            return False
+
+    # -- Mining collect + claim (frontend mining-ui.mjs) ----------------
+    # GET /api/mining -> {machines[], round, balances, room, config,
+    # enabled, preview, history, now}. Collect per mesin TERPASANG
+    # (x !== null) dengan blok >= 0,01: POST /api/mining/action
+    # {action:"collect", id, requestId} -> state mining lengkap yang
+    # baru. Sukses frontend: "Блоки собраны и учтены в текущем
+    # раунде". Collect TIDAK langsung menambah RUB — blok masuk
+    # hitungan ronde; RUB masuk saat settlement ronde (00:00/12:00
+    # MSK) berdasarkan share. Claim: POST /api/mining/action
+    # {action:"claim", requestId} (tanpa id) — toast "Награда
+    # переведена на баланс"; efeknya BELUM TERBUKTI (situs bilang
+    # reward masuk otomatis), jadi SELALU verifikasi via delta saldo.
+    # Aksi lain (buy/place/store/upgrade/expand/decor) DI LUAR SCOPE
+    # dan TIDAK PERNAH dipanggil engine ini (pembelian = transaksi,
+    # butuh persetujuan user per aksi).
+
+    def mining_state(self):
+        """GET /api/mining -> dict mentah (state lengkap)."""
+        return self.api("/api/mining", None, f"{KRONAZ_HOST}/mining")
+
+    def mining_action(self, action, extra=None):
+        """POST /api/mining/action {action, ...extra, requestId}.
+        HANYA dipakai untuk 'collect' dan 'claim' oleh engine."""
+        payload = {"action": action}
+        if extra:
+            payload.update(extra)
+        payload["requestId"] = str(uuid.uuid4())
+        return self.api("/api/mining/action", payload,
+                        f"{KRONAZ_HOST}/mining")
+
+    def mining_collect(self, machine_id):
+        """POST /api/mining/action {action:"collect", id}."""
+        return self.mining_action("collect", {"id": int(machine_id)})
+
+    def mining_claim(self):
+        """POST /api/mining/action {action:"claim"} (tanpa id)."""
+        return self.mining_action("claim")
+
+    @staticmethod
+    def mining_collectible_blocks(machine):
+        """Blok yang bisa dikumpulkan dari satu mesin, dari state
+        SEGAR (chargeUnits saat fetch): float, atau 0. Mesin di
+        inventaris (x null) tidak bekerja -> 0 walau charge ada."""
+        if not isinstance(machine, dict):
+            return 0.0
+        if machine.get("x") is None:
+            return 0.0
+        value = parse_decimal_lenient(machine.get("chargeUnits"))
+        return float(value) if value is not None else 0.0
+
+    @staticmethod
+    def mining_unclaimed_history(state):
+        """Entri history ronde yang reward-nya tertahan: claimed is
+        None DAN ronde sudah berakhir (ends <= now). -> list dict
+        {ends, amount, claimed}. amount dalam kopeck."""
+        if not isinstance(state, dict):
+            return []
+        history = state.get("history") or []
+        try:
+            now_ms = int(state.get("now") or time.time() * 1000)
+        except (TypeError, ValueError):
+            now_ms = int(time.time() * 1000)
+        out = []
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("claimed") is not None:
+                continue
+            try:
+                ends = int(entry.get("ends") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ends and ends <= now_ms:
+                out.append(entry)
+        return out
+
+    @staticmethod
+    def cooldown_s(state):
+        """Sisa cooldown Crane (detik) dari last.next_at - now."""
+        if not isinstance(state, dict):
+            return 0.0
+        last = state.get("last") or {}
+        try:
+            next_at = int(last.get("next_at") or 0)
+            now = int(state.get("now") or time.time() * 1000)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, (next_at - now) / 1000.0)
+
+    @staticmethod
+    def fall_wait_s(claim, now_ms=None):
+        """Berapa detik menunggu sampai Crane jatuh (land - now),
+        dibatasi KRONAZ_FALL_WAIT_MAX_S; kalau land tidak ada -> 2 dtk
+        (default script)."""
+        if not isinstance(claim, dict):
+            return 2.0
+        flight = KronazClient._parse_flight(claim.get("flight"))
+        land = int(flight.get("land") or 0)
+        if not land:
+            return 2.0
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        need = max(0.0, (land - now_ms) / 1000.0)
+        return min(need, float(KRONAZ_FALL_WAIT_MAX_S))
+
+    @staticmethod
+    def level_bonus_pct(state):
+        """Bonus level dari state Crane: levelBonuses[level-1] %."""
+        if not isinstance(state, dict):
+            return 0
+        try:
+            lvl = int(state.get("level") or 1)
+        except (TypeError, ValueError):
+            lvl = 1
+        bonuses = state.get("levelBonuses") or []
+        if 0 < lvl <= len(bonuses):
+            try:
+                return int(bonuses[lvl - 1])
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+
 def verify_reward(reported, balance_before, balance_after, raw_status):
     """-> "VERIFIED" | "ZERO_REWARD" | "UNVERIFIED" | "FAILED".
 
@@ -3251,12 +3925,1423 @@ class AvisoEngine:
 
 
 # --------------------------------------------------------------------------
+# Engine Kronaz (v4.2) — thread latar KETIGA, independen dari thread
+# Satoshion dan Aviso. Satu siklus: login -> bonus harian (1x/hari) ->
+# Crane (prepare -> solve Turnstile -> verify -> claim -> finish ->
+# verifikasi) -> Surfing -> YouTube -> Mining-Collect (+ Mining-Claim
+# kalau ada reward ronde tertahan) -> jeda singkat -> ulang. Tiap jenis
+# punya jadwal/throttle sendiri (Crane: next_crane_at dari cooldown +
+# 13-18 detik; Mining: cek tiap 30 menit); gagal satu jenis TIDAK
+# menghentikan jenis lain dan TIDAK menambah consecutive_fails utama
+# (hanya login + Crane yang dihitung — backoff 5 gagal beruntun tetap
+# berlaku untuk keduanya). Default STOPPED (KRONAZ_ENABLED=0);
+# start/stop lewat request_start/stop. Login yang kena PIN -> phase
+# "waiting_for_pin" (bukan blocked): engine berhenti mencoba login
+# sampai user kirim kode lewat /kronaz/control; tiap kode yang dikirim
+# memicu SATU percobaan login ulang (script TIDAK PUNYA endpoint kirim
+# PIN, jadi kode tidak bisa di-submit ke situs — kalau tantangan masih
+# muncul, engine kembali menunggu). Tantangan pictures/math/combined ->
+# blocked dengan alasan spesifik (loop berhenti, TIDAK ditebak).
+# WARYONO_API_KEY kosong + prepare butuh captcha -> task Crane
+# "waiting" dengan waiting_reason jelas, dicek ulang tiap 10 menit.
+# Letters/Jobs TIDAK dijalankan (unsupported — lihat snapshot).
+# --------------------------------------------------------------------------
+
+class KronazEngine:
+    KRONAZ_TASK_ORDER = ("crane", "bonus", "surfing", "youtube", "mining")
+    # Alasan unsupported — tampil di JSON + /status, BUKAN issues
+    # (keterbatasan yang diketahui, bukan error yang harus diperbaiki).
+    KRONAZ_UNSUPPORTED = {
+        "letters": ("Tidak didukung — harus baca isi surat lalu jawab "
+                    "soal pilihan ganda dengan benar; otomasi butuh "
+                    "pemahaman bacaan (non-deterministik) dan tidak ada "
+                    "endpoint klaim."),
+        "jobs": ("Tidak didukung — tiap tugas = kerja manual berbeda "
+                 "di situs advertiser + laporan + screenshot bukti + "
+                 "review manusia oleh advertiser; tidak ada jalan HTTP "
+                 "deterministik."),
+        "tap": ("Tap = game Crane — tidak ada endpoint /tap di frontend "
+                "(nol referensi 'tap'); kartu Tap memakai gambar Crane."),
+    }
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.started_at = time.time()
+        self.phase = "stopped"  # stopped|idle|login|running|waiting|backoff|blocked|waiting_for_pin
+        self.enabled = Config.kronaz_enabled
+        self.running = False
+        self.configured = Config.kronaz_configured()
+        self.username_masked = (mask_email(Config.kronaz_email)
+                                if Config.kronaz_email else "-")
+        self.balance = None
+        self.total_verified_claims = 0
+        self.total_verified_rub = 0.0
+        self.total_failed = 0
+        self.consecutive_fails = 0
+        self.backoff_cycle = 0
+        self.backoff_until = None
+        self.last_claim = None
+        self.history = []  # in-memory saja (tidak dicampur history lain)
+        self.log_lines = deque(maxlen=MAX_LOG_LINES)
+        self.last_tasks = {}  # crane/bonus -> {"outcome","detail","time"}
+        self.client = None
+        self.thread = None
+        self.blocked_reason = None
+        self.blocked_at = None
+        self.blocked_task = None  # "kronaz-login" | "kronaz-crane" | ...
+        # Crane menunggu key solver (prepare butuh Turnstile tapi
+        # WARYONO_API_KEY kosong): alasan jelas, bukan blocked.
+        self.waiting_reason = None
+        # Jadwal per jenis (epoch detik): Crane jalan kalau
+        # now >= next_crane_at (cooldown + 13-18 dtk setelah ronde).
+        self.next_crane_at = 0.0
+        # Mining: cek state paling cepat tiap 30 menit (throttle).
+        self.last_mining_check_at = None
+        # Ringkasan mining terakhir (untuk JSON + /status): blok
+        # terkumpul, share %, estimasi RUB ronde, settlement berikut.
+        self.mining_info = {}
+        # Klaim terverifikasi per jenis (crane/surfing/youtube/mining).
+        self.task_counts = {}
+        # State PIN (seperti Aviso v4.1): engine menunggu kode PIN.
+        self.pin_event = threading.Event()
+        self.pin_error = None
+        self.pin_requested_at = None
+        self.last_bonus_day = None
+
+    # -- log & state ------------------------------------------------------
+
+    def emit(self, text):
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
+        line = f"{stamp} {text}"
+        with self.lock:
+            self.log_lines.append(line)
+        log.info(text)
+
+    def _set_phase(self, phase):
+        with self.lock:
+            self.phase = phase
+
+    def _set_balance(self, value):
+        with self.lock:
+            if value is not None:
+                self.balance = value
+
+    def _set_last_task(self, task, outcome, detail, extra=None):
+        with self.lock:
+            info = {
+                "outcome": outcome,
+                "detail": detail,
+                "time": datetime.now(timezone.utc).astimezone().strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+            }
+            if extra:
+                info.update(extra)
+            self.last_tasks[task] = info
+
+    def _task_stats(self, task):
+        """Ringkasan per jenis untuk JSON: klaim terverifikasi + total
+        RUB (mining-collect tidak masuk sini — blok bukan RUB)."""
+        if task == "mining_claim":
+            # Klaim dicatat via _record_task("mining-claim", ...) yang
+            # memetakan tid -> "mining" (hanya klaim yang masuk counter
+            # RUB mining; collect tidak pernah memanggil _record_task).
+            counts = self.task_counts.get("mining", {})
+            return {
+                "verified_claims": counts.get("verified", 0),
+                "verified_rub": round(counts.get("verified_rub", 0.0), 4),
+            }
+        counts = self.task_counts.get(task, {})
+        stats = {
+            "verified_claims": counts.get("verified", 0),
+            "verified_rub": round(counts.get("verified_rub", 0.0), 4),
+        }
+        if task == "mining":
+            stats["blocks_collected"] = round(
+                self.mining_info.get("blocks_collected_total", 0.0), 4)
+            for key in ("round_share_pct", "round_estimate_rub",
+                        "round_ends", "round_collected"):
+                if self.mining_info.get(key) is not None:
+                    stats[key] = self.mining_info[key]
+        return stats
+
+    def _refresh_config(self):
+        """Baca ulang Config (env dibaca saat import; request_start
+        memanggil ini supaya test/patch Config ikut berlaku)."""
+        self.configured = Config.kronaz_configured()
+        self.username_masked = (mask_email(Config.kronaz_email)
+                                if Config.kronaz_email else "-")
+
+    # -- start / stop ("mode aman") ---------------------------------------
+
+    def request_start(self):
+        """Start manual (POST /kronaz/control atau tombol /status).
+        -> (ok, pesan)."""
+        with self.lock:
+            self._refresh_config()
+            if not self.configured:
+                return (False, "Isi KRONAZ_EMAIL dan KRONAZ_PASSWORD di "
+                               "Environment Variables Railway dulu, lalu "
+                               "tekan Start lagi.")
+            if self.thread is not None and self.thread.is_alive():
+                return (True, "Engine Kronaz sudah jalan.")
+            self.enabled = True
+            self.blocked_reason = None
+            self.blocked_at = None
+            self.blocked_task = None
+            self.waiting_reason = None
+            self.pin_event.clear()
+            self.pin_error = None
+            self.pin_requested_at = None
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self.run_loop,
+                                           daemon=True, name="kronaz-loop")
+            self.thread.start()
+            return (True, "Engine Kronaz dimulai.")
+
+    def request_stop(self):
+        """Stop manual. Task yang sedang jalan diselesaikan dulu sampai
+        titik cek berikutnya; thread keluar sendiri. -> (True, pesan)."""
+        with self.lock:
+            self.enabled = False
+            self.stop_event.set()
+            return (True, "Engine Kronaz dihentikan.")
+
+    def request_pin(self, code):
+        """Kirim kode PIN dari email (POST /kronaz/control atau
+        formulir di /status). Dipanggil dari thread Flask, bukan
+        thread engine — thread engine sedang menunggu di pin_event.
+        -> (ok, pesan). Kode TIDAK PERNAH ditulis ke log/JSON.
+
+        JUJUR: bot.php TIDAK PUNYA endpoint kirim PIN (tidak ada
+        /api/auth/2fa atau sejenisnya di script), jadi kode ini
+        TIDAK di-submit ke situs mana pun — kode hanya membuka blokir
+        supaya engine mencoba login SATU kali lagi. Kalau situs masih
+        minta PIN, engine kembali ke waiting_for_pin dan user kirim
+        kode terbaru. Jangan menebak endpoint PIN."""
+        code = (code or "").strip()
+        if not code:
+            return (False, "Kode PIN kosong.")
+        with self.lock:
+            if self.phase != "waiting_for_pin":
+                return (False, "Engine Kronaz tidak sedang menunggu "
+                               "kode PIN.")
+            if self.client is None:
+                return (False, "Engine Kronaz belum siap.")
+        self.pin_event.set()
+        self.emit("Kode PIN diterima — login Kronaz dicoba ulang "
+                  "sekali.")
+        return (True, "Kode PIN diterima, login Kronaz dicoba ulang "
+                      "sekali. (bot.php tidak punya endpoint kirim "
+                      "PIN — kalau situs masih minta PIN, kirim kode "
+                      "terbaru.)")
+
+    def start(self):
+        """Jalur boot (KRONAZ_ENABLED=1). Tidak jalan kalau kredensial
+        kosong — phase idle + pesan, bukan crash."""
+        if not self.enabled:
+            return
+        ok, msg = self.request_start()
+        if not ok:
+            self.emit(f"Kronaz: {msg}")
+            self._set_phase("idle")
+
+    # -- loop -------------------------------------------------------------
+
+    def _sleep_interruptible(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.stop_event.is_set():
+                return False
+            time.sleep(min(1.0, end - time.time()))
+        return not self.stop_event.is_set()
+
+    def _enter_backoff(self, reason):
+        delay_min = backoff_delay_min(self.backoff_cycle)
+        self.backoff_cycle += 1
+        self.consecutive_fails = 0
+        self.backoff_until = time.time() + delay_min * 60
+        self._set_phase("backoff")
+        self.emit(f"Kronaz: gagal {MAX_CONSECUTIVE_FAILS}x beruntun "
+                  f"({reason}) — jeda {delay_min} menit, lalu coba lagi "
+                  "otomatis. Bukan berhenti total.")
+        self._sleep_interruptible(delay_min * 60)
+        self.backoff_until = None
+
+    def _enter_blocked(self, reason, task=None):
+        """Tantangan yang tidak bisa di-solve (captcha pictures/math,
+        solver fatal, login captcha): laporkan blocked, loop berhenti.
+        TIDAK ditebak / di-solve. User tekan Start lagi setelah
+        tantangan di situs selesai. `task` = id task penyebab
+        ("kronaz-login" / "kronaz-crane") untuk banner /status."""
+        self.blocked_reason = reason
+        self.blocked_at = (datetime.now(timezone.utc).astimezone()
+                           .strftime("%Y-%m-%d %H:%M:%S"))
+        self.blocked_task = task or "kronaz-crane"
+        self._set_phase("blocked")
+        self.emit(f"Kronaz BLOCKED: {reason}")
+
+    def _make_record(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        return {
+            "uuid": f"kronaz-{task}-{int(time.time() * 1000)}",
+            "timestamp": time.time(),
+            "time": datetime.now(timezone.utc).astimezone().strftime(
+                "%Y-%m-%d %H:%M:%S"),
+            "task": f"kronaz-{task}",
+            "reported_reward": reported,
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "verification": verification,
+            "raw_status": raw_status,
+            "error": error,
+        }
+
+    def _record_task(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        record = self._make_record(task, reported, balance_before,
+                                   balance_after, verification, raw_status,
+                                   error)
+        with self.lock:
+            self.history.append(record)
+            self.history = self.history[-MAX_HISTORY:]
+            self.last_claim = record
+            if verification == "VERIFIED":
+                self.total_verified_claims += 1
+                self.total_verified_rub += reported
+                # Counter per jenis (kronaz-crane / kronaz-surfing /
+                # kronaz-youtube / kronaz-mining-claim) untuk JSON.
+                tid = task.split("-")[0]
+                counts = self.task_counts.setdefault(
+                    tid, {"verified": 0, "verified_rub": 0.0})
+                counts["verified"] += 1
+                counts["verified_rub"] += reported
+            elif verification == "FAILED":
+                self.total_failed += 1
+        return record
+
+    def verified_last_24h(self):
+        cutoff = time.time() - 24 * 3600
+        with self.lock:
+            return sum(
+                h.get("reported_reward", 0.0)
+                for h in self.history
+                if h.get("verification") == "VERIFIED"
+                and h.get("timestamp", 0) >= cutoff
+            )
+
+    def login_once(self):
+        """-> ("ok", user) | ("pin", None) | ("captcha", alasan)
+        | ("err", alasan)."""
+        self._set_phase("login")
+        self.emit("Login ke Kronaz...")
+        kind, payload = self.client.ensure_login(Config.kronaz_email,
+                                                 Config.kronaz_password)
+        if kind == "ok":
+            self.emit("Login Kronaz berhasil!")
+            return ("ok", payload)
+        if kind == "pin":
+            return ("pin", None)
+        if kind == "captcha":
+            return ("captcha", payload)
+        self.emit(f"Login Kronaz gagal: {payload}")
+        return ("err", payload)
+
+    def run_daily_bonus_once(self):
+        """Bonus harian 1x/hari kalender (seperti script: cek tanggal
+        tiap iterasi). -> ("ok", detail) | ("err", detail)
+        | ("relog", detail) | ("skip", None)."""
+        today = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+        if self.last_bonus_day == today:
+            return ("skip", None)
+        kind, detail = self.client.daily_bonus()
+        # Dicoba 1x/hari apa pun hasilnya (seperti script) — kecuali
+        # sesi mati (relog dulu, bonus dicoba lagi iterasi berikut).
+        if kind != "relog":
+            self.last_bonus_day = today
+        if kind == "ok":
+            self.emit(f"Bonus harian Kronaz: {detail}")
+        elif kind == "err":
+            self.emit(f"Bonus harian Kronaz gagal: {detail}")
+        return (kind, detail)
+
+    def _sleep_with_keepalive(self, seconds):
+        """Tidur interruptible dalam potongan <= 90 detik; tiap
+        potongan panggil GET /api/me ringan (keep-alive sesi, seperti
+        script v2). TIDAK ADA cache saldo 45 detik di sini — bacaan
+        saldo untuk verifikasi harus selalu segar (me() dipanggil
+        langsung saat dibutuhkan, bukan dari cache). -> False kalau
+        stop diminta."""
+        end = time.time() + seconds
+        while time.time() < end:
+            chunk = min(KRONAZ_KEEPALIVE_S, end - time.time())
+            if not self._sleep_interruptible(chunk):
+                return False
+            if time.time() < end and self.client is not None:
+                try:
+                    self.client.me()
+                except Exception:
+                    pass
+        return not self.stop_event.is_set()
+
+    def _solve_crane_turnstile(self, sitekey, action, cdata):
+        """Solve Turnstile Crane via Waryono (SOLVER_LOCK di dalam
+        solve_generic — solve tidak pernah jalan bersamaan dari dua
+        engine). -> (token, None) | (None, (kind, msg)) dengan kind
+        "fatal" | "rate" | "retry" (klasifikasi solver_err_map v2).
+        Token divalidasi aturan sol_tok v2 (panjang >= 100);
+        invalid -> retry, bukan dikirim ke situs."""
+        solver = WaryonoSolver(Config.waryono_key, requests.Session(),
+                               poll_interval=KRONAZ_SOLVER_POLL_S,
+                               timeout=KRONAZ_SOLVER_TIMEOUT_S)
+        for attempt in range(3):
+            if self.stop_event.is_set():
+                return (None, ("retry", "dihentikan"))
+            try:
+                token = solver.solve_generic(
+                    "turnstile", sitekey, "kronaz.com", self.emit,
+                    action=action, cdata=cdata)
+            except SolveError as e:
+                kind = classify_waryono_error(str(e))
+                if kind == "fatal":
+                    return (None, ("fatal", str(e)))
+                if kind == "rate":
+                    self.emit("Solver Waryono rate limit — tunggu 60 "
+                              f"detik (percobaan {attempt + 1}/3).")
+                    if not self._sleep_interruptible(60):
+                        return (None, ("retry", "dihentikan"))
+                    continue
+                self.emit(f"Solve Turnstile gagal ({e}) — coba lagi "
+                          f"({attempt + 1}/3).")
+                continue
+            if valid_turnstile_token(token):
+                return (token, None)
+            self.emit("Token Turnstile dari solver tidak valid "
+                      "(< 100 karakter / format salah) — coba lagi.")
+        return (None, ("retry", "solve Turnstile gagal 3x"))
+
+    def _crane_post_wait(self):
+        """Jeda setelah ronde (script v2): cooldown crane + acak
+        13-18 detik; kalau state gagal dibaca -> 20 + 13-18 detik."""
+        try:
+            state = self.client.crane_state()
+            wait = KronazClient.cooldown_s(state) if isinstance(
+                state, dict) else 0.0
+        except Exception:
+            wait = 0.0
+        base = wait if wait and wait > 0 else 20.0
+        return base + random.randint(KRONAZ_CD_MIN_S, KRONAZ_CD_MAX_S)
+
+    def run_crane_once(self):
+        """Satu ronde Crane (alur FRONTEND — crane-ui.mjs +
+        crane-captcha-ui.mjs, bukan script v2 mentah): state -> gate
+        aktivasi -> tunggu cooldown -> prepare -> (solve Turnstile via
+        Waryono kalau required + verify) -> claim {captcha:{id}} ->
+        tunggu jatuh -> finish -> verifikasi (last.id == claimId DAN
+        reward > 0, aturan v2) + delta saldo.
+        -> ("ok", jeda_pasca_ronde) | ("wait", detik) | ("failed", alasan)
+        | ("relog", 0) | ("blocked", alasan) | ("waiting", alasan)
+        | ("locked", alasan) | ("stop", 0)."""
+        state = self.client.crane_state()
+        if (not isinstance(state, dict) or "_transport" in state
+                or "_raw" in state):
+            reason = (KronazClient._err_text(state)
+                      if isinstance(state, dict) else "state error")
+            return ("failed", f"Crane: state error ({reason})")
+        if KronazClient.is_session_dead(state):
+            return ("relog", 0)
+        if KronazClient._looks_like_captcha(
+                json.dumps(state, ensure_ascii=False)):
+            return ("blocked", "Crane: tantangan captcha di /api/crane")
+
+        required, completed = KronazClient.crane_access(state)
+        if completed < required:
+            return ("locked",
+                    f"Crane belum aktif: {completed}/{required} tugas — "
+                    "selesaikan tugas dulu (aktivasi kran), bukan spam "
+                    "claim.")
+
+        cooldown = KronazClient.cooldown_s(state)
+        if cooldown > 0.5:
+            self.emit(f"Crane: cooldown {cooldown:.0f} detik.")
+            if not self._sleep_with_keepalive(cooldown):
+                return ("stop", 0)
+
+        balance_before = KronazClient.balance_rub(self.client.me())
+        self._set_balance(balance_before)
+
+        request_id = str(uuid.uuid4())
+        captcha = None
+        captcha_token = None
+        prep = self.client.crane_prepare(request_id)
+        if KronazClient.is_session_dead(prep):
+            return ("relog", 0)
+        if isinstance(prep, dict) and "_transport" in prep:
+            return ("failed", f"Crane: prepare gagal "
+                             f"({KronazClient._err_text(prep)})")
+        if isinstance(prep, dict) and prep.get("required"):
+            challenge = prep
+            ctype = challenge.get("type") or ""
+            kind = (challenge.get("secondaryType") if ctype == "combined"
+                    else ctype)
+            if kind != "turnstile":
+                return ("blocked",
+                        f"Crane: tantangan '{kind}' — solver Turnstile "
+                        "tidak bisa (butuh pilih gambar / jawab soal), "
+                        "jangan tebak.")
+            sitekey = (challenge.get("siteKey") or "").strip()
+            nonce = (challenge.get("nonce")
+                     or challenge.get("cData") or "")
+            action = challenge.get("action") or "crane_claim"
+            if not sitekey:
+                return ("failed", "Crane: prepare butuh captcha tapi "
+                                  "sitekey kosong.")
+            if not Config.waryono_key:
+                return ("waiting",
+                        "WARYONO_API_KEY belum diisi — isi key Waryono "
+                        "di Railway (atau ketik /dailycheckin di "
+                        "@ski_control_api_Bot untuk token gratis), lalu "
+                        "Crane lanjut otomatis.")
+            token, err = self._solve_crane_turnstile(sitekey, action,
+                                                     nonce)
+            if err is not None:
+                err_kind, msg = err
+                if err_kind == "fatal":
+                    return ("blocked",
+                            f"Crane: solver Waryono fatal ({msg})")
+                return ("failed", f"Crane: solve Turnstile gagal ({msg})")
+            # Verifikasi captcha dulu (alur frontend). Kalau endpoint
+            # verify tidak ada (404/unknown), fallback ke captchaToken
+            # gaya script v2 — hanya dalam kasus itu (captcha objek
+            # TIDAK diisi supaya claim mengirim captchaToken).
+            ver = self.client.crane_captcha_verify(
+                request_id, {"id": challenge.get("id"), "token": token})
+            if isinstance(ver, dict) and ver.get("error"):
+                err_text = KronazClient._err_text(ver)
+                code = ver.get("_code")
+                if code == 404 or "not found" in err_text.lower() \
+                        or "unknown" in err_text.lower():
+                    self.emit("Verify captcha tidak tersedia (404) — "
+                              "fallback captchaToken gaya script v2.")
+                    captcha_token = token
+                else:
+                    return ("failed",
+                            "Crane: verifikasi captcha gagal "
+                            f"({err_text})")
+            elif isinstance(ver, dict) and "_transport" in ver:
+                return ("failed",
+                        "Crane: verifikasi captcha gagal "
+                        f"({KronazClient._err_text(ver)})")
+            else:
+                captcha = {"id": challenge.get("id")}
+        elif isinstance(prep, dict) and prep.get("error"):
+            return ("failed",
+                    f"Crane: prepare gagal "
+                    f"({KronazClient._err_text(prep)})")
+
+        # Claim (coba sampai 6x, jeda 1,5 detik — seperti script).
+        claim_resp = None
+        last_err = "claim gagal"
+        for attempt in range(KRONAZ_MAX_CLAIM_TRIES):
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            claim_resp = self.client.crane_claim(
+                request_id, captcha=captcha, captcha_token=captcha_token)
+            if KronazClient.is_session_dead(claim_resp):
+                return ("relog", 0)
+            if KronazClient._looks_like_captcha(
+                    json.dumps(claim_resp, ensure_ascii=False)):
+                return ("blocked", "Crane: tantangan captcha saat claim")
+            if (isinstance(claim_resp, dict)
+                    and isinstance(claim_resp.get("claim"), dict)):
+                break
+            last_err = KronazClient._err_text(claim_resp)
+            if attempt < KRONAZ_MAX_CLAIM_TRIES - 1:
+                if not self._sleep_interruptible(1.5):
+                    return ("stop", 0)
+        else:
+            claim_resp = None
+        if not (isinstance(claim_resp, dict)
+                and isinstance(claim_resp.get("claim"), dict)):
+            self.emit(f"Crane: claim gagal — {last_err}")
+            # Seperti script: state segar -> cooldown-nya, atau 20 dtk.
+            fresh = self.client.crane_state()
+            wait = 20.0
+            if isinstance(fresh, dict) and "_transport" not in fresh:
+                wait = KronazClient.cooldown_s(fresh) or 20.0
+            return ("wait", wait)
+
+        claim = claim_resp["claim"]
+        cid = claim.get("id")
+        if not cid:
+            return ("failed", "Crane: claim id kosong")
+        lvl = state.get("level", 1)
+        bpct = KronazClient.level_bonus_pct(state)
+        reported = KronazClient.micro_to_rub(claim.get("reward"))
+        now_ms = claim_resp.get("now")
+        try:
+            now_ms = int(now_ms) if now_ms is not None else None
+        except (TypeError, ValueError):
+            now_ms = None
+        need = KronazClient.fall_wait_s(claim, now_ms)
+        self.emit(f"Crane: jatuh {need:.1f} detik (level {lvl} bonus "
+                  f"+{bpct}% · reward "
+                  f"{reported if reported is not None else '?'} RUB).")
+        if not self._sleep_with_keepalive(need + KRONAZ_FALL_WAIT_EXTRA_S):
+            return ("stop", 0)
+
+        # Finish (coba sampai 4x; "ещё продолжается"/"Падение" =
+        # masih jatuh — tunggu 0,7 detik lalu ulang).
+        finish_raw = ""
+        for attempt in range(KRONAZ_MAX_FINISH_TRIES):
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            finish_raw = self.client.crane_finish(cid)
+            text = (finish_raw if isinstance(finish_raw, str)
+                    else json.dumps(finish_raw, ensure_ascii=False))
+            if "ещё продолжается" in text or "Падение" in text:
+                if not self._sleep_interruptible(0.7):
+                    return ("stop", 0)
+                continue
+            break
+        if KronazClient._looks_like_captcha(
+                finish_raw if isinstance(finish_raw, str) else ""):
+            return ("blocked", "Crane: tantangan captcha saat finish")
+
+        # Verifikasi v2: last.id == claimId DAN reward > 0 (+ delta).
+        st = KronazClient.claimed_state(self.client.crane_state(), cid)
+        balance_after = KronazClient.balance_rub(self.client.me())
+        self._set_balance(balance_after)
+        done = bool(st and (st["reward_rub"] or 0) > 0)
+        rep = st["reward_rub"] if st else reported
+        ver_reported, ver = verify_task_reward(rep, balance_before,
+                                               balance_after)
+        if done and ver == "VERIFIED":
+            self.waiting_reason = None
+            self._record_task("crane", ver_reported, balance_before,
+                              balance_after, ver,
+                              f"crane: reward {ver_reported} RUB", None)
+            self.emit(f"Crane: selesai — VERIFIED, "
+                      f"+{ver_reported} RUB.")
+            return ("ok", self._crane_post_wait())
+        reason = (f"finish gagal: {KronazClient._err_text(finish_raw)}"
+                  if not done else
+                  "reward tidak terverifikasi dari saldo")
+        self._record_task("crane", ver_reported, balance_before,
+                          balance_after,
+                          "FAILED" if not done else ver,
+                          f"crane: {reason[:120]}", reason)
+        self.emit(f"Crane: {reason}")
+        return ("failed", f"Crane: {reason}")
+
+    def _run_surf_view(self, campaign_id, title):
+        """Satu view Surfing (frontend surf-ui.mjs): start -> GET
+        openUrl -> pulse tiap 2 detik sampai timer habis -> claim ->
+        verifikasi delta saldo. -> (True, detail) | (False, "relog" |
+        "stop" | alasan)."""
+        balance_before = KronazClient.balance_rub(self.client.me())
+        start = self.client.surfing_start(campaign_id)
+        if KronazClient.is_session_dead(start):
+            return (False, "relog")
+        if not isinstance(start, dict) or "_transport" in start \
+                or start.get("error"):
+            return (False, f"start gagal: "
+                           f"{KronazClient._err_text(start)}")
+        left = start.get("left")
+        try:
+            left = float(left) if left is not None else 0.0
+        except (TypeError, ValueError):
+            left = 0.0
+        open_url = start.get("openUrl")
+        if open_url:
+            if not self.client.open_url(open_url):
+                self.emit(f"Surfing {title}: openUrl gagal dimuat "
+                          "(server bisa menolak klaim) — tetap coba.")
+        else:
+            self.emit(f"Surfing {title}: start tanpa openUrl — "
+                      "tetap coba.")
+        view_id = start.get("id") or campaign_id
+        deadline = time.time() + max(left, 0) + 30  # pengaman
+        while left > 0:
+            if self.stop_event.is_set():
+                self.client.surfing_cancel(view_id)
+                return (False, "stop")
+            if time.time() > deadline:
+                self.client.surfing_cancel(view_id)
+                return (False, "timer view habis tanpa selesai")
+            if not self._sleep_interruptible(KRONAZ_SURF_PULSE_S):
+                self.client.surfing_cancel(view_id)
+                return (False, "stop")
+            pulse = self.client.surfing_pulse(view_id, True, False)
+            if KronazClient.is_session_dead(pulse):
+                return (False, "relog")
+            if isinstance(pulse, dict) and pulse.get("state") \
+                    and pulse.get("state") != "active":
+                self.client.surfing_cancel(view_id)
+                return (False,
+                        f"view batal (state {pulse.get('state')})")
+            if isinstance(pulse, dict) and pulse.get("left") is not None:
+                try:
+                    left = float(pulse.get("left"))
+                except (TypeError, ValueError):
+                    left = max(0.0, left - KRONAZ_SURF_PULSE_S)
+            else:
+                left = max(0.0, left - KRONAZ_SURF_PULSE_S)
+        # Timer habis -> heartbeat terakhir lalu claim (frontend).
+        self.client.surfing_pulse(view_id, True, False)
+        claim = self.client.surfing_claim(view_id)
+        if KronazClient.is_session_dead(claim):
+            return (False, "relog")
+        if not isinstance(claim, dict) or "_transport" in claim \
+                or claim.get("error"):
+            return (False, f"claim gagal: "
+                           f"{KronazClient._err_text(claim)}")
+        reported = None
+        reward_raw = claim.get("reward")
+        if reward_raw is not None:
+            parsed = parse_decimal_lenient(reward_raw)
+            reported = (parsed / 100.0) if parsed is not None else None
+        balance_after = KronazClient.balance_rub(self.client.me())
+        self._set_balance(balance_after)
+        ver_reported, ver = verify_task_reward(reported, balance_before,
+                                               balance_after)
+        if ver == "VERIFIED":
+            self._record_task("surfing", ver_reported, balance_before,
+                              balance_after, ver,
+                              f"surfing: {title} +{ver_reported} RUB",
+                              None)
+            self.emit(f"Surfing {title}: VERIFIED +{ver_reported} RUB.")
+            return (True, f"+{ver_reported} RUB")
+        self._record_task("surfing", ver_reported, balance_before,
+                          balance_after, ver,
+                          f"surfing: {title} {ver}", None)
+        return (False, f"{title}: reward tidak terverifikasi ({ver})")
+
+    def run_surfing_once(self):
+        """Satu putaran Surfing: list -> tiap kampanye view+claim.
+        Gagal satu kampanye TIDAK menghentikan kampanye lain dan TIDAK
+        menambah consecutive_fails utama. Task note di-set di sini.
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan) | ("relog", 0)
+        | ("stop", 0)."""
+        campaigns, status = self.client.surfing_list()
+        if status == "relog":
+            return ("relog", 0)
+        if status == "failed":
+            self._set_last_task("surfing", "failed",
+                                "Surfing: daftar kampanye gagal dibaca.",
+                                self._task_stats("surfing"))
+            return ("failed", "daftar surfing gagal dibaca")
+        if not campaigns:
+            self._set_last_task(
+                "surfing", "empty",
+                "Surfing: tidak ada kampanye tersedia.",
+                self._task_stats("surfing"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for camp in campaigns:
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            cid = camp.get("id")
+            if cid is None:
+                continue
+            title = camp.get("title") or f"#{cid}"
+            ok, detail = self._run_surf_view(cid, title)
+            if ok:
+                verified += 1
+            elif detail == "relog":
+                return ("relog", 0)
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"Surfing {title}: gagal ({detail}).")
+        if verified:
+            detail = (f"Surfing: {verified} kampanye terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("surfing", "ok", detail,
+                                self._task_stats("surfing"))
+            return ("ok", verified)
+        if failed:
+            detail = (f"Surfing: {failed} kampanye gagal, tidak ada "
+                      "yang terverifikasi.")
+            self._set_last_task("surfing", "failed", detail,
+                                self._task_stats("surfing"))
+            return ("failed", detail)
+        self._set_last_task("surfing", "empty",
+                            "Surfing: tidak ada kampanye tersedia.",
+                            self._task_stats("surfing"))
+        return ("empty", 0)
+
+    def _run_youtube_view(self, campaign_id, title):
+        """Satu view YouTube (frontend youtube-ui.mjs): start -> GET
+        openUrl -> tunggu timer -> verifikasi delta saldo. TIDAK ADA
+        endpoint claim — kredit otomatis server setelah timer habis;
+        kalau tidak ada kredit, laporkan belum terverifikasi, BUKAN
+        sukses. -> (True, detail) | (False, "relog" | "stop" | alasan)."""
+        balance_before = KronazClient.balance_rub(self.client.me())
+        start = self.client.youtube_start(campaign_id)
+        if KronazClient.is_session_dead(start):
+            return (False, "relog")
+        if not isinstance(start, dict) or "_transport" in start \
+                or start.get("error"):
+            return (False, f"start gagal: "
+                           f"{KronazClient._err_text(start)}")
+        left = start.get("left")
+        try:
+            left = float(left) if left is not None else 30.0
+        except (TypeError, ValueError):
+            left = 30.0
+        left = min(max(left, 0.0), 300.0)
+        open_url = start.get("openUrl")
+        if open_url:
+            if not self.client.open_url(open_url):
+                self.emit(f"YouTube {title}: openUrl gagal dimuat — "
+                          "tetap tunggu timer.")
+        if left > 0:
+            # Frontend tidak me-embed player (video dibuka di popup):
+            # tunggu timer dengan keep-alive ringan.
+            if not self._sleep_with_keepalive(left):
+                self.client.youtube_cancel(start.get("id") or campaign_id)
+                return (False, "stop")
+        balance_after = KronazClient.balance_rub(self.client.me())
+        self._set_balance(balance_after)
+        ver_reported, ver = verify_task_reward(None, balance_before,
+                                               balance_after)
+        if ver == "VERIFIED":
+            self._record_task("youtube", ver_reported, balance_before,
+                              balance_after, ver,
+                              f"youtube: {title} +{ver_reported} RUB",
+                              None)
+            self.emit(f"YouTube {title}: VERIFIED +{round(ver_reported, 4)} "
+                      "RUB (kredit otomatis server).")
+            return (True, f"+{ver_reported} RUB")
+        self._record_task("youtube", ver_reported, balance_before,
+                          balance_after, ver,
+                          f"youtube: {title} {ver}", None)
+        return (False, f"{title}: tidak ada kredit terdeteksi setelah "
+                       "timer — belum terverifikasi, bukan sukses.")
+
+    def run_youtube_once(self):
+        """Satu putaran YouTube: list -> tiap video start+tunggu+
+        verifikasi delta. Sama seperti Surfing: gagal satu video tidak
+        menghentikan yang lain, tidak menambah consecutive_fails.
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan) | ("relog", 0)
+        | ("stop", 0)."""
+        campaigns, status = self.client.youtube_list()
+        if status == "relog":
+            return ("relog", 0)
+        if status == "failed":
+            self._set_last_task("youtube", "failed",
+                                "YouTube: daftar video gagal dibaca.",
+                                self._task_stats("youtube"))
+            return ("failed", "daftar YouTube gagal dibaca")
+        if not campaigns:
+            self._set_last_task(
+                "youtube", "empty",
+                "YouTube: tidak ada video tersedia.",
+                self._task_stats("youtube"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for camp in campaigns:
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            cid = camp.get("id")
+            if cid is None:
+                continue
+            title = camp.get("title") or f"#{cid}"
+            ok, detail = self._run_youtube_view(cid, title)
+            if ok:
+                verified += 1
+            elif detail == "relog":
+                return ("relog", 0)
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"YouTube {title}: gagal ({detail}).")
+        if verified:
+            detail = (f"YouTube: {verified} video terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("youtube", "ok", detail,
+                                self._task_stats("youtube"))
+            return ("ok", verified)
+        if failed:
+            detail = (f"YouTube: {failed} video gagal, tidak ada yang "
+                      "terverifikasi.")
+            self._set_last_task("youtube", "failed", detail,
+                                self._task_stats("youtube"))
+            return ("failed", detail)
+        self._set_last_task("youtube", "empty",
+                            "YouTube: tidak ada video tersedia.",
+                            self._task_stats("youtube"))
+        return ("empty", 0)
+
+    def _update_mining_info(self, state, blocks_collected_total):
+        """Simpan ringkasan mining terakhir untuk JSON + /status. Blok
+        BUKAN RUB — jangan pernah dijumlah ke total_verified_rub."""
+        round_info = (state or {}).get("round") or {}
+        info = dict(self.mining_info)
+        info["blocks_collected_total"] = round(
+            info.get("blocks_collected_total", 0.0)
+            + blocks_collected_total, 4)
+        try:
+            info["round_collected"] = float(round_info.get("collected")) \
+                if round_info.get("collected") is not None else None
+        except (TypeError, ValueError):
+            info["round_collected"] = None
+        try:
+            share = round_info.get("share")
+            info["round_share_pct"] = float(share) \
+                if share is not None else None
+        except (TypeError, ValueError):
+            info["round_share_pct"] = None
+        est = parse_decimal_lenient(round_info.get("estimate"))
+        info["round_estimate_rub"] = (round(float(est) / 100.0, 4)
+                                      if est is not None else None)
+        ends = round_info.get("ends")
+        info["round_ends"] = None
+        if ends:
+            try:
+                info["round_ends"] = datetime.fromtimestamp(
+                    int(ends) / 1000, tz=timezone.utc).astimezone(
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+            except (TypeError, ValueError, OSError):
+                info["round_ends"] = None
+        self.mining_info = info
+
+    def _run_mining_claim(self, state):
+        """Klaim reward ronde tertahan (history claimed=null + ronde
+        sudah berakhir) — SATU KALI per putaran. Verifikasi via delta
+        saldo /api/me sebelum vs sesudah. -> ("claimed", note) |
+        ("noeffect", note) | ("error", note) | ("none", None).
+        TIDAK PERNAH laporkan RUB tanpa bukti delta saldo."""
+        unclaimed = KronazClient.mining_unclaimed_history(state)
+        if not unclaimed:
+            return ("none", None)
+        expected_kopeck = 0.0
+        for entry in unclaimed:
+            value = parse_decimal_lenient(entry.get("amount"))
+            if value is not None:
+                expected_kopeck += float(value)
+        expected_rub = expected_kopeck / 100.0
+        balance_before = KronazClient.balance_rub(self.client.me())
+        resp = self.client.mining_claim()
+        if KronazClient.is_session_dead(resp):
+            return ("relog", "claim gagal: sesi mati (re-login dulu)")
+        if not isinstance(resp, dict) or "_transport" in resp \
+                or resp.get("error"):
+            err = f"claim gagal: {KronazClient._err_text(resp)}"
+            self._set_last_task("mining_claim", "failed",
+                                f"Mining Claim: {err}.",
+                                self._task_stats("mining_claim"))
+            return ("error", err)
+        balance_after = KronazClient.balance_rub(self.client.me())
+        self._set_balance(balance_after)
+        if balance_before is None or balance_after is None:
+            self._set_last_task(
+                "mining_claim", "failed",
+                "Mining Claim: claim dipanggil, tapi saldo tidak terbaca "
+                "— tidak bisa verifikasi, bukan sukses.",
+                self._task_stats("mining_claim"))
+            return ("noeffect", "claim dipanggil, tapi saldo tidak "
+                                "terbaca — tidak bisa verifikasi, bukan "
+                                "sukses.")
+        delta = balance_after - balance_before
+        if delta > EPSILON and delta >= expected_rub - EPSILON:
+            self._record_task("mining-claim", delta, balance_before,
+                              balance_after, "VERIFIED",
+                              "mining-claim: langsung ke saldo", None)
+            self._set_last_task(
+                "mining_claim", "verified",
+                f"Mining Claim: klaim langsung ke saldo TERBUKTI "
+                f"+{delta} RUB.",
+                self._task_stats("mining_claim"))
+            self.emit(f"Mining: claim TERBUKTI — +{delta} RUB langsung "
+                      "ke saldo.")
+            return ("claimed",
+                    f"klaim langsung ke saldo TERBUKTI +{delta} RUB")
+        if delta > EPSILON:
+            self._record_task("mining-claim", delta, balance_before,
+                              balance_after, "VERIFIED",
+                              "mining-claim: langsung ke saldo (sebagian)",
+                              None)
+            self._set_last_task(
+                "mining_claim", "verified",
+                f"Mining Claim: klaim langsung ke saldo +{delta} RUB "
+                f"(ekspektasi {expected_rub} RUB).",
+                self._task_stats("mining_claim"))
+            return ("claimed", f"klaim langsung ke saldo +{delta} RUB "
+                               f"(ekspektasi {expected_rub} RUB)")
+        self._set_last_task(
+            "mining_claim", "failed",
+            "Mining Claim: claim tidak berpengaruh (saldo tidak naik) — "
+            "settlement otomatis 12 jam tetap jadi timing situs dan "
+            "tidak bisa dipaksa.",
+            self._task_stats("mining_claim"))
+        return ("noeffect", "claim tidak berpengaruh (saldo tidak "
+                            "naik) — settlement otomatis 12 jam tetap "
+                            "jadi timing situs dan tidak bisa dipaksa.")
+
+    def run_mining_once(self):
+        """Satu putaran Mining-Collect (+ Mining-Claim kalau ada reward
+        ronde tertahan). Throttle: cek state paling cepat tiap 30 menit
+        (HARUS < ~3 jam: storage penuh -> akumulasi berhenti).
+        Urutan: claim ronde tertahan dulu (SATU KALI), lalu collect
+        mesin terpasang (x !== null) dengan blok >= 0,01; verifikasi
+        collect: charge reset + round.collected naik. Collect TIDAK
+        menambah RUB langsung — blok masuk hitungan ronde.
+        -> ("ok", n_collect) | ("empty", 0) | ("failed", alasan)
+        | ("relog", 0) | ("skip", None) | ("stop", 0)."""
+        now = time.time()
+        if (self.last_mining_check_at is not None
+                and now - self.last_mining_check_at
+                < KRONAZ_MINING_CHECK_INTERVAL_S):
+            return ("skip", None)
+        self.last_mining_check_at = now
+        state = self.client.mining_state()
+        if not isinstance(state, dict):
+            self._set_last_task("mining", "failed",
+                                "Mining: state gagal dibaca.",
+                                self._task_stats("mining"))
+            return ("failed", "state mining gagal dibaca")
+        if "_transport" in state or "_raw" in state:
+            self._set_last_task(
+                "mining", "failed",
+                f"Mining: state gagal dibaca "
+                f"({KronazClient._err_text(state)}).",
+                self._task_stats("mining"))
+            return ("failed", "state mining gagal dibaca")
+        if state.get("_code") == 428:
+            self._set_last_task(
+                "mining", "failed",
+                "Mining: email akun belum dikonfirmasi (HTTP 428) — "
+                "konfirmasi email dulu, lalu Mining jalan.",
+                self._task_stats("mining"))
+            return ("failed", "email belum dikonfirmasi (428)")
+        if state.get("preview") is True:
+            self._set_last_task(
+                "mining", "failed",
+                "Mining: mode preview/tes aktif — engine MENOLAK jalan "
+                "(dana/reward tes, bukan rubel asli).",
+                self._task_stats("mining"))
+            return ("failed", "mode preview/tes — engine menolak jalan")
+        if state.get("enabled") is False:
+            self._set_last_task(
+                "mining", "failed",
+                "Mining: mining ditutup sementara (enabled=false).",
+                self._task_stats("mining"))
+            return ("failed", "mining ditutup sementara")
+        self._update_mining_info(state, 0.0)
+        # Claim ronde tertahan dulu (kalau ada) — SATU KALI.
+        claim_outcome, claim_note = self._run_mining_claim(state)
+        if claim_outcome == "relog":
+            return ("relog", 0)
+        if claim_outcome in ("claimed", "noeffect", "error"):
+            # State bisa berubah setelah claim -> baca ulang sekali.
+            fresh = self.client.mining_state()
+            if (isinstance(fresh, dict) and "_transport" not in fresh
+                    and "_raw" not in fresh):
+                state = fresh
+                self._update_mining_info(state, 0.0)
+        machines = state.get("machines") or []
+        placed = [m for m in machines if isinstance(m, dict)
+                  and m.get("x") is not None]
+        if not placed:
+            if claim_outcome == "claimed":
+                detail = ("Mining: tidak ada mesin terpasang — "
+                          f"{claim_note}")
+                self._set_last_task("mining", "ok", detail,
+                                    self._task_stats("mining"))
+                return ("ok", 0)
+            if claim_outcome in ("error", "noeffect"):
+                detail = ("Mining: tidak ada mesin terpasang — "
+                          f"{claim_note}")
+                self._set_last_task("mining", "failed", detail,
+                                    self._task_stats("mining"))
+                return ("failed", detail)
+            self._set_last_task(
+                "mining", "empty",
+                "Mining: tidak ada mesin terpasang — pasang mesin "
+                "gratis/beli di situs dulu (pembelian TIDAK otomatis).",
+                self._task_stats("mining"))
+            return ("empty", 0)
+        round_info = state.get("round") or {}
+        collected_before = round_info.get("collected")
+        try:
+            collected_before = float(collected_before) \
+                if collected_before is not None else None
+        except (TypeError, ValueError):
+            collected_before = None
+        collected = 0
+        collected_blocks = 0.0
+        failed = 0
+        for machine in placed:
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            blocks = KronazClient.mining_collectible_blocks(machine)
+            if blocks < KRONAZ_MINING_COLLECT_MIN_BLOCKS:
+                continue
+            mid = machine.get("id")
+            resp = self.client.mining_collect(mid)
+            if KronazClient.is_session_dead(resp):
+                return ("relog", 0)
+            if not isinstance(resp, dict) or "_transport" in resp \
+                    or resp.get("error"):
+                failed += 1
+                self.emit(f"Mining: collect mesin {mid} gagal "
+                          f"({KronazClient._err_text(resp)}).")
+                continue
+            new_machines = resp.get("machines") or []
+            new_machine = next(
+                (m for m in new_machines if isinstance(m, dict)
+                 and m.get("id") == mid), None)
+            new_charge = (
+                KronazClient.mining_collectible_blocks(new_machine)
+                if new_machine is not None else None)
+            new_round = resp.get("round") or {}
+            try:
+                new_collected = float(new_round.get("collected")) \
+                    if new_round.get("collected") is not None else None
+            except (TypeError, ValueError):
+                new_collected = None
+            charge_reset = (new_charge is not None and new_charge
+                            < KRONAZ_MINING_COLLECT_MIN_BLOCKS)
+            collected_up = (collected_before is not None
+                            and new_collected is not None
+                            and new_collected > collected_before)
+            if charge_reset and collected_up:
+                collected += 1
+                collected_blocks += blocks
+                collected_before = new_collected
+                self.emit(f"Mining: collect mesin {mid} OK — {blocks} "
+                          "blok masuk hitungan ronde.")
+            else:
+                failed += 1
+                self.emit(f"Mining: collect mesin {mid} tidak "
+                          "terverifikasi (charge tidak reset / collected "
+                          "tidak naik) — laporkan gagal, bukan sukses.")
+            state = resp
+            self._update_mining_info(state, 0.0)
+        self.mining_info["blocks_collected_total"] = round(
+            self.mining_info.get("blocks_collected_total", 0.0)
+            + collected_blocks, 4)
+        detail = (f"Mining: {collected} mesin ter-collect "
+                  f"({collected_blocks} blok masuk ronde)")
+        if failed:
+            detail += f", {failed} gagal"
+        if claim_note:
+            detail += f"; {claim_note}"
+        if collected or claim_outcome == "claimed":
+            self._set_last_task("mining", "ok", detail,
+                                self._task_stats("mining"))
+            return ("ok", collected)
+        if failed or claim_outcome in ("error", "noeffect"):
+            # Claim tidak berpengaruh / error: laporkan jujur sebagai
+            # failed supaya user tahu settlement otomatis 12 jam tidak
+            # bisa dipaksa (bukan disembunyikan sebagai "ok").
+            self._set_last_task("mining", "failed", detail,
+                                self._task_stats("mining"))
+            return ("failed", detail)
+        self._set_last_task("mining", "empty",
+                            "Mining: tidak ada mesin dengan blok >= 0,01.",
+                            self._task_stats("mining"))
+        return ("empty", 0)
+
+    def run_loop(self):
+        """Loop utama Kronaz. Berjalan sampai stop / proses mati.
+        Login yang kena PIN -> menunggu kode dari user
+        (waiting_for_pin), bukan berhenti total; tiap kode yang
+        dikirim memicu SATU percobaan login ulang. Satu siklus:
+        bonus -> Crane (kalau jadwal tiba) -> Surfing -> YouTube ->
+        Mining (throttle 30 menit) -> jeda 30-60 detik -> ulang.
+        Gagal Surfing/YouTube/Mining TIDAK menambah consecutive_fails
+        utama (hanya login + Crane yang dihitung)."""
+        self._refresh_config()
+        if not self.configured:
+            self._set_phase("idle")
+            self.emit("Kronaz idle: isi KRONAZ_EMAIL dan KRONAZ_PASSWORD "
+                      "di Environment Variables Railway, lalu tekan Start.")
+            return
+        self.client = KronazClient(self.emit)
+        self.running = True
+        self._set_phase("running")
+        self.emit(f"Engine Kronaz dimulai (email: "
+                  f"{self.username_masked}).")
+        logged_in = False
+        try:
+            while not self.stop_event.is_set():
+                if not logged_in:
+                    kind, payload = self.login_once()
+                    if kind == "pin":
+                        # Login dari perangkat/IP baru memicu PIN
+                        # email (seperti Aviso). JANGAN spam login
+                        # (tiap percobaan bisa kirim PIN baru):
+                        # tunggu PIN dari user, tanpa retry otomatis.
+                        # pin_error TIDAK dihapus di sini: kalau
+                        # percobaan login ulang setelah PIN masih kena
+                        # tantangan, pesannya harus tetap tampil.
+                        self._set_phase("waiting_for_pin")
+                        self.pin_requested_at = (
+                            datetime.now(timezone.utc).astimezone()
+                            .strftime("%Y-%m-%d %H:%M:%S"))
+                        self.pin_event.clear()
+                        self.emit("Login Kronaz butuh kode PIN dari email "
+                                  "— kirim lewat formulir di /status atau "
+                                  "POST /kronaz/control (action pin). "
+                                  "Kode memicu 1x percobaan login ulang.")
+                        while (not self.pin_event.is_set()
+                               and not self.stop_event.is_set()):
+                            self.pin_event.wait(0.5)
+                        if self.stop_event.is_set():
+                            break
+                        self.pin_event.clear()
+                        # Satu percobaan login ulang untuk kode ini.
+                        kind2, payload2 = self.login_once()
+                        if kind2 == "pin":
+                            self.pin_error = (
+                                "Tantangan PIN masih muncul — kirim kode "
+                                "terbaru dari email.")
+                            self.emit("Login Kronaz masih minta PIN — "
+                                      "menunggu kode terbaru.")
+                            continue
+                        if kind2 == "captcha":
+                            self._enter_blocked(payload2,
+                                                task="kronaz-login")
+                            return
+                        if kind2 != "ok":
+                            self.consecutive_fails += 1
+                            if (self.consecutive_fails
+                                    >= MAX_CONSECUTIVE_FAILS):
+                                self._enter_backoff("login Kronaz gagal")
+                                continue
+                            self.emit("Login Kronaz gagal, mencoba ulang "
+                                      "dalam 10 detik...")
+                            if not self._sleep_interruptible(
+                                    LOGIN_FAIL_DELAY_S):
+                                break
+                            continue
+                        self.consecutive_fails = 0
+                        logged_in = True
+                        self._set_phase("running")
+                        self.pin_error = None
+                        bal = KronazClient.balance_rub(payload2)
+                        self._set_balance(bal)
+                        if bal is not None:
+                            self.emit(f"Saldo Kronaz saat ini: {bal} RUB")
+                        continue
+                    if kind == "captcha":
+                        self._enter_blocked(payload, task="kronaz-login")
+                        return
+                    if kind != "ok":
+                        self.consecutive_fails += 1
+                        if (self.consecutive_fails
+                                >= MAX_CONSECUTIVE_FAILS):
+                            self._enter_backoff("login Kronaz gagal")
+                            continue
+                        self.emit("Login Kronaz gagal, mencoba ulang dalam "
+                                  "10 detik...")
+                        if not self._sleep_interruptible(LOGIN_FAIL_DELAY_S):
+                            break
+                        continue
+                    self.consecutive_fails = 0
+                    logged_in = True
+                    self._set_phase("running")
+                    self.pin_error = None
+                    bal = KronazClient.balance_rub(payload)
+                    self._set_balance(bal)
+                    if bal is not None:
+                        self.emit(f"Saldo Kronaz saat ini: {bal} RUB")
+
+                bonus = self.run_daily_bonus_once()
+                if self.stop_event.is_set():
+                    break
+                if bonus[0] == "relog":
+                    logged_in = False
+                    continue
+                self._set_last_task(
+                    "bonus", bonus[0],
+                    "Bonus: sudah diklaim hari ini." if bonus[0] == "skip"
+                    else f"Bonus: {bonus[1]}" if bonus[0] == "ok"
+                    else f"Bonus: {bonus[1]}")
+
+                # Crane — hanya kalau jadwalnya tiba (cooldown + 13-18
+                # detik setelah ronde; 20 detik setelah gagal; 10 menit
+                # setelah locked/waiting).
+                if time.time() >= self.next_crane_at:
+                    r = self.run_crane_once()
+                    if self.stop_event.is_set():
+                        break
+                    if r[0] == "relog":
+                        logged_in = False
+                        continue
+                    if r[0] in ("captcha", "blocked"):
+                        self._enter_blocked(r[1], task="kronaz-crane")
+                        return
+                    if r[0] == "stop":
+                        break
+                    if r[0] == "ok":
+                        self.consecutive_fails = 0
+                        self.next_crane_at = time.time() + r[1]
+                        self._set_last_task(
+                            "crane", "ok", "Crane: klaim selesai.",
+                            self._task_stats("crane"))
+                    elif r[0] == "wait":
+                        self.next_crane_at = time.time() + r[1]
+                        self._set_last_task(
+                            "crane", "failed",
+                            f"Crane: claim error — tunggu {r[1]:.0f} "
+                            "detik (cooldown situs).",
+                            self._task_stats("crane"))
+                    elif r[0] == "locked":
+                        self.next_crane_at = (
+                            time.time() + KRONAZ_WAIT_RECHECK_S)
+                        self._set_last_task(
+                            "crane", "locked", f"Crane: {r[1]}",
+                            self._task_stats("crane"))
+                    elif r[0] == "waiting":
+                        self.waiting_reason = r[1]
+                        self.next_crane_at = (
+                            time.time() + KRONAZ_WAIT_RECHECK_S)
+                        self._set_last_task(
+                            "crane", "waiting", f"Crane: {r[1]}",
+                            self._task_stats("crane"))
+                    else:  # failed
+                        self.consecutive_fails += 1
+                        self.next_crane_at = time.time() + 20
+                        self._set_last_task(
+                            "crane", "failed", f"Crane: {r[1]}",
+                            self._task_stats("crane"))
+                        if (self.consecutive_fails
+                                >= MAX_CONSECUTIVE_FAILS):
+                            self._enter_backoff("Crane gagal")
+                            continue
+
+                # Surfing / YouTube / Mining: gagal jenis ini TIDAK
+                # menambah consecutive_fails utama (hanya task note).
+                s = self.run_surfing_once()
+                if self.stop_event.is_set():
+                    break
+                if s[0] == "relog":
+                    logged_in = False
+                    continue
+                if s[0] == "stop":
+                    break
+                y = self.run_youtube_once()
+                if self.stop_event.is_set():
+                    break
+                if y[0] == "relog":
+                    logged_in = False
+                    continue
+                if y[0] == "stop":
+                    break
+                m = self.run_mining_once()
+                if self.stop_event.is_set():
+                    break
+                if m[0] == "relog":
+                    logged_in = False
+                    continue
+                if m[0] == "stop":
+                    break
+                if not self._sleep_interruptible(random.randint(30, 60)):
+                    break
+        finally:
+            self.running = False
+            if self.phase != "blocked":
+                self._set_phase("stopped")
+
+    def _health_issues(self):
+        """(health, issues) Kronaz: captcha blocked + task
+        blocked/failed + menunggu PIN (butuh aksi user) + menunggu
+        WARYONO_API_KEY (butuh isi key). Letters/Jobs TIDAK masuk
+        issues — keduanya unsupported yang diketahui, bukan error."""
+        issues = []
+        if self.blocked_reason:
+            issues.append({
+                "task": self.blocked_task or "kronaz-login",
+                "outcome": "blocked",
+                "detail": self.blocked_reason,
+                "time": self.blocked_at or "",
+            })
+        if self.phase == "waiting_for_pin":
+            issues.append({
+                "task": "kronaz-login",
+                "outcome": "waiting_for_pin",
+                "detail": "Login Kronaz butuh kode PIN dari email — "
+                          "kirim lewat /status atau POST /kronaz/control "
+                          "(action pin).",
+                "time": self.pin_requested_at or "",
+            })
+        if self.waiting_reason:
+            issues.append({
+                "task": "kronaz-crane",
+                "outcome": "waiting",
+                "detail": self.waiting_reason,
+                "time": "",
+            })
+        for tid in self.KRONAZ_TASK_ORDER:
+            info = self.last_tasks.get(tid)
+            if info and info.get("outcome") in ("blocked", "failed"):
+                issues.append({
+                    "task": f"kronaz-{tid}",
+                    "outcome": info["outcome"],
+                    "detail": info.get("detail", ""),
+                    "time": info.get("time", ""),
+                })
+        return ("degraded" if issues else "ok", issues)
+
+    def snapshot(self):
+        with self.lock:
+            health, issues = self._health_issues()
+            tasks = {}
+            # mining_claim bukan langkah siklus sendiri (jalan di dalam
+            # run_mining_once) tapi dilaporkan sebagai baris tasks
+            # sendiri supaya status klaim langsung ke saldo terlihat
+            # eksplisit di JSON + /status.
+            for tid in self.KRONAZ_TASK_ORDER + ("mining_claim",):
+                info = dict(self.last_tasks.get(tid) or {})
+                info.update(self._task_stats(tid))
+                if not self.last_tasks.get(tid):
+                    info.setdefault("outcome", "-")
+                    info.setdefault("detail", "Belum jalan")
+                    info.setdefault("time", "-")
+                tasks[tid] = info
+            return {
+                "enabled": self.enabled,
+                "running": self.running,
+                "status": self.phase,
+                "configured": self.configured,
+                "username": self.username_masked,
+                "balance_rub": self.balance,
+                "total_verified_claims": self.total_verified_claims,
+                "total_verified_rub": round(self.total_verified_rub, 4),
+                "verified_last_24h_rub": round(self.verified_last_24h(), 4),
+                "total_failed": self.total_failed,
+                "consecutive_fails": self.consecutive_fails,
+                "backoff_cycle": self.backoff_cycle,
+                "backoff_until": self.backoff_until,
+                "last_claim": self.last_claim,
+                "recent_log": list(self.log_lines)[-15:],
+                "health": health,
+                "issues": issues,
+                "tasks": tasks,
+                "unsupported": dict(self.KRONAZ_UNSUPPORTED),
+                "blocked_reason": self.blocked_reason,
+                "blocked_task": self.blocked_task,
+                "waiting_reason": self.waiting_reason,
+                "pin_error": self.pin_error,
+            }
+
+
+# --------------------------------------------------------------------------
 # Flask app — GET / (health JSON) dan GET /status (dashboard HTML)
 # --------------------------------------------------------------------------
 
 app = Flask(__name__)
 engine = Engine()
 aviso_engine = AvisoEngine()
+kronaz_engine = KronazEngine()
 _engine_started = False
 _engine_start_lock = threading.Lock()
 
@@ -3264,7 +5349,8 @@ _engine_start_lock = threading.Lock()
 def ensure_engine_started():
     """Jalankan thread klaim sekali (saat proses web pertama kali siap).
     Dilewati kalau SATOSHION_ENGINE_AUTOSTART=0 (dipakai test lokal).
-    Engine Aviso hanya auto-start kalau AVISO_ENABLED=1 (default 0)."""
+    Engine Aviso hanya auto-start kalau AVISO_ENABLED=1 (default 0);
+    engine Kronaz hanya auto-start kalau KRONAZ_ENABLED=1 (default 0)."""
     global _engine_started
     if os.environ.get("SATOSHION_ENGINE_AUTOSTART", "1") != "1":
         return
@@ -3273,6 +5359,7 @@ def ensure_engine_started():
             _engine_started = True
             engine.start()
             aviso_engine.start()
+            kronaz_engine.start()
 
 
 @app.before_request
@@ -3301,15 +5388,18 @@ def health():
         return jsonify({"error": "unauthorized"}), 401
     snap = engine.snapshot()
     aviso_snap = aviso_engine.snapshot()
-    # Health top-level mempertimbangkan KEDUA engine (v4.0): degraded
-    # kalau ada blocked/failed di Satoshion ATAU Aviso.
-    combined_issues = snap["issues"] + aviso_snap["issues"]
+    kronaz_snap = kronaz_engine.snapshot()
+    # Health top-level mempertimbangkan KETIGA engine (v4.0, v4.2):
+    # degraded kalau ada blocked/failed di Satoshion, Aviso, ATAU Kronaz.
+    combined_issues = (snap["issues"] + aviso_snap["issues"]
+                       + kronaz_snap["issues"])
     snap["health"] = "degraded" if combined_issues else "ok"
     snap["issues"] = combined_issues
     snap["aviso"] = aviso_snap
+    snap["kronaz"] = kronaz_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.1.0",
+        "version": "4.2.0",
         **snap,
     })
 
@@ -3357,6 +5447,62 @@ def aviso_control():
                 400, {"Content-Type": "text/html; charset=utf-8"})
     if request.is_json:
         return jsonify({"aviso": aviso_engine.snapshot(),
+                        "message": msg}), status
+    qs = ""
+    tok = request.args.get("token")
+    if tok:
+        qs = f"?token={tok}"
+    return redirect(f"/status{qs}", code=302)
+
+
+@app.route("/kronaz/control", methods=["POST"])
+def kronaz_control():
+    """Start/stop engine Kronaz ("mode aman") + kirim kode PIN (v4.2).
+    Body JSON {"action": "start"|"stop"} atau
+    {"action": "pin", "code": "..."}; form POST action=start|stop|pin
+    (tombol + formulir di /status). Dilindungi STATUS_TOKEN kalau
+    di-set (header X-Status-Token atau ?token=). JSON -> JSON;
+    form -> redirect kembali ke /status (token query dipertahankan
+    kalau ada). Kode PIN TIDAK PERNAH ditulis ke log.
+
+    CATATAN JUJUR: bot.php TIDAK PUNYA endpoint kirim PIN, jadi kode
+    yang dikirim di sini TIDAK di-submit ke situs — kode hanya
+    membuka blokir supaya engine mencoba login SATU kali lagi.
+    Kalau situs masih minta PIN, engine kembali menunggu."""
+    if not _status_authorized():
+        if request.is_json:
+            return jsonify({"error": "unauthorized"}), 401
+        return ("<h1>401 Unauthorized</h1>"
+                "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
+                401, {"Content-Type": "text/html; charset=utf-8"})
+    action = None
+    code = None
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        action = data.get("action")
+        code = data.get("code")
+    if not action:
+        action = request.form.get("action")
+    if not code:
+        code = request.form.get("code")
+    if action == "start":
+        ok, msg = kronaz_engine.request_start()
+        status = 200 if ok else 400
+    elif action == "stop":
+        ok, msg = kronaz_engine.request_stop()
+        status = 200
+    elif action == "pin":
+        ok, msg = kronaz_engine.request_pin(code)
+        status = 200 if ok else 400
+    else:
+        if request.is_json:
+            return jsonify(
+                {"error": "action harus 'start', 'stop', atau 'pin'"}), 400
+        return ("<h1>400 Bad Request</h1>"
+                "<p>action harus 'start', 'stop', atau 'pin'.</p>",
+                400, {"Content-Type": "text/html; charset=utf-8"})
+    if request.is_json:
+        return jsonify({"kronaz": kronaz_engine.snapshot(),
                         "message": msg}), status
     qs = ""
     tok = request.args.get("token")
@@ -3415,6 +5561,7 @@ a{{color:#40c4ff}}
 <div class="card"><h2>KLAIM TERAKHIR</h2>{last_claim_html}</div>
 <div class="card"><h2>TASK LAIN (WHEEL / HACK / FAUCET / CHECK-IN / MINING)</h2>{extra_tasks_html}</div>
 <div class="card"><h2>ENGINE AVISO (SURFING + YOUTUBE, RUB)</h2>{aviso_card}</div>
+<div class="card"><h2>ENGINE KRONAZ (CRANE + BONUS HARIAN, RUB)</h2>{kronaz_card}</div>
 <div class="card"><h2>LOG TERAKHIR</h2><pre>{log_html}</pre></div>
 <p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier tidur kalau idle (Render 15 menit tanpa traffic masuk; Railway 5–10 menit tanpa traffic keluar): pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
 </div></body></html>"""
@@ -3513,6 +5660,125 @@ def _aviso_card_html(aviso_snap, token_qs):
     )
 
 
+def _kronaz_card_html(kronaz_snap, token_qs):
+    """Kartu engine Kronaz di /status: status, saldo RUB, klaim, task
+    per jenis (Crane/Bonus/Surfing/YouTube/Mining) + baris unsupported
+    (Letters/Jobs/Tap) + waiting_reason, log Kronaz, + tombol
+    Start/Stop (form POST ke /kronaz/control; token query
+    dipertahankan kalau halaman dibuka dengan ?token=). Mining TIDAK
+    menampilkan RUB per collect (blok bukan RUB) — hanya blok, share,
+    estimasi ronde, dan settlement berikut."""
+    phase = kronaz_snap["status"]
+    phase_class = phase if phase in (
+        "running", "waiting", "backoff", "idle", "login", "stopped",
+        "blocked", "waiting_for_pin") else "stopped"
+    rows = ""
+    for tid, label in (("crane", "Crane"), ("bonus", "Bonus Harian"),
+                       ("surfing", "Surfing"), ("youtube", "YouTube"),
+                       ("mining", "Mining Collect"),
+                       ("mining_claim", "Mining Claim")):
+        info = (kronaz_snap.get("tasks") or {}).get(tid)
+        if info:
+            detail = info.get("detail", "")
+            if tid == "mining":
+                extra = []
+                if info.get("blocks_collected") is not None:
+                    extra.append(f"Blok terkumpul: "
+                                 f"{info['blocks_collected']}")
+                if info.get("round_share_pct") is not None:
+                    extra.append(f"Share ronde: "
+                                 f"{info['round_share_pct']}%")
+                if info.get("round_estimate_rub") is not None:
+                    extra.append(f"Estimasi ronde: "
+                                 f"{info['round_estimate_rub']} RUB")
+                if info.get("round_ends"):
+                    extra.append(f"Settlement: {info['round_ends']}")
+                if extra:
+                    detail += (" — " if detail else "") + "; ".join(extra)
+            rows += (f"<tr><th>{label}</th><td>{_esc(info['outcome'].upper())}</td>"
+                     f"<td>{_esc(detail)}</td><td>{_esc(info['time'])}</td></tr>")
+        else:
+            rows += (f"<tr><th>{label}</th><td>—</td>"
+                     f"<td>Belum jalan</td><td>—</td></tr>")
+    for tid, label in (("letters", "Letters"), ("jobs", "Tasks"),
+                       ("tap", "Tap")):
+        reason = (kronaz_snap.get("unsupported") or {}).get(tid, "")
+        rows += (f"<tr><th>{label}</th><td>TIDAK DIDUKUNG</td>"
+                 f"<td>{_esc(reason)}</td><td>—</td></tr>")
+    tasks_html = ("<table><tr><th>Task</th><th>Status</th>"
+                  "<th>Detail</th><th>Waktu</th></tr>"
+                  f"{rows}</table>")
+    if kronaz_snap.get("blocked_reason"):
+        tasks_html += (f"<p class=\"note\" style=\"color:#ff5252;margin-top:8px\">"
+                       f"{_esc(kronaz_snap['blocked_reason'])}</p>")
+    if kronaz_snap.get("waiting_reason"):
+        tasks_html += (f"<p class=\"note\" style=\"color:#ffb020;margin-top:8px\">"
+                       f"Menunggu: {_esc(kronaz_snap['waiting_reason'])}</p>")
+    if not kronaz_snap.get("configured"):
+        tasks_html += ("<p class=\"note\" style=\"margin-top:8px\">"
+                       "Isi KRONAZ_EMAIL dan KRONAZ_PASSWORD di "
+                       "Environment Variables Railway, lalu tekan Start.</p>")
+    last = kronaz_snap.get("last_claim")
+    last_html = ("<p class=\"note\">Belum ada klaim Kronaz.</p>" if not last
+                 else (f"<p class=\"note\">Terakhir klaim: "
+                       f"{_esc(last.get('time', '-'))} &middot; "
+                       f"{_esc(last.get('task', '-'))} &middot; "
+                       f"{last.get('reported_reward')} RUB &middot; "
+                       f"{_esc(last.get('verification', '-'))}</p>"))
+    running = kronaz_snap.get("running")
+    start_dis = "disabled" if running else ""
+    stop_dis = "" if running else "disabled"
+    pin_form = ""
+    if phase == "waiting_for_pin":
+        pin_form = (
+            "<form method=\"post\" action=\"/kronaz/control"
+            f"{token_qs}\" style=\"margin-top:12px\">"
+            "<input type=\"hidden\" name=\"action\" value=\"pin\">"
+            "<input type=\"text\" name=\"code\" "
+            "placeholder=\"Kode PIN dari email\" maxlength=\"12\" "
+            "inputmode=\"numeric\" autocomplete=\"one-time-code\" "
+            "style=\"padding:10px;border-radius:10px;border:1px solid "
+            "#2a3f66;background:#050914;color:#eaf1ff;font-size:16px;"
+            "width:180px\" required> "
+            "<button class=\"start\" type=\"submit\">KIRIM PIN</button>"
+            "</form>"
+            "<p class=\"note\" style=\"margin-top:8px\">Kronaz mengirim "
+            "kode PIN ke email akun saat login dari perangkat/IP baru "
+            "— berlaku 1 jam, jangan dibagikan. <b>Catatan jujur:</b> "
+            "script Kronaz tidak punya endpoint kirim PIN, jadi kode "
+            "di sini hanya memicu 1x percobaan login ulang — kalau "
+            "situs masih minta PIN, kirim kode terbaru.</p>")
+        if kronaz_snap.get("pin_error"):
+            pin_form += (f"<p class=\"note\" style=\"color:#ff5252;"
+                         f"margin-top:8px\">"
+                         f"Kode PIN ditolak: {_esc(kronaz_snap['pin_error'])}</p>")
+    return (
+        f"<p><span class=\"pill {phase_class}\">{_esc(phase.upper())}</span>"
+        f" <span class=\"note\">Enabled: "
+        f"{'ya' if kronaz_snap.get('enabled') else 'tidak (stopped)'}</span></p>"
+        f"<p style=\"margin-top:10px\">Saldo: <span class=\"big\">"
+        f"{kronaz_snap['balance_rub'] if kronaz_snap['balance_rub'] is not None else '-'} "
+        f"<small>RUB</small></span></p>"
+        f"<p class=\"note\">Email: {_esc(kronaz_snap.get('username', '-'))} "
+        f"&middot; Klaim terverifikasi: {kronaz_snap['total_verified_claims']} "
+        f"&middot; Total: {kronaz_snap['total_verified_rub']} RUB "
+        f"&middot; Gagal: {kronaz_snap['total_failed']} "
+        f"&middot; Gagal beruntun: {kronaz_snap['consecutive_fails']}</p>"
+        f"<div style=\"margin:12px 0\">{tasks_html}</div>"
+        f"{last_html}"
+        f"{pin_form}"
+        f"<div style=\"display:flex;gap:10px;margin-top:12px\">"
+        f"<form method=\"post\" action=\"/kronaz/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"start\">"
+        f"<button class=\"start\" type=\"submit\" {start_dis}>▶ START KRONAZ</button></form>"
+        f"<form method=\"post\" action=\"/kronaz/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"stop\">"
+        f"<button class=\"stop\" type=\"submit\" {stop_dis}>■ STOP KRONAZ</button></form>"
+        f"</div>"
+        f"<pre style=\"margin-top:12px\">{_esc(chr(10).join(kronaz_snap.get('recent_log') or []) or '(log Kronaz kosong)')}</pre>"
+    )
+
+
 @app.route("/status", methods=["GET"])
 def status_page():
     if not _status_authorized():
@@ -3521,6 +5787,7 @@ def status_page():
                 401, {"Content-Type": "text/html; charset=utf-8"})
     snap = engine.snapshot()
     aviso_snap = aviso_engine.snapshot()
+    kronaz_snap = kronaz_engine.snapshot()
     # Token query yang dipakai untuk membuka halaman ini (kalau valid)
     # dipertahankan di action form Start/Stop supaya tombol tetap
     # berfungsi saat STATUS_TOKEN di-set.
@@ -3548,16 +5815,24 @@ def status_page():
         last_claim_html = "<p class=\"note\">Belum ada klaim.</p>"
         last_time = "-"
     extra = snap.get("extra_tasks") or {}
-    # Banner kesehatan (v3.1, diperluas v4.0): MENCOLOK di atas supaya
+    # Banner kesehatan (v3.1, diperluas v4.0 + v4.2): MENCOLOK di atas supaya
     # error langsung ketahuan dari /status — "ADA MASALAH: Wheel
     # BLOCKED — <detail>; Aviso Login BLOCKED — <detail>" atau "Semua
-    # task normal" (hijau). Issues digabung dari KEDUA engine.
-    issues = (snap.get("issues") or []) + (aviso_snap.get("issues") or [])
+    # task normal" (hijau). Issues digabung dari KETIGA engine.
+    issues = ((snap.get("issues") or []) + (aviso_snap.get("issues") or [])
+              + (kronaz_snap.get("issues") or []))
     if issues:
         labels = {"wheel": "Wheel", "hack": "Hack", "faucet": "Faucet",
                   "checkin": "Check-in", "mining": "Mining",
                   "aviso-login": "Aviso Login", "aviso-surf": "Aviso Surf",
-                  "aviso-youtube": "Aviso YouTube"}
+                  "aviso-youtube": "Aviso YouTube",
+                  "kronaz-login": "Kronaz Login",
+                  "kronaz-crane": "Kronaz Crane",
+                  "kronaz-bonus": "Kronaz Bonus",
+                  "kronaz-surfing": "Kronaz Surfing",
+                  "kronaz-youtube": "Kronaz YouTube",
+                  "kronaz-mining": "Kronaz Mining",
+                  "kronaz-mining-claim": "Kronaz Mining Claim"}
         items = "; ".join(
             f"{labels.get(i['task'], i['task'])} "
             f"{_esc(i['outcome'].upper())} — {_esc(i['detail'])}"
@@ -3607,6 +5882,7 @@ def status_page():
         last_claim_html=last_claim_html,
         extra_tasks_html=extra_tasks_html,
         aviso_card=_aviso_card_html(aviso_snap, token_qs),
+        kronaz_card=_kronaz_card_html(kronaz_snap, token_qs),
         log_html=_esc("\n".join(snap["recent_log"]) or "(log kosong)"),
     )
     return html, 200, {"Content-Type": "text/html; charset=utf-8"}
