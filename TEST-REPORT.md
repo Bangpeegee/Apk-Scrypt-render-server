@@ -11,7 +11,7 @@ Perintah: `python3 -m unittest test_server -v`
 | Unit test (mock penuh, tanpa klaim sungguhan) | **294/294 PASS** (~19 dtk) — naik dari 285 (v4.3.3) setelah **9 test baru** `TestSeoFastDeadTasks`; 2 test penolakan start diperbarui `("err", ...)` → `("rejected", ...)`; 4 test pengunci versi diperbarui `"4.3.3"` → `"4.3.4"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
 | S1 — diagnostik saldo (wajib sebelum kode) | **BLOKIR** — definisi `renew_balance_rating()` TIDAK ditemukan di JS publik; `fetch_balance()` TIDAK diubah (pemanggilan `echo_info_us` dipertahankan, tidak ada parameter ditebak, docstring `parse_infoall_balance`/`fetch_balance` tidak diubah) |
 | Dead-task + jeda panjang (S2/S3) | **SELESAI di kode + mock test** — belum terverifikasi live (butuh deploy + tekan Start SeoFast; engine tetap STOPPED) |
-| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `<HASH>` ("Server v4.3.4: dead-task SeoFast (penolakan start terstruktur -> task mati + jeda 10 menit) + S1 saldo BLOKIR"), diverifikasi remote (`server.py` berisi `"4.3.4"` + `dead_tasks`); Railway auto-deploy jalan; engine tetap STOPPED |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `c660c474e2c9f12bea1138644bcb558c59b73f9e` ("Server v4.3.4: dead-task SeoFast (penolakan start terstruktur -> task mati + jeda 10 menit) + S1 saldo BLOKIR"), diverifikasi remote (`server.py` berisi `"4.3.4"` + `dead_tasks`); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### S1 — diagnostik saldo: BLOKIR (bukti fetch publik read-only, tanpa login)
 
