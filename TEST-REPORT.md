@@ -10,7 +10,7 @@ Perintah: `python3 -m unittest test_server -v`
 |---|---|
 | Unit test (mock penuh, tanpa klaim sungguhan) | **302/302 PASS** (~19 dtk) — naik dari 294 (v4.3.4) setelah **8 test baru** (1 `TestRewardVerifier` + 6 `TestVerifyTaskReward` + 1 `TestBalanceReread`); 4 test pengunci versi diperbarui `"4.3.4"` → `"4.3.5"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
 | Penyebab | **TERBUKTI dari kode + angka live** — klaim Crane 16:51:55 WIB: reward 0,020028 RUB (mikro, 6 desimal), saldo 0,31 → 0,33, delta 0,02. Verifier lama: `delta >= reported - EPSILON` (`EPSILON = 1e-9`) → ambang 0,020027999; 0,02 < ambang → UNVERIFIED. Kekurangan 0,000028 RUB = 28.000× EPSILON. Akar: reward berpresisi mikro-RUB (`micro_to_rub`, `KRONAZ_MICRO = 1.000.000`), saldo berpresisi kopeck (`balance_rub`, /100). Situs mengkredit 0,020028 sebagai 2 kopeck utuh (0,02). **BUKAN timing:** reread sudah menghabiskan 2 baca-ulang dan bacaan akhir 0,33 tetap gagal pada tes yang sama — menambah reread/delay tidak akan pernah memperbaiki ini |
-| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit (lihat bawah); Railway auto-deploy jalan; engine tetap STOPPED |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `67f3f28ab43b29c7bda8dcbba7aa88144cc640e6` ("Server v4.3.5: perbaikan verifier Kronaz/Aviso — reward mikro-RUB dikuantisasi ke kopeck (Crane 0,020028 RUB tidak lagi UNVERIFIED)"), diverifikasi remote (`server.py` berisi `"4.3.5"` + `_delta_sufficient_quantized` + `decimals=2`, 7.996 baris); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### Yang diubah (`server.py`)
 
