@@ -19,8 +19,13 @@ Python yang jalan di Render free tier:
     untuk semua solve captcha (tidak pernah dua solve bersamaan).
     Default STOPPED (AVISO_ENABLED=0); start/stop lewat
     POST /aviso/control (dilindungi STATUS_TOKEN kalau di-set) + tombol
-    di /status. Login 2FA -> BLOCKED (tidak ada input kode di server;
-    akun user 8 Des 2026 TIDAK ADA 2FA, jadi login full otomatis).
+    di /status.
+  - v4.1: login Aviso yang kena tantangan PIN/2FA masuk state
+    "waiting_for_pin" (BUKAN blocked terminal): engine berhenti
+    mencoba login sampai user mengirim PIN lewat formulir di /status
+    atau POST /aviso/control {"action": "pin", "code": "..."}.
+    Aviso mengirim PIN ke email untuk login perangkat/IP baru walau
+    2FA mati (PIN berlaku 1 jam). PIN TIDAK PERNAH ditulis ke log.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -1633,6 +1638,35 @@ class AvisoClient:
             return ("err", "sesi tidak terbentuk")
         return ("ok", dash_text)
 
+    def submit_2fa(self, code):
+        """Kirim kode PIN/2FA dari email (func=2fa, seperti bot.php:
+        POST /ajax/log_reg.php func=2fa&code=..., Referer /2fa).
+        -> ("ok", html_home) | ("err", alasan).
+        Kode TIDAK PERNAH ditulis ke log — pemanggil jangan log
+        argumen ini."""
+        body = {"func": "2fa", "code": code}
+        res = self._post_ajax(f"{AVISO_HOST}/ajax/log_reg.php", body,
+                              f"{AVISO_HOST}/2fa")
+        try:
+            data = json.loads(res) if res else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not data.get("status"):
+            msg = "kode PIN salah"
+            if isinstance(data, dict) and data.get("code"):
+                msg = clean_txt(str(data["code"]))
+            return ("err", msg)
+        # Verifikasi sesi terbentuk setelah PIN diterima.
+        try:
+            dash = self.session.get(f"{AVISO_HOST}/",
+                                    headers=self._headers(), timeout=25)
+            dash_text = dash.text if 200 <= dash.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"gagal cek sesi: {e}")
+        if not self.is_logged(dash_text):
+            return ("err", "sesi tidak terbentuk")
+        return ("ok", dash_text)
+
     def ensure_login(self, username, password):
         """GET / dulu (sesi mungkin masih hidup), kalau belum login baru
         login penuh. -> ("ok", html_home) | ("2fa", None) | ("err", alasan)."""
@@ -2727,7 +2761,7 @@ class AvisoEngine:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.started_at = time.time()
-        self.phase = "stopped"  # stopped|idle|login|running|waiting|backoff|blocked
+        self.phase = "stopped"  # stopped|idle|login|running|waiting|backoff|blocked|waiting_for_pin
         self.enabled = Config.aviso_enabled
         self.running = False
         self.configured = Config.aviso_configured()
@@ -2748,6 +2782,11 @@ class AvisoEngine:
         self.thread = None
         self.blocked_reason = None
         self.blocked_at = None
+        # State PIN (v4.1): engine menunggu kode PIN dari user.
+        self.pin_event = threading.Event()
+        self.pin_error = None
+        self.pin_requested_at = None
+        self._pin_home = None
 
     # -- log & state ------------------------------------------------------
 
@@ -2799,6 +2838,10 @@ class AvisoEngine:
             self.enabled = True
             self.blocked_reason = None
             self.blocked_at = None
+            self.pin_event.clear()
+            self.pin_error = None
+            self.pin_requested_at = None
+            self._pin_home = None
             self.stop_event.clear()
             self.thread = threading.Thread(target=self.run_loop,
                                            daemon=True, name="aviso-loop")
@@ -2812,6 +2855,39 @@ class AvisoEngine:
             self.enabled = False
             self.stop_event.set()
             return (True, "Engine Aviso dihentikan.")
+
+    def request_pin(self, code):
+        """Kirim kode PIN/2FA dari email (POST /aviso/control atau
+        formulir di /status). Dipanggil dari thread Flask, bukan
+        thread engine — thread engine sedang menunggu di pin_event.
+        -> (ok, pesan). Kode TIDAK PERNAH ditulis ke log/JSON."""
+        code = (code or "").strip()
+        if not code:
+            return (False, "Kode PIN kosong.")
+        with self.lock:
+            if self.phase != "waiting_for_pin":
+                return (False, "Engine Aviso tidak sedang menunggu "
+                               "kode PIN.")
+            if self.client is None:
+                return (False, "Engine Aviso belum siap.")
+        # Kirim ke situs (di luar lock — request HTTP lambat).
+        # Sesi yang sama dipakai (cookie dari percobaan login).
+        kind, payload = self.client.submit_2fa(code)
+        with self.lock:
+            if self.phase != "waiting_for_pin":
+                return (False, "Engine Aviso sudah berhenti.")
+            if kind == "ok":
+                self.pin_error = None
+                self._pin_home = payload
+                self.pin_event.set()
+                self.emit("Kode PIN diterima — login Aviso dilanjutkan.")
+                return (True, "Kode PIN diterima, login Aviso "
+                              "dilanjutkan.")
+            self.pin_error = payload
+            self.emit("Kode PIN ditolak Aviso: " + payload)
+            return (False, f"Kode PIN ditolak: {payload}. Kirim ulang "
+                           "dengan kode terbaru dari email (berlaku "
+                           "1 jam).")
 
     def start(self):
         """Jalur boot (AVISO_ENABLED=1). Tidak jalan kalau kredensial
@@ -3001,7 +3077,9 @@ class AvisoEngine:
         return ("ok", n) if n > 0 else ("empty", 0)
 
     def run_loop(self):
-        """Loop utama Aviso. Berjalan sampai stop / 2FA / proses mati."""
+        """Loop utama Aviso. Berjalan sampai stop / proses mati.
+        Login yang kena PIN -> menunggu kode dari user
+        (waiting_for_pin), bukan berhenti total."""
         self._refresh_config()
         if not self.configured:
             self._set_phase("idle")
@@ -3029,19 +3107,37 @@ class AvisoEngine:
                 if not logged_in:
                     kind, payload = self.login_once()
                     if kind == "2fa":
-                        # Pengaman: tiap percobaan login 2FA mengirim kode
-                        # baru ke email — jangan spam. Berhenti total.
-                        self._set_phase("blocked")
-                        self.blocked_reason = (
-                            "Login Aviso butuh kode 2FA — server tidak bisa "
-                            "memasukkan kode; matikan 2FA di akun atau "
-                            "pakai APK.")
-                        self.blocked_at = (
-                            datetime.now(timezone.utc).astimezone().strftime(
-                                "%Y-%m-%d %H:%M:%S"))
-                        self.emit(f"Aviso: {self.blocked_reason}")
-                        self.enabled = False
-                        break
+                        # Login baru dari perangkat/IP baru memicu PIN
+                        # email (walau 2FA mati — ini cek terpisah).
+                        # JANGAN spam login (tiap percobaan kirim PIN
+                        # baru ke email): tunggu PIN dari user, tanpa
+                        # retry otomatis.
+                        self._set_phase("waiting_for_pin")
+                        self.pin_requested_at = (
+                            datetime.now(timezone.utc).astimezone()
+                            .strftime("%Y-%m-%d %H:%M:%S"))
+                        self.pin_error = None
+                        self.pin_event.clear()
+                        self.emit("Login Aviso butuh kode PIN dari email "
+                                  "— kirim lewat formulir di /status atau "
+                                  "POST /aviso/control (action pin). "
+                                  "PIN berlaku 1 jam.")
+                        while (not self.pin_event.is_set()
+                               and not self.stop_event.is_set()):
+                            self.pin_event.wait(0.5)
+                        if self.stop_event.is_set():
+                            break
+                        home = self._pin_home
+                        self._pin_home = None
+                        self.pin_event.clear()
+                        self._set_phase("running")
+                        self.consecutive_fails = 0
+                        logged_in = True
+                        bal = self.client.fetch_balance(home)
+                        self._set_balance(bal)
+                        if bal is not None:
+                            self.emit(f"Saldo Aviso saat ini: {bal} RUB")
+                        continue
                     if kind != "ok":
                         self.consecutive_fails += 1
                         if self.consecutive_fails >= MAX_CONSECUTIVE_FAILS:
@@ -3097,7 +3193,8 @@ class AvisoEngine:
             self.emit("Engine Aviso dihentikan.")
 
     def _health_issues(self):
-        """(health, issues) Aviso: 2FA blocked + task blocked/failed."""
+        """(health, issues) Aviso: 2FA blocked + task blocked/failed
+        + menunggu PIN (butuh aksi user)."""
         issues = []
         if self.blocked_reason:
             issues.append({
@@ -3105,6 +3202,15 @@ class AvisoEngine:
                 "outcome": "blocked",
                 "detail": self.blocked_reason,
                 "time": self.blocked_at or "",
+            })
+        if self.phase == "waiting_for_pin":
+            issues.append({
+                "task": "aviso-login",
+                "outcome": "waiting_for_pin",
+                "detail": "Login Aviso butuh kode PIN dari email — "
+                          "kirim lewat /status atau POST /aviso/control "
+                          "(action pin).",
+                "time": self.pin_requested_at or "",
             })
         for tid in self.AVISO_TASK_ORDER:
             info = self.last_tasks.get(tid)
@@ -3140,6 +3246,7 @@ class AvisoEngine:
                 "issues": issues,
                 "tasks": dict(self.last_tasks),
                 "blocked_reason": self.blocked_reason,
+                "pin_error": self.pin_error,
             }
 
 
@@ -3202,18 +3309,20 @@ def health():
     snap["aviso"] = aviso_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.0.0",
+        "version": "4.1.0",
         **snap,
     })
 
 
 @app.route("/aviso/control", methods=["POST"])
 def aviso_control():
-    """Start/stop engine Aviso ("mode aman"). Body JSON
-    {"action": "start"|"stop"} atau form POST action=start|stop
-    (tombol di /status). Dilindungi STATUS_TOKEN kalau di-set
-    (header X-Status-Token atau ?token=). JSON -> JSON; form -> redirect
-    kembali ke /status (token query dipertahankan kalau ada)."""
+    """Start/stop engine Aviso ("mode aman") + kirim kode PIN (v4.1).
+    Body JSON {"action": "start"|"stop"} atau
+    {"action": "pin", "code": "..."}; form POST action=start|stop|pin
+    (tombol + formulir di /status). Dilindungi STATUS_TOKEN kalau
+    di-set (header X-Status-Token atau ?token=). JSON -> JSON;
+    form -> redirect kembali ke /status (token query dipertahankan
+    kalau ada). Kode PIN TIDAK PERNAH ditulis ke log."""
     if not _status_authorized():
         if request.is_json:
             return jsonify({"error": "unauthorized"}), 401
@@ -3221,23 +3330,30 @@ def aviso_control():
                 "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
                 401, {"Content-Type": "text/html; charset=utf-8"})
     action = None
+    code = None
     if request.is_json:
         data = request.get_json(silent=True) or {}
         action = data.get("action")
+        code = data.get("code")
     if not action:
         action = request.form.get("action")
+    if not code:
+        code = request.form.get("code")
     if action == "start":
         ok, msg = aviso_engine.request_start()
         status = 200 if ok else 400
     elif action == "stop":
         ok, msg = aviso_engine.request_stop()
         status = 200
+    elif action == "pin":
+        ok, msg = aviso_engine.request_pin(code)
+        status = 200 if ok else 400
     else:
         if request.is_json:
             return jsonify(
-                {"error": "action harus 'start' atau 'stop'"}), 400
+                {"error": "action harus 'start', 'stop', atau 'pin'"}), 400
         return ("<h1>400 Bad Request</h1>"
-                "<p>action harus 'start' atau 'stop'.</p>",
+                "<p>action harus 'start', 'stop', atau 'pin'.</p>",
                 400, {"Content-Type": "text/html; charset=utf-8"})
     if request.is_json:
         return jsonify({"aviso": aviso_engine.snapshot(),
@@ -3264,7 +3380,7 @@ h1{{font-size:22px;margin-bottom:4px}} h1 span{{color:#40c4ff}}
 .card h2{{font-size:14px;color:#8fa3c8;margin-bottom:10px}}
 .big{{font-size:32px;font-weight:700}} .big small{{font-size:16px;color:#8fa3c8}}
 .pill{{display:inline-block;padding:4px 12px;border-radius:20px;font-size:12px;font-weight:700}}
-.pill.running{{background:#0a3d2e;color:#00e676}} .pill.waiting,.pill.backoff{{background:#4a3200;color:#ffb300}}
+.pill.running{{background:#0a3d2e;color:#00e676}} .pill.waiting,.pill.backoff,.pill.waiting_for_pin{{background:#4a3200;color:#ffb300}}
 .pill.idle,.pill.login,.pill.stopped{{background:#263238;color:#b0bec5}} .pill.blocked{{background:#3d0a0a;color:#ff5252}}
 button{{border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:700;cursor:pointer;color:#fff}}
 button.start{{background:#00a152}} button.stop{{background:#c62828}} button:disabled{{opacity:.45;cursor:default}}
@@ -3317,7 +3433,7 @@ def _aviso_card_html(aviso_snap, token_qs):
     phase = aviso_snap["status"]
     phase_class = phase if phase in (
         "running", "waiting", "backoff", "idle", "login", "stopped",
-        "blocked") else "stopped"
+        "blocked", "waiting_for_pin") else "stopped"
     rows = ""
     for tid, label in (("surf", "Surfing"), ("youtube", "YouTube")):
         info = (aviso_snap.get("tasks") or {}).get(tid)
@@ -3347,6 +3463,29 @@ def _aviso_card_html(aviso_snap, token_qs):
     running = aviso_snap.get("running")
     start_dis = "disabled" if running else ""
     stop_dis = "" if running else "disabled"
+    pin_form = ""
+    if phase == "waiting_for_pin":
+        pin_form = (
+            "<form method=\"post\" action=\"/aviso/control"
+            f"{token_qs}\" style=\"margin-top:12px\">"
+            "<input type=\"hidden\" name=\"action\" value=\"pin\">"
+            "<input type=\"text\" name=\"code\" "
+            "placeholder=\"Kode PIN dari email\" maxlength=\"12\" "
+            "inputmode=\"numeric\" autocomplete=\"one-time-code\" "
+            "style=\"padding:10px;border-radius:10px;border:1px solid "
+            "#2a3f66;background:#050914;color:#eaf1ff;font-size:16px;"
+            "width:180px\" required> "
+            "<button class=\"start\" type=\"submit\">KIRIM PIN</button>"
+            "</form>"
+            "<p class=\"note\" style=\"margin-top:8px\">Aviso mengirim "
+            "kode PIN ke email akun saat login dari perangkat/IP baru "
+            "— berlaku 1 jam, jangan dibagikan. Kode salah? Tekan STOP "
+            "lalu START untuk login ulang (PIN baru dikirim ke email), "
+            "lalu kirim kode terbaru di sini.</p>")
+        if aviso_snap.get("pin_error"):
+            pin_form += (f"<p class=\"note\" style=\"color:#ff5252;"
+                         f"margin-top:8px\">"
+                         f"Kode PIN ditolak: {_esc(aviso_snap['pin_error'])}</p>")
     return (
         f"<p><span class=\"pill {phase_class}\">{_esc(phase.upper())}</span>"
         f" <span class=\"note\">Enabled: "
@@ -3361,6 +3500,7 @@ def _aviso_card_html(aviso_snap, token_qs):
         f"&middot; Gagal beruntun: {aviso_snap['consecutive_fails']}</p>"
         f"<div style=\"margin:12px 0\">{tasks_html}</div>"
         f"{last_html}"
+        f"{pin_form}"
         f"<div style=\"display:flex;gap:10px;margin-top:12px\">"
         f"<form method=\"post\" action=\"/aviso/control{token_qs}\">"
         f"<input type=\"hidden\" name=\"action\" value=\"start\">"

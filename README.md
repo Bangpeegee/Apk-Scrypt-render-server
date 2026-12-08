@@ -111,7 +111,7 @@ Keduanya ikut toggle `EXTRA_TASKS` yang sama (default nyala).
   amati bentuk sebenarnya halaman/respons `/mining` (mis. dari log
   browser) sebelum mengubah kode.
 
-## Engine Aviso (Surfing + YouTube, RUB) — v4.0, 8 Des 2026
+## Engine Aviso (Surfing + YouTube, RUB) — v4.0 + v4.1 (PIN), 8 Des 2026
 
 Engine kedua di service yang sama (thread latar independen dari thread
 Satoshion), porting 1:1 dari script PHP CLI Termux `bot.php`
@@ -132,7 +132,7 @@ otomatis setelah deploy/reboot sampai user tekan Start.
 | **Captcha** | hCaptcha diverifikasi via POST `/ajax/captcha.php` (`token`, `captcha_id`). Kalau `WARYONO_API_KEY` kosong, task yang kena captcha **di-skip** dengan alasan jelas — bukan ditebak, bukan pakai key Skipcha (key Skipcha `SOLVER_API_KEY` tetap hanya untuk Satoshion). |
 | **Verifikasi reward (RUB, desimal)** | Saldo dari `#new-money-ballans` di homepage, sebelum vs sesudah tiap task. VERIFIED hanya kalau delta saldo ≥ reward; reward 0 bukan pemasukan; saldo tidak terbaca → UNVERIFIED. |
 | **Tidak dikenali = tidak ada POST** | Halaman/payload tidak dikenali → task BLOCKED dengan alasan spesifik. Endpoint tidak ditebak. |
-| **2FA** | Respons login yang menandakan 2FA → engine status **BLOCKED** ("butuh kode 2FA — server tidak bisa memasukkan kode; matikan 2FA di akun atau pakai APK") dan loop **berhenti total** (bukan spam login — tiap percobaan login 2FA mengirim kode baru ke email). Akun user saat ini tidak ada 2FA, jadi ini pengaman saja. |
+| **2FA / PIN (v4.1)** | Respons login yang menandakan 2FA/PIN → engine masuk state **`waiting_for_pin`** (BUKAN blocked terminal): engine **berhenti mencoba login** sampai user mengirim kode PIN lewat formulir di `/status` atau `POST /aviso/control {"action": "pin", "code": "..."}`. PIN dikirim Aviso ke email untuk login perangkat/IP baru **walau 2FA mati** (terbukti 8 Des 2026: akun user tidak ada 2FA tapi login baru tetap memicu PIN email, berlaku 1 jam). Kode benar → login lanjut; kode salah → tetap menunggu + pesan error, tanpa retry otomatis (user kirim ulang manual). PIN **TIDAK PERNAH** ditulis ke log/JSON. |
 
 ### Start / Stop ("mode aman")
 
@@ -157,13 +157,39 @@ otomatis setelah deploy/reboot sampai user tekan Start.
   lock solver (solve captcha antre satu per satu, tidak pernah
   bersamaan).
 
+### Kode PIN login Aviso (v4.1)
+
+- **Kapan muncul:** Aviso mengirim kode PIN ke email akun saat login
+  dari perangkat/IP baru — **walau 2FA mati** (ini cek terpisah dari
+  2FA; terbukti 8 Des 2026 di akun user). PIN berlaku **1 jam**.
+- **Yang terjadi di server:** engine masuk status
+  `waiting_for_pin` dan **berhenti mencoba login** (tiap percobaan
+  login mengirim PIN baru ke email, jadi jangan di-spam). Status ini
+  tampil di `GET /` JSON (`aviso.status="waiting_for_pin"`,
+  health `degraded` + banner **ADA MASALAH**) dan di kartu ENGINE
+  AVISO di `/status` (ada formulir input PIN + tombol **KIRIM PIN**).
+- **Cara kirim PIN — dari `/status`:** isi kode di formulir di kartu
+  ENGINE AVISO, tekan **KIRIM PIN**. Kode benar → login lanjut dan
+  engine mulai klaim. Kode salah → tetap menunggu + pesan error merah
+  di kartu (kirim ulang dengan kode terbaru).
+- **Cara kirim PIN — dari aplikasi / curl:** `POST /aviso/control`
+  JSON `{"action": "pin", "code": "123456"}` (dilindungi STATUS_TOKEN
+  sama seperti start/stop). Kalau engine tidak sedang menunggu PIN,
+  dibalas 400.
+- **Kode salah / PIN kedaluwarsa:** tekan **STOP** lalu **START**
+  untuk login ulang (PIN baru dikirim ke email), lalu kirim kode
+  terbaru.
+- **PIN tidak pernah di-log** dan tidak pernah muncul di JSON/log
+  manapun. Jangan bagikan kode PIN ke siapa pun.
+
 ### Yang tampil di status
 
 - `GET /` JSON tambah field **`"aviso"`**: `{enabled, running, status,
   configured, username (disamarkan), balance_rub, total_verified_claims,
   total_verified_rub, verified_last_24h_rub, total_failed,
   consecutive_fails, backoff_cycle, backoff_until, last_claim,
-  recent_log, health, issues, tasks, blocked_reason}`.
+  recent_log, health, issues, tasks, blocked_reason, pin_error}`.
+  `status` bisa `"waiting_for_pin"` (v4.1 — butuh kode PIN dari user).
 - Field **`health`** top-level mempertimbangkan **kedua** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion ATAU Aviso.
 - Halaman `/status` tambah kartu **ENGINE AVISO** (status, saldo RUB,

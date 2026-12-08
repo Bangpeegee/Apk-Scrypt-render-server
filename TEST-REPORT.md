@@ -4,13 +4,120 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.1 — Dukungan PIN login Aviso (8 Des 2026, 11:54 WIB)
+
+Aviso mengirim kode PIN ke email untuk login perangkat/IP baru **walau
+2FA mati** (terbukti 8 Des 2026 11:49 WIB di akun user: email PIN
+masuk setelah login baru, berlaku 1 jam). v4.0 hanya bisa BLOCKED
+dalam situasi ini. v4.1: engine masuk state `waiting_for_pin` dan
+menunggu PIN dari user lewat formulir di `/status` atau
+`POST /aviso/control {"action": "pin", "code": "..."}`.
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **129/129 PASS** (1,96 dtk) — naik dari 119 (v4.0); **10 test baru** |
+| Live run lokal (server beneran, kredensial dummy) | **PASS** — server jalan v4.1.0, start/stop + PIN 400 saat tidak menunggu, Satoshion tidak regresi, PIN tidak muncul di log |
+| Klaim sungguhan Aviso | **BELUM** — butuh kredensial asli + deploy v4.1 + tekan Start (+ PIN kalau diminta) |
+| Push / deploy | **TIDAK DILAKUKAN** — parent yang verifikasi + push (repo `Bangpeegee/Apk-Scrypt-render-server`) |
+
+### Yang dibangun (file: `server.py`, `test_server.py`, `README.md`)
+
+- `AvisoClient.submit_2fa(code)`: POST `/ajax/log_reg.php`
+  `func=2fa&code=...` (Referer `/2fa`, persis `bot.php`), lalu
+  verifikasi sesi lewat GET `/` (ada `/logout`). Kode salah →
+  pesan dari field `code` situs (mis. "Kode salah").
+- `AvisoEngine`: state baru `waiting_for_pin` (phase) + `pin_event`
+  (threading.Event), `pin_error`, `pin_requested_at`. Saat
+  `login_once()` mengembalikan `2fa`, loop **berhenti mencoba login**
+  (tanpa spam — tiap percobaan kirim PIN baru ke email) dan menunggu
+  di `pin_event` sampai PIN dikirim atau Stop ditekan. PIN benar →
+  phase kembali `running`, saldo dibaca, loop lanjut klaim.
+- `request_pin(code)`: dipanggil dari thread Flask. Validasi kode
+  kosong → 400; engine tidak menunggu → 400; `submit_2fa` salah →
+  `pin_error` diisi + tetap `waiting_for_pin` (tanpa retry otomatis).
+  Kode **tidak pernah** ditulis ke log/JSON (pesan error hanya berisi
+  alasan situs, bukan kodenya).
+- `POST /aviso/control {"action": "pin", "code": "..."}` (JSON atau
+  form POST dari `/status` → redirect 302): dilindungi STATUS_TOKEN
+  sama seperti start/stop (401 tanpa/salah token).
+- `GET /` JSON: `aviso.status="waiting_for_pin"` + field baru
+  `pin_error`; issue `aviso-login / waiting_for_pin` → health
+  `degraded` + banner **ADA MASALAH**. `version` `"4.1.0"`.
+- `/status`: kartu ENGINE AVISO menampilkan formulir input PIN +
+  tombol **KIRIM PIN** (hanya saat `waiting_for_pin`) + catatan
+  (PIN berlaku 1 jam; kode salah → STOP lalu START untuk PIN baru).
+  Pill `waiting_for_pin` warna kuning (sama seperti waiting/backoff).
+
+### Test baru (10)
+
+- `TestAvisoLogin` (+2): `submit_2fa` benar → `("ok", home)`,
+  `func=2fa` + kode terkirim; salah → `("err", "Kode salah")`.
+- `TestAvisoPin` (8, loop asli + HTTP fake): engine masuk
+  `waiting_for_pin` (thread tetap hidup, hanya 1 POST login — tidak
+  spam); PIN benar → lanjut `running` + saldo terbaca; PIN salah →
+  tetap menunggu + `pin_error` terisi + **kode tidak muncul di
+  log/JSON**; PIN benar setelah salah tetap bisa; kontrol JSON
+  (PIN salah via form → 302 + error di `/status`; PIN benar via JSON
+  → 200); proteksi token (401 tanpa/salah token, 200 dengan token
+  benar); PIN saat tidak menunggu → 400; PIN kosong → 400;
+  `/status` menampilkan formulir PIN + banner ADA MASALAH saat
+  menunggu.
+- 2 test lama diubah: `test_health_json_version_4` →
+  `test_health_json_version_4_1` + `test_health_json_has_aviso_and_version`
+  (keduanya kini `"4.1.0"`).
+
+### Live run lokal (kredensial dummy, tanpa klaim sungguhan)
+
+Server dijalankan di port 18099 (`SATOSHION_EMAIL=dummy@example.com`,
+`SOLVER_API_KEY=dummy`, `AVISO_USERNAME=dummyuser`,
+`AVISO_PASSWORD=dummypass`, `WARYONO_API_KEY=` kosong):
+
+- `GET /` 200: `version "4.1.0"`, `aviso.status="stopped"`,
+  `pin_error=null`, username tersamar `du*****`.
+- `POST /aviso/control {"action":"pin","code":"123456"}` saat tidak
+  menunggu → **400** ("Engine Aviso tidak sedang menunggu kode PIN.").
+- `POST /aviso/control {"action":"start"}` 200; engine
+  `running=true`, `status="login"` (login dummy ke situs nyata).
+- `POST /aviso/control {"action":"stop"}` 200.
+- `/status` 200: formulir **KIRIM PIN tidak tampil** saat tidak
+  menunggu (0 kemunculan — hanya saat `waiting_for_pin`).
+- **Satoshion tidak regresi:** engine Satoshion jalan bersamaan
+  (status `login`, health `ok`, login dummy gagal anggun).
+- **PIN tidak bocor:** nilai kode dari live run (dummy) muncul
+  **0x** di log server (`/tmp/aviso41-live.log`).
+- Server live-run dimatikan setelah tes (port 18099 kosong, tidak ada
+  proses python tersisa).
+
+### Bug yang ditemukan & diperbaiki saat test v4.1
+
+- **Phase tidak kembali ke `running` setelah PIN benar:** loop
+  `run_loop` melanjutkan klaim tapi `phase` tetap
+  `waiting_for_pin` (4 test gagal: PIN benar tidak terdeteksi
+  lanjut). Perbaikan: `_set_phase("running")` setelah `pin_event`
+  diterima, sebelum baca saldo + lanjut loop. Test ulang: 129/129
+  PASS.
+
+### Yang masih BLOCKED / belum terverifikasi (jujur)
+
+- **PIN sungguhan belum pernah dikirim ke server ini.** Jalur
+  `func=2fa` dipetik dari `bot.php` + respons 2FA yang sudah
+  teramati; bukti pertama yang menentukan: deploy v4.1 + tekan
+  Start dengan kredensial asli → kalau situs minta PIN, kirim kode
+  dari email lewat `/status`, lalu amati login lanjut + saldo RUB.
+- **Klaim sungguhan Aviso (Surf/YouTube) belum pernah jalan.**
+- **Captcha YouTube belum terverifikasi live; atribusi referral
+  tidak bisa diverifikasi dari client; ToS** — sama seperti v4.0.
+
 ## v4.0 — Engine Aviso (8 Des 2026, 11:12–11:35 WIB)
 
 Engine Aviso kedua (aviso.bz — Surfing + YouTube, saldo RUB) di service
 yang sama, porting 1:1 dari `bot.php` (`AVISO-BOT-REFERENCE.php`).
 User: akun Aviso-nya **TIDAK ADA 2FA** (dikonfirmasi 11:13 WIB) — login
 server full otomatis; penanganan 2FA → BLOCKED tetap dipertahankan
-sebagai pengaman.
+sebagai pengaman. **Catatan v4.1:** penanganan ini diganti —
+login kena 2FA/PIN kini masuk `waiting_for_pin` dan menunggu kode
+dari user (lihat bagian v4.1 di atas). Akun user ternyata tetap
+memicu PIN email untuk login baru walau 2FA mati (terbukti 11:49 WIB).
 
 | Bagian | Hasil |
 |---|---|

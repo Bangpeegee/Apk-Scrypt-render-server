@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -448,12 +449,12 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
-    def test_health_json_version_4(self):
+    def test_health_json_version_4_1(self):
         client = server.app.test_client()
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.0.0")
+        self.assertEqual(data["version"], "4.1.0")
 
 
 class TestHealth(unittest.TestCase):
@@ -1536,6 +1537,37 @@ class TestAvisoLogin(unittest.TestCase):
         kind, _ = client.login("user1", "pass1")
         self.assertEqual(kind, "2fa")
 
+    def test_submit_2fa_ok(self):
+        posted = {}
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/ajax/log_reg.php":
+                data = kwargs.get("data") or {}
+                posted.update(data)
+                self.assertEqual(data["func"], "2fa")
+                self.assertEqual(data["code"], "123456")
+                return FakeResponse(json.dumps({"status": True,
+                                                "code": ""}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(AVISO_HOME_PAGE)
+            return FakeResponse("not found", 404)
+        client = self._client(handler)
+        kind, payload = client.submit_2fa("123456")
+        self.assertEqual(kind, "ok")
+        self.assertIn("/logout", payload)
+        self.assertEqual(posted["func"], "2fa")
+
+    def test_submit_2fa_wrong(self):
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/ajax/log_reg.php":
+                return FakeResponse(json.dumps(
+                    {"status": False, "code": "Kode salah"}))
+            return FakeResponse("not found", 404)
+        client = self._client(handler)
+        kind, msg = client.submit_2fa("000000")
+        self.assertEqual(kind, "err")
+        self.assertIn("Kode salah", msg)
+
     def test_login_failed_message(self):
         def handler(method, url, **kwargs):
             if url == "https://aviso.bz/login":
@@ -1871,7 +1903,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.0.0")
+        self.assertEqual(data["version"], "4.1.0")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -1903,6 +1935,232 @@ class TestAvisoEngineControl(unittest.TestCase):
         html = client.get("/status").data.decode()
         self.assertIn("ENGINE AVISO", html)
         self.assertIn("START AVISO", html)
+
+
+class TestAvisoPin(unittest.TestCase):
+    """v4.1: login kena PIN -> waiting_for_pin, PIN dikirim lewat
+    /aviso/control (JSON/form) atau formulir /status. PIN tidak
+    pernah muncul di log/JSON. Kode dummy "123456" hanya untuk test."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+        self._orig_token = server.Config.status_token
+        self._orig_user = server.Config.aviso_username
+        self._orig_pass = server.Config.aviso_password
+        self._orig_enabled = server.Config.aviso_enabled
+        self._orig_waryono = server.Config.waryono_key
+        self._orig_engine = server.aviso_engine
+        server.Config.status_token = ""
+        server.Config.aviso_username = "user1"
+        server.Config.aviso_password = "pass1"
+        server.Config.aviso_enabled = False
+        server.Config.waryono_key = ""
+        self._engines = []
+        self._patcher = None
+
+    def tearDown(self):
+        for eng in self._engines:
+            try:
+                eng.request_stop()
+            except Exception:
+                pass
+            t = getattr(eng, "thread", None)
+            if t is not None:
+                t.join(timeout=3)
+        if self._patcher is not None:
+            try:
+                self._patcher.stop()
+            except Exception:
+                pass
+        server.aviso_engine = self._orig_engine
+        server.Config.waryono_key = self._orig_waryono
+        server.Config.aviso_enabled = self._orig_enabled
+        server.Config.aviso_password = self._orig_pass
+        server.Config.aviso_username = self._orig_user
+        server.Config.status_token = self._orig_token
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+    def _wait(self, cond, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def _handler_factory(self):
+        """Fake Aviso: login pertama kena 2fa; func=2fa benar
+        ("123456") -> sesi terbentuk; salah -> "Kode salah"."""
+        state = {"authed": False}
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/?r=cryptoretjeh":
+                return FakeResponse("ref ok")
+            if url == "https://aviso.bz/login":
+                return FakeResponse(AVISO_LOGIN_PAGE)
+            if url == "https://aviso.bz/ajax/log_reg.php":
+                data = kwargs.get("data") or {}
+                if data.get("func") == "login":
+                    return FakeResponse(json.dumps(
+                        {"status": True, "code": "func '2fa'"}))
+                if data.get("func") == "2fa":
+                    if data.get("code") == "123456":
+                        state["authed"] = True
+                        return FakeResponse(json.dumps(
+                            {"status": True, "code": ""}))
+                    return FakeResponse(json.dumps(
+                        {"status": False, "code": "Kode salah"}))
+                return FakeResponse("not found", 404)
+            if url == "https://aviso.bz/":
+                if state["authed"]:
+                    return FakeResponse(AVISO_HOME_PAGE)
+                return FakeResponse("<html>silakan login</html>")
+            if url == "https://aviso.bz/tasks-surf":
+                return FakeResponse('<html><a href="/logout">Выход</a></html>')
+            if url == "https://aviso.bz/tasks-youtube":
+                return FakeResponse('<html><a href="/logout">Выход</a></html>')
+            return FakeResponse("not found", 404)
+
+        return state, handler
+
+    def _start_engine(self):
+        """Jalankan run_loop ASLI dengan HTTP fake. Patch
+        requests.Session selama test supaya client engine memakai
+        FakeSession."""
+        _, handler = self._handler_factory()
+        self._patcher = mock.patch.object(
+            server.requests, "Session",
+            return_value=FakeSession(handler))
+        self._patcher.start()
+        eng = server.AvisoEngine()
+        eng._sleep_interruptible = lambda s: True
+        self._engines.append(eng)
+        t = threading.Thread(target=eng.run_loop, daemon=True)
+        eng.thread = t
+        t.start()
+        self.assertTrue(
+            self._wait(lambda: eng.phase == "waiting_for_pin"),
+            "engine tidak masuk waiting_for_pin")
+        return eng
+
+    def test_engine_waits_for_pin(self):
+        eng = self._start_engine()
+        self.assertEqual(eng.phase, "waiting_for_pin")
+        self.assertTrue(eng.thread.is_alive())
+        snap = eng.snapshot()
+        self.assertEqual(snap["status"], "waiting_for_pin")
+        self.assertEqual(snap["health"], "degraded")
+        issues = [i for i in snap["issues"]
+                  if i["task"] == "aviso-login"]
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["outcome"], "waiting_for_pin")
+        # Tanpa PIN, engine tetap menunggu (tidak spam login):
+        # tidak ada POST login kedua setelah masuk waiting_for_pin.
+        posts = [c for c in eng.client.session.calls
+                 if c[0] == "POST"]
+        self.assertEqual(len(posts), 1)  # hanya POST login pertama
+
+    def test_pin_correct_continues_login(self):
+        eng = self._start_engine()
+        ok, msg = eng.request_pin("123456")
+        self.assertTrue(ok)
+        self.assertIn("diterima", msg)
+        self.assertTrue(
+            self._wait(lambda: eng.phase == "running"),
+            "engine tidak lanjut setelah PIN benar")
+        self.assertEqual(eng.balance, 12.34)
+        self.assertIsNone(eng.pin_error)
+
+    def test_pin_wrong_stays_waiting_and_code_never_logged(self):
+        eng = self._start_engine()
+        ok, msg = eng.request_pin("000000")
+        self.assertFalse(ok)
+        self.assertIn("ditolak", msg)
+        self.assertEqual(eng.phase, "waiting_for_pin")
+        self.assertTrue(eng.thread.is_alive())
+        self.assertEqual(eng.pin_error, "Kode salah")
+        # PIN salah TIDAK PERNAH muncul di log/JSON.
+        blob = json.dumps(eng.snapshot()) + "\n".join(eng.log_lines)
+        self.assertNotIn("000000", blob)
+        # PIN benar setelahnya tetap bisa.
+        ok2, _ = eng.request_pin("123456")
+        self.assertTrue(ok2)
+        self.assertTrue(self._wait(lambda: eng.phase == "running"))
+
+    def test_pin_control_json_and_form(self):
+        eng = self._start_engine()
+        server.aviso_engine = eng
+        client = server.app.test_client()
+        # Form POST dengan PIN salah -> redirect 302, error tampil
+        # di /status (bukan 400 — form selalu redirect).
+        r = client.post("/aviso/control",
+                        data={"action": "pin", "code": "000000"})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/status"))
+        html = client.get("/status").data.decode()
+        self.assertIn("KIRIM PIN", html)
+        self.assertIn("Kode PIN ditolak", html)
+        self.assertEqual(eng.phase, "waiting_for_pin")
+        # JSON POST dengan PIN benar -> 200.
+        r2 = client.post("/aviso/control",
+                         json={"action": "pin", "code": "123456"})
+        self.assertEqual(r2.status_code, 200)
+        self.assertIn("diterima", r2.get_json()["message"])
+        self.assertTrue(self._wait(lambda: eng.phase == "running"))
+        # PIN tidak muncul di respons JSON.
+        self.assertNotIn("123456", r2.get_data(as_text=True))
+
+    def test_pin_control_token_protection(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.post("/aviso/control",
+                        json={"action": "pin", "code": "123456"})
+            .status_code, 401)
+        self.assertEqual(
+            client.post("/aviso/control",
+                        json={"action": "pin", "code": "123456"},
+                        headers={"X-Status-Token": "salah"})
+            .status_code, 401)
+        eng = self._start_engine()
+        server.aviso_engine = eng
+        r = client.post("/aviso/control",
+                        json={"action": "pin", "code": "123456"},
+                        headers={"X-Status-Token": "tok-xyz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.phase == "running"))
+
+    def test_pin_when_not_waiting_400(self):
+        client = server.app.test_client()
+        r = client.post("/aviso/control",
+                        json={"action": "pin", "code": "123456"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("tidak sedang menunggu", r.get_json()["message"])
+
+    def test_pin_empty_code_400(self):
+        eng = self._start_engine()
+        server.aviso_engine = eng
+        client = server.app.test_client()
+        r = client.post("/aviso/control",
+                        json={"action": "pin", "code": "   "})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(eng.phase, "waiting_for_pin")
+
+    def test_status_page_shows_pin_form_when_waiting(self):
+        eng = self._start_engine()
+        server.aviso_engine = eng
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("WAITING_FOR_PIN", html)
+        self.assertIn("KIRIM PIN", html)
+        self.assertIn("Kode PIN dari email", html)
+        self.assertIn("ADA MASALAH", html)
+        data = client.get("/").get_json()
+        self.assertEqual(data["health"], "degraded")
+        self.assertEqual(data["aviso"]["status"], "waiting_for_pin")
 
 
 if __name__ == "__main__":
