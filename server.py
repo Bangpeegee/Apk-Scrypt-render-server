@@ -1941,12 +1941,17 @@ class SeoFastClient:
     def parse_infoall_balance(raw):
         """Parser respons infoall.php -> (nilai_RUB_atau_None, alasan).
         Format yang DIHARAPKAN: "uang|rating" (angka pertama = saldo
-        RUB, dipisah "|"). Format ini BELUM terverifikasi live
-        (v4.3.0 mencatatnya dari JS, tapi fetch ulang head.js
-        8 Des 2026 membuktikan `renew_balance_rating` TIDAK
-        didefinisikan di head.js dan `echo_info_us` TIDAK ADA di
-        head.js — fungsi itu didefinisikan di tempat lain, jadi
-        format respons tidak bisa dibuktikan dari frontend publik).
+        RUB, dipisah "|"). Format ini TERVERIFIKASI dari frontend
+        publik: renew_balance_rating DIDEFINISIKAN di /js/head.js
+        (terbukti live di browser login 8 Des 2026 17:10 WIB —
+        klaim v4.3.0-v4.3.5 bahwa fungsi itu "TIDAK didefinisikan"
+        SALAH, crawler browser.open merusak isi head.js sehingga
+        definisinya terlewat):
+            function renew_balance_rating(){
+              $.post('infoall.php?echo_info_us=ok', function(data){
+                $("#echo_moneys").html(data.split('|')[0]);
+                $("#echo_rating").html(data.split('|')[1]); }); }
+        Jadi respons = teks "uang|rating" (contoh live: "78.4416|2196").
         Alasan: "ok" | "empty" | "html" | "unknown_format".
         "html" = respons berupa HTML (mis. <ul class='menu_line_bot'>,
         teramati live 8 Des 2026 16:10 WIB): server tidak mengenali
@@ -1966,22 +1971,24 @@ class SeoFastClient:
 
     def fetch_balance(self):
         """POST infoall.php?echo_info_us=ok -> "uang|rating" (format
-        yang diharapkan — BELUM terverifikasi live, lihat
-        parse_infoall_balance). Parameter dikirim di BODY form
-        (data={"echo_info_us": "ok"}) DAN di query string: pola
-        infoall.php di head.js (fetch ulang 8 Des 2026) mengirim
-        parameter sebagai POST DATA di 4 dari 6 pemanggilan
-        (adv_gift, ref_all, test_list_m, sf=auth_soc); v4.3.2 ke
-        bawah hanya mengirim param di query string dengan body
-        kosong — kombinasi yang TIDAK PERNAH dipakai frontend dan
-        live dijawab HTML menu. Respons HTML / format tak dikenal
-        -> None + log SPESIFIK (bukan "tidak terbaca" generik).
-        -> RUB desimal, atau None kalau tidak terbaca."""
+        TERVERIFIKASI dari renew_balance_rating di /js/head.js, live
+        8 Des 2026 17:10 WIB — lihat parse_infoall_balance).
+        Bentuk request PERSIS frontend: parameter echo_info_us=ok
+        HANYA di query string, body KOSONG (data=b"", Content-Length
+        0), header jQuery $.post (X-Requested-With, Referer, cookie
+        sesi, Accept */*). v4.3.3 mengirim param JUGA di BODY form
+        (data={"echo_info_us": "ok"}) — bentuk itu SALAH dan live
+        dijawab HTML menu; v4.3.6 menghapus body. GET mengembalikan
+        halaman kosong — HARUS POST. Respons HTML / format tak
+        dikenal -> None + log SPESIFIK (bukan "tidak terbaca"
+        generik). -> RUB desimal, atau None kalau tidak terbaca."""
         try:
+            headers = self._ajax_headers(f"{SEOFAST_HOST}/")
+            headers["Accept"] = "*/*"  # jQuery $.post, bukan JSON
             r = self.session.post(
                 f"{SEOFAST_HOST}/infoall.php?echo_info_us=ok",
-                data={"echo_info_us": "ok"},
-                headers=self._ajax_headers(f"{SEOFAST_HOST}/"),
+                data=b"",
+                headers=headers,
                 timeout=25)
         except requests.RequestException:
             return None
@@ -7364,7 +7371,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.5",
+        "version": "4.3.6",
         **snap,
     })
 

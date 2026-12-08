@@ -4,6 +4,32 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.6 — Perbaikan AKAR MASALAH saldo SeoFast (S1): body POST harus KOSONG (8 Des 2026, ~17:15 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **305/305 PASS** (~19 dtk) — naik dari 302 (v4.3.5): 1 test pengunci perilaku salah diganti + 3 test baru; 4 test pengunci versi diperbarui `"4.3.5"` → `"4.3.6"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| Penyebab | **TERBUKTI dari frontend publik + kode** — `renew_balance_rating` DIDEFINISIKAN di `/js/head.js` (terbukti live di browser login 8 Des 2026 17:10 WIB; klaim v4.3.0–v4.3.5 "TIDAK didefinisikan / echo_info_us TIDAK ADA" SALAH — crawler `browser.open` merusak isi head.js sehingga definisi terlewat): `$.post('infoall.php?echo_info_us=ok', function(data){ $("#echo_moneys").html(data.split('\|')[0]); $("#echo_rating").html(data.split('\|')[1]); })`. Frontend mengirim param HANYA di query string dengan body KOSONG; v4.3.3 mengirim param JUGA di body form (`data={"echo_info_us": "ok"}`) — kemungkinan infoall.php melakukan dispatch berdasarkan `$_POST` vs `$_GET` sehingga body itu menjatuhkan request ke cabang default yang mengembalikan HTML menu. Perbedaan kecil lain: Accept jQuery `*/*` vs server `application/json, text/javascript, */*; q=0.01` |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server` (commit + head dicatat di bawah setelah push); Railway auto-deploy jalan; engine tetap STOPPED |
+
+### Yang diubah (`server.py`)
+
+- **`SeoFastClient.fetch_balance()`** (~baris 1968): `data={"echo_info_us": "ok"}` → `data=b""` (body kosong, Content-Length 0); `Accept` di-override ke `*/*` (jQuery `$.post`) hanya untuk request ini — `_ajax_headers` bersama (dipakai `_post_ajax` untuk login dkk) tidak diubah. URL, method POST, X-Requested-With, Referer, Origin, Content-Type, UA, cookie sesi tidak berubah (sudah cocok dengan frontend).
+- **Docstring `parse_infoall_balance` + `fetch_balance`**: klaim salah v4.3.0–v4.3.5 dihapus, diganti fakta benar + kutipan `renew_balance_rating` di head.js dan pembenaran body-form v4.3.3 yang salah.
+- **Parser `parse_infoall_balance` TIDAK diubah** — sudah benar untuk `"uang|rating"` (`"78.4416|2196"` → `(78.4416, "ok")`).
+- **Versi:** `"4.3.5"` → `"4.3.6"` (`server.py` endpoint `GET /`, `README.md`, `test_server.py`).
+
+### Test baru (4, menggantikan 1 test pengunci perilaku salah)
+
+- `TestSeoFastClient.test_fetch_balance_sends_empty_body_like_frontend` — menggantikan `test_fetch_balance_sends_echo_info_us_in_post_body` (mengunci perilaku SALAH v4.3.3): assert `data == b""`, `Accept == "*/*"`, `X-Requested-With == "XMLHttpRequest"`.
+- `test_fetch_balance_live_saldo_format` — mock `"78.4416|2196"` → `78.4416` RUB (saldo akun utama nealzzcr, teramati live 17:10 WIB).
+- `test_fetch_balance_html_menu_returns_none` — respons HTML `<ul class='menu_line_bot'>` → `None`.
+- `test_fetch_balance_empty_response_returns_none` — respons kosong → `None`.
+
+### Yang masih belum terverifikasi live
+
+- Saldo live baru terbukti setelah user START SeoFast dan saldo terbaca angka aslinya (78,4416 RUB) — JANGAN klaim "100% berfungsi" sebelum itu. Engine tetap STOPPED saat push.
+
 ## v4.3.5 — Perbaikan verifier Kronaz: reward mikro-RUB dikuantisasi ke kopeck (8 Des 2026, ~17:00 WIB)
 
 | Bagian | Hasil |

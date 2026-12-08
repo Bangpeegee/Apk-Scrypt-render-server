@@ -493,12 +493,12 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
-    def test_health_json_version_4_3_5(self):
+    def test_health_json_version_4_3_6(self):
         client = server.app.test_client()
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.5")
+        self.assertEqual(data["version"], "4.3.6")
 
 
 class TestHealth(unittest.TestCase):
@@ -2223,7 +2223,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.5")
+        self.assertEqual(data["version"], "4.3.6")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3948,7 +3948,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.5")
+        self.assertEqual(data["version"], "4.3.6")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -4538,21 +4538,56 @@ class TestSeoFastClient(unittest.TestCase):
         client = self._client(handler)
         self.assertIsNone(client.fetch_balance())
 
-    def test_fetch_balance_sends_echo_info_us_in_post_body(self):
-        """v4.3.3: param echo_info_us=ok dikirim di BODY form (pola
-        infoall.php di head.js), bukan hanya di query string."""
+    def test_fetch_balance_sends_empty_body_like_frontend(self):
+        """v4.3.6: PERSIS renew_balance_rating di /js/head.js —
+        $.post('infoall.php?echo_info_us=ok', ...) tanpa data: param
+        HANYA di query string, body KOSONG (Content-Length 0), Accept
+        */*. v4.3.3 mengirim data={"echo_info_us": "ok"} di body —
+        bentuk itu SALAH dan live dijawab HTML menu."""
         seen = {}
 
         def handler(method, url, **kwargs):
             if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
                 seen["data"] = kwargs.get("data")
+                seen["headers"] = kwargs.get("headers") or {}
                 return FakeResponse("10.50|1234")
             return FakeResponse("not found", 404)
 
         client = self._client(handler)
         self.assertEqual(client.fetch_balance(), 10.50)
-        self.assertEqual((seen.get("data") or {}).get("echo_info_us"),
-                         "ok")
+        # Body kosong: b"" (bukan dict form, bukan None).
+        self.assertEqual(seen.get("data"), b"")
+        self.assertEqual(seen["headers"].get("Accept"), "*/*")
+        self.assertEqual(
+            seen["headers"].get("X-Requested-With"), "XMLHttpRequest")
+
+    def test_fetch_balance_live_saldo_format(self):
+        """v4.3.6: respons live "78.4416|2196" (saldo akun utama
+        nealzzcr, teramati di browser login 8 Des 2026 17:10 WIB)
+        -> 78.4416 RUB."""
+        def handler(method, url, **kwargs):
+            return FakeResponse("78.4416|2196")
+
+        client = self._client(handler)
+        self.assertEqual(client.fetch_balance(), 78.4416)
+
+    def test_fetch_balance_html_menu_returns_none(self):
+        """v4.3.6: respons HTML menu (server tidak mengenali
+        permintaan / sesi mati) -> None, bukan angka tebakan."""
+        def handler(method, url, **kwargs):
+            return FakeResponse(
+                "<ul class='menu_line_bot'><li>Главная</li></ul>")
+
+        client = self._client(handler)
+        self.assertIsNone(client.fetch_balance())
+
+    def test_fetch_balance_empty_response_returns_none(self):
+        """v4.3.6: respons kosong -> None."""
+        def handler(method, url, **kwargs):
+            return FakeResponse("")
+
+        client = self._client(handler)
+        self.assertIsNone(client.fetch_balance())
 
     def test_parse_infoall_balance_formats(self):
         self.assertEqual(SeoFastClient.parse_infoall_balance("10.50|1234"),
@@ -5311,7 +5346,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.5")
+        self.assertEqual(data["version"], "4.3.6")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
