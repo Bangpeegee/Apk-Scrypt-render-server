@@ -26,6 +26,7 @@ import server  # noqa: E402
 from server import (  # noqa: E402
     Engine,
     SatoshionClient,
+    SeoFastClient,
     SkipchaSolver,
     SolveError,
     WaryonoSolver,
@@ -41,6 +42,7 @@ from server import (  # noqa: E402
     json_string_field,
     mask_email,
     parse_decimal_lenient,
+    parse_rub,
     resolve_url,
     strip_tags,
     verify_reward,
@@ -477,12 +479,12 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
-    def test_health_json_version_4_2(self):
+    def test_health_json_version_4_3(self):
         client = server.app.test_client()
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.2.0")
+        self.assertEqual(data["version"], "4.3.0")
 
 
 class TestHealth(unittest.TestCase):
@@ -1931,7 +1933,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.2.0")
+        self.assertEqual(data["version"], "4.3.0")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3347,7 +3349,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.2.0")
+        self.assertEqual(data["version"], "4.3.0")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -3654,6 +3656,836 @@ class TestKronazPin(unittest.TestCase):
         # Loop berhenti (bukan jalan terus): thread keluar sendiri.
         t.join(timeout=3)
         self.assertFalse(t.is_alive())
+
+
+# ---------------------------------------------------------------------------
+# SeoFast (v4.3) — engine keempat: Surfing + Surat + Transitions +
+# YouTube jalur DESKTOP seo-fast.bz. TIDAK ADA klaim sungguhan di sini:
+# semua HTTP dimock. Login mengikuti login.js (l_entrance dari /login,
+# POST ajax/ajax_login.php, sukses = respons '0').
+# ---------------------------------------------------------------------------
+
+SEOFAST_LOGIN_PAGE = (
+    "<html><head><script> var l_entrance = $.trim('861B79CC3F0C194BE888A4E3422B5F01'); "
+    "var val_entrance = '77e9f5524a9fb20ca14db2312cb0907d'; </script></head>"
+    "<body><form method='POST' onsubmit=\"return login('1'); return false;\">"
+    "<input id='logusername'><input id='logpassword'></form></body></html>"
+)
+
+SEOFAST_LOGIN_PAGE_CAPTCHA = (
+    "<html><head><script> var l_entrance = $.trim('861B79CC3F0C194BE888A4E3422B5F01'); "
+    "</script></head><body>"
+    "<div id='captcha-container'></div>"
+    "<form method='POST' onsubmit=\"return login('1'); return false;\">"
+    "</form></body></html>"
+)
+
+SEOFAST_HOME_LOGGED_IN = "<html><body><a onclick=\"exit_us(1)\">Выход</a></body></html>"
+SEOFAST_HOME_LOGGED_OUT = "<html><body><a href='/login'>Вход</a></body></html>"
+
+SEOFAST_SURFING_ROWS = (
+    "<table>"
+    "<tr><td><a onclick=\"start_surfing_go('475292');\">Banner</a></td>"
+    "<td><span class='price_pay' title='Оплата'>0.03 руб.</span> "
+    "<span title='Просмотреть секунд'>60 сек.</span></td></tr>"
+    "<tr><td><a onclick=\"start_transitions('131410');\">Кулинарный уголок</a></td>"
+    "<td><span class='price_pay' title='Оплата'>0.03 руб.</span> "
+    "<span title='Просмотреть секунд'>60 сек.</span></td></tr>"
+    "<tr><td><a onclick=\"start_transitions('229936');\">Iklan B</a></td>"
+    "<td><span class='price_pay' title='Оплата'>0.05 руб.</span> "
+    "<span title='Просмотреть секунд'>10 сек.</span></td></tr>"
+    "</table>"
+)
+
+SEOFAST_MAILS_ROWS = (
+    "<table>"
+    "<tr><td><a onclick=\"start_mails_go('881');\">Surat A</a></td>"
+    "<td><span class='price_pay' title='Оплата'>0.02 руб.</span></td></tr>"
+    "</table>"
+)
+
+SEOFAST_YOUTUBE_ROWS = (
+    "<table>"
+    "<tr><td><a onclick=\"func_js['go-jump']('timer_ads_5683171', '5683171', 30, "
+    "'abc123hash', '1');\">Video A</a></td>"
+    "<td><span class='price_pay' title='Оплата'>0.30 руб.</span></td></tr>"
+    "</table>"
+)
+
+SEOFAST_YOUTUBE_ROWS_LOGGED_OUT = (
+    "<table><tr><td><a onclick=\"go_login('5683171');\">Video A</a></td>"
+    "<td>Войдите в аккаунт для работы</td></tr></table>"
+)
+
+
+class TestSeoFastParsers(unittest.TestCase):
+    def test_parse_rub(self):
+        self.assertEqual(parse_rub("0.03"), 0.03)
+        self.assertEqual(parse_rub("1.000"), 1.0)
+        self.assertEqual(parse_rub("1,5"), 1.5)
+        self.assertEqual(parse_rub("1 234,56"), 1234.56)
+        self.assertEqual(parse_rub(" 0.07 "), 0.07)
+        self.assertIsNone(parse_rub("abc"))
+        self.assertIsNone(parse_rub(""))
+        self.assertIsNone(parse_rub(None))
+
+    def test_l_entrance_extraction(self):
+        self.assertEqual(
+            SeoFastClient.extract_l_entrance(SEOFAST_LOGIN_PAGE),
+            "861B79CC3F0C194BE888A4E3422B5F01")
+        self.assertEqual(
+            SeoFastClient.extract_val_entrance(SEOFAST_LOGIN_PAGE),
+            "77e9f5524a9fb20ca14db2312cb0907d")
+        self.assertIsNone(
+            SeoFastClient.extract_l_entrance("<html>tanpa token</html>"))
+
+    def test_captcha_widget_detection(self):
+        # Script onloadFunction global SELALU ada — bukan bukti widget.
+        self.assertFalse(SeoFastClient._page_has_captcha_widget(
+            SEOFAST_LOGIN_PAGE))
+        self.assertFalse(SeoFastClient._page_has_captcha_widget(
+            "<script>window.smartCaptcha.render(container, "
+            "{sitekey: 'x'})</script>"))
+        self.assertTrue(SeoFastClient._page_has_captcha_widget(
+            SEOFAST_LOGIN_PAGE_CAPTCHA))
+
+    def test_is_logged(self):
+        self.assertTrue(SeoFastClient.is_logged(SEOFAST_HOME_LOGGED_IN))
+        self.assertFalse(SeoFastClient.is_logged(SEOFAST_HOME_LOGGED_OUT))
+        self.assertFalse(SeoFastClient.is_logged(""))
+
+    def test_parse_surfing_and_transitions_rows(self):
+        surf = SeoFastClient.parse_surfing_tasks(SEOFAST_SURFING_ROWS)
+        self.assertEqual(len(surf), 1)
+        self.assertEqual(surf[0]["id"], "475292")
+        self.assertAlmostEqual(surf[0]["price_rub"], 0.03)
+        self.assertEqual(surf[0]["timer_s"], 60)
+        trans = SeoFastClient.parse_transitions_tasks(SEOFAST_SURFING_ROWS)
+        self.assertEqual(len(trans), 2)
+        self.assertEqual(trans[0]["id"], "131410")
+        self.assertEqual(trans[0]["timer_s"], 60)
+        self.assertEqual(trans[1]["id"], "229936")
+        self.assertAlmostEqual(trans[1]["price_rub"], 0.05)
+        self.assertEqual(trans[1]["timer_s"], 10)
+
+    def test_parse_mails_rows(self):
+        mails = SeoFastClient.parse_mails_tasks(SEOFAST_MAILS_ROWS)
+        self.assertEqual(len(mails), 1)
+        self.assertEqual(mails[0]["id"], "881")
+        self.assertAlmostEqual(mails[0]["price_rub"], 0.02)
+        self.assertNotIn("timer_s", mails[0])
+
+    def test_parse_youtube_rows(self):
+        tasks = SeoFastClient.parse_youtube_tasks(SEOFAST_YOUTUBE_ROWS)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["id"], "5683171")
+        self.assertEqual(tasks[0]["time_s"], 30)
+        self.assertEqual(tasks[0]["hash"], "abc123hash")
+        self.assertEqual(tasks[0]["type_viev"], "1")
+
+    def test_youtube_logged_out_has_no_tasks(self):
+        # go_login = sesi mati: parser TIDAK boleh mengarang task.
+        self.assertEqual(SeoFastClient.parse_youtube_tasks(
+            SEOFAST_YOUTUBE_ROWS_LOGGED_OUT), [])
+        self.assertTrue(SeoFastClient._looks_logged_out(
+            SEOFAST_YOUTUBE_ROWS_LOGGED_OUT))
+        self.assertFalse(SeoFastClient._looks_logged_out(
+            SEOFAST_YOUTUBE_ROWS))
+
+    def test_button_url_extraction(self):
+        self.assertEqual(
+            SeoFastClient._button_url(
+                '<a href="https://example.com/ad?x=1" class="btn">Go</a>'),
+            "https://example.com/ad?x=1")
+        self.assertIsNone(SeoFastClient._button_url(""))
+        self.assertIsNone(SeoFastClient._button_url("<div>tanpa link</div>"))
+
+
+class TestSeoFastClient(unittest.TestCase):
+    def _client(self, handler):
+        return SeoFastClient(lambda m: None, session=FakeSession(handler))
+
+    def _login_handler(self, login_body="0", home=SEOFAST_HOME_LOGGED_IN,
+                       login_page=SEOFAST_LOGIN_PAGE):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/login":
+                return FakeResponse(login_page)
+            if url == "https://seo-fast.bz/ajax/ajax_login.php":
+                data = kwargs.get("data") or {}
+                # l_entrance dari halaman WAJIB dikirim (bukan hardcode
+                # di client — test menegaskan token dibaca dari /login).
+                assert data.get("sf") == (
+                    "861B79CC3F0C194BE888A4E3422B5F01"), data
+                assert data.get("logusername") == "user@example.com"
+                assert "logpassword" in data
+                return FakeResponse(login_body)
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(home)
+            return FakeResponse("not found", 404)
+        return handler
+
+    def test_login_ok(self):
+        client = self._client(self._login_handler())
+        kind, payload = client.login("user@example.com", "secret")
+        self.assertEqual(kind, "ok")
+        self.assertIn("Выход", payload)
+
+    def test_login_rejected_with_server_message(self):
+        client = self._client(self._login_handler(
+            login_body="Неверные данные - Логин(email)/пароль"))
+        kind, payload = client.login("user@example.com", "salah")
+        self.assertEqual(kind, "err")
+        self.assertIn("Неверные данные", payload)
+
+    def test_login_captcha_widget_blocks(self):
+        client = self._client(self._login_handler(
+            login_page=SEOFAST_LOGIN_PAGE_CAPTCHA))
+        kind, payload = client.login("user@example.com", "secret")
+        self.assertEqual(kind, "captcha")
+        self.assertIn("SmartCaptcha", payload)
+
+    def test_login_missing_l_entrance(self):
+        client = self._client(self._login_handler(
+            login_page="<html><body>tanpa token</body></html>"))
+        kind, payload = client.login("user@example.com", "secret")
+        self.assertEqual(kind, "err")
+        self.assertIn("l_entrance", payload)
+
+    def test_login_zero_but_session_not_formed(self):
+        client = self._client(self._login_handler(
+            home=SEOFAST_HOME_LOGGED_OUT))
+        kind, payload = client.login("user@example.com", "secret")
+        self.assertEqual(kind, "err")
+        self.assertIn("sesi tidak terbentuk", payload)
+
+    def test_ensure_login_uses_live_session(self):
+        calls = {"login_posts": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/":
+                return FakeResponse(SEOFAST_HOME_LOGGED_IN)
+            if url == "https://seo-fast.bz/ajax/ajax_login.php":
+                calls["login_posts"] += 1
+                return FakeResponse("0")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, _ = client.ensure_login("user@example.com", "secret")
+        self.assertEqual(kind, "ok")
+        self.assertEqual(calls["login_posts"], 0)
+
+    def test_fetch_balance(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse("10.50|1234")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        self.assertEqual(client.fetch_balance(), 10.50)
+
+    def test_fetch_balance_unreadable(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse("")
+
+        client = self._client(handler)
+        self.assertIsNone(client.fetch_balance())
+
+    def test_surfing_start_ok(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
+                data = kwargs.get("data") or {}
+                self.assertEqual(data.get("sf"), "viewing_surfing")
+                self.assertEqual(data.get("id"), "475292")
+                return FakeResponse(json.dumps({
+                    "success": True,
+                    "button": '<a href="https://example.com/ad">Go</a>'}))
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        self.assertEqual(client.surfing_start("475292"),
+                         ("ok", "https://example.com/ad"))
+
+    def test_surfing_start_rejected(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse(json.dumps(
+                {"success": False, "text": "Лимит просмотров"}))
+
+        client = self._client(handler)
+        kind, msg = client.surfing_start("475292")
+        self.assertEqual(kind, "err")
+        self.assertIn("Лимит", msg)
+
+    def test_mails_start_ok_no_claim_endpoint(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/site_mails/ajax/ajax_mails_all.php"):
+                data = kwargs.get("data") or {}
+                self.assertEqual(data.get("sf"), "viewing_mails")
+                return FakeResponse(json.dumps(
+                    {"success": True, "button": ""}))
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        kind, url = client.mails_start("881")
+        self.assertEqual(kind, "ok")
+        self.assertIsNone(url)
+
+    def test_transitions_claim_zero_means_paid(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/site_transitions/ajax/ajax_transitions_all.php"):
+                data = kwargs.get("data") or {}
+                self.assertEqual(data.get("sf"), "test_pay")
+                self.assertEqual(data.get("id"), "131410")
+                return FakeResponse("0")
+            if url.endswith("viewing_transitions.php"):
+                return FakeResponse(json.dumps({
+                    "success": True,
+                    "button": '<a href="https://example.com/t">Go</a>'}))
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        self.assertEqual(client.transitions_start("131410"),
+                         ("ok", "https://example.com/t"))
+        # data == '0' = DIBAYAR (logika terbalik — '0' bukan gagal).
+        self.assertEqual(client.transitions_claim("131410"), ("paid", None))
+
+    def test_transitions_claim_nonzero_means_not_paid(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse("1")
+
+        client = self._client(handler)
+        kind, _ = client.transitions_claim("131410")
+        self.assertEqual(kind, "not_paid")
+
+    def test_youtube_start_and_claim(self):
+        def handler(method, url, **kwargs):
+            if url.endswith("/site_youtube/ajax/ajax_youtube_nobd.php"):
+                data = kwargs.get("data") or {}
+                self.assertEqual(data.get("sf"), "start_youtube_view_y")
+                self.assertEqual(data.get("id"), "5683171")
+                self.assertEqual(data.get("hash"), "abc123hash")
+                self.assertEqual(data.get("go-jump"), "true")
+                self.assertEqual(data.get("type_viev"), "1")
+                return FakeResponse(json.dumps({
+                    "success": True, "url": "https://example.com/video",
+                    "hash": "hash-resp-9"}))
+            if url.endswith("/statica/ajax/ajax-youtube-external.php"):
+                data = kwargs.get("data") or {}
+                # Klaim memakai hash dari RESPONS start, bukan daftar.
+                self.assertEqual(data.get("hash"), "hash-resp-9")
+                return FakeResponse(json.dumps({"result": "success"}))
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        self.assertEqual(
+            client.youtube_start("5683171", "abc123hash", "1"),
+            ("ok", ("https://example.com/video", "hash-resp-9")))
+        self.assertEqual(client.youtube_claim("hash-resp-9"),
+                         ("paid", None))
+
+    def test_youtube_claim_not_success(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse(json.dumps({"result": "error"}))
+
+        client = self._client(handler)
+        kind, _ = client.youtube_claim("hash-x")
+        self.assertEqual(kind, "not_paid")
+
+    def test_captcha_in_ajax_response(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse("Подтвердите, что вы не робот — captcha")
+
+        client = self._client(handler)
+        kind, msg = client.surfing_start("475292")
+        self.assertEqual(kind, "captcha")
+        self.assertIn("captcha", msg.lower())
+
+
+class _SeoFastEngineCase(unittest.TestCase):
+    """Engine + FakeSession; sleep di-stub (timer tidak benar-benar
+    ditunggu — seperti TestKronazSurfing)."""
+
+    def _engine(self, handler):
+        eng = server.SeoFastEngine()
+        eng.client = SeoFastClient(lambda m: None,
+                                   session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        return eng
+
+    def _balances(self, values):
+        """Handler infoall.php yang mengembalikan saldo berurutan."""
+        state = {"i": 0}
+
+        def balance():
+            value = values[min(state["i"], len(values) - 1)]
+            state["i"] += 1
+            return FakeResponse(f"{value}|0")
+
+        return balance
+
+    def _lists_handler(self, balance, surfing_rows=SEOFAST_SURFING_ROWS,
+                       mails_rows=SEOFAST_MAILS_ROWS,
+                       youtube_rows=SEOFAST_YOUTUBE_ROWS):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return balance()
+            if url == "https://seo-fast.bz/work_surfing":
+                return FakeResponse(surfing_rows)
+            if url == "https://seo-fast.bz/work_mails":
+                return FakeResponse(mails_rows)
+            if url == "https://seo-fast.bz/work_youtube":
+                return FakeResponse(youtube_rows)
+            if url == "https://example.com/ad":
+                return FakeResponse("<html>iklan</html>")
+            if url == "https://example.com/t":
+                return FakeResponse("<html>transisi</html>")
+            if url == "https://example.com/video":
+                return FakeResponse("<html>video</html>")
+            if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
+                return FakeResponse(json.dumps({
+                    "success": True,
+                    "button": '<a href="https://example.com/ad">Go</a>'}))
+            if url.endswith("/site_mails/ajax/ajax_mails_all.php"):
+                return FakeResponse(json.dumps(
+                    {"success": True, "button": ""}))
+            if url.endswith("viewing_transitions.php"):
+                return FakeResponse(json.dumps({
+                    "success": True,
+                    "button": '<a href="https://example.com/t">Go</a>'}))
+            if url.endswith("/site_transitions/ajax/ajax_transitions_all.php"):
+                return FakeResponse("0")
+            if url.endswith("/site_youtube/ajax/ajax_youtube_nobd.php"):
+                return FakeResponse(json.dumps({
+                    "success": True, "url": "https://example.com/video",
+                    "hash": "abc123hash"}))
+            if url.endswith("/statica/ajax/ajax-youtube-external.php"):
+                return FakeResponse(json.dumps({"result": "success"}))
+            return FakeResponse("not found", 404)
+
+        return handler
+
+
+class TestSeoFastSurfing(_SeoFastEngineCase):
+    def test_surf_view_verified_via_delta(self):
+        balance = self._balances((10.50, 10.53, 10.53, 10.53))
+        eng = self._engine(self._lists_handler(balance))
+        lists, err = eng.client.fetch_work_lists()
+        self.assertIsNone(err)
+        outcome, n = eng.run_surfing_once(lists)
+        self.assertEqual((outcome, n), ("ok", 1))
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.03)
+        # URL advertiser benar-benar di-GET; TIDAK ADA panggilan klaim
+        # Surfing (test_pay dicomment-out di frontend — jangan karang).
+        urls = [c[1] for c in eng.client.session.calls]
+        self.assertIn("https://example.com/ad", urls)
+        self.assertFalse(any("test_pay" in u for u in urls))
+
+    def test_surf_no_credit_unverified_not_success(self):
+        balance = self._balances((10.50, 10.50))
+        eng = self._engine(self._lists_handler(balance))
+        lists, _ = eng.client.fetch_work_lists()
+        outcome, _ = eng.run_surfing_once(lists)
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+
+    def test_surf_empty_list(self):
+        eng = self._engine(self._lists_handler(
+            self._balances((10.50,)), surfing_rows="<table></table>",
+            mails_rows="<table></table>", youtube_rows="<table></table>"))
+        lists, _ = eng.client.fetch_work_lists()
+        self.assertEqual(eng.run_surfing_once(lists), ("empty", 0))
+        self.assertEqual(eng.run_mails_once(lists), ("empty", 0))
+        self.assertEqual(eng.run_transitions_once(lists), ("empty", 0))
+        self.assertEqual(eng.run_youtube_once(lists), ("empty", 0))
+
+    def test_surf_captcha_blocks(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse("10.50|0")
+            if url == "https://seo-fast.bz/work_surfing":
+                return FakeResponse(SEOFAST_SURFING_ROWS)
+            if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
+                return FakeResponse("captcha required — SmartCaptcha")
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists = {"surfing": [{"id": "475292", "price_rub": 0.03,
+                              "timer_s": 60}]}
+        outcome, _ = eng.run_surfing_once(lists)
+        self.assertEqual(outcome, "captcha")
+
+
+class TestSeoFastMails(_SeoFastEngineCase):
+    def test_mail_verified_via_delta(self):
+        balance = self._balances((5.00, 5.02))
+        eng = self._engine(self._lists_handler(balance))
+        lists, _ = eng.client.fetch_work_lists()
+        outcome, n = eng.run_mails_once(lists)
+        self.assertEqual((outcome, n), ("ok", 1))
+        self.assertAlmostEqual(eng.total_verified_rub, 0.02)
+        # Surat TIDAK memanggil endpoint klaim apa pun.
+        urls = [c[1] for c in eng.client.session.calls]
+        self.assertFalse(any("ajax_mails" in u and "pay" in u
+                             for u in urls))
+
+    def test_mail_no_credit_unverified(self):
+        balance = self._balances((5.00, 5.00))
+        eng = self._engine(self._lists_handler(balance))
+        lists, _ = eng.client.fetch_work_lists()
+        outcome, _ = eng.run_mails_once(lists)
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+
+
+class TestSeoFastTransitions(_SeoFastEngineCase):
+    def test_transitions_verified_claim_zero_paid(self):
+        # Saldo sebelum/sesudah tiap task: 10.50 -> 10.53 (+0.03) lalu
+        # 10.53 -> 10.58 (+0.05) — 4 bacaan saldo berurutan.
+        balance = self._balances((10.50, 10.53, 10.53, 10.58))
+        eng = self._engine(self._lists_handler(balance))
+        lists, _ = eng.client.fetch_work_lists()
+        outcome, n = eng.run_transitions_once(lists)
+        self.assertEqual((outcome, n), ("ok", 2))
+        self.assertEqual(eng.total_verified_claims, 2)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.08)
+        claims = [c for c in eng.client.session.calls
+                  if c[1].endswith(
+                      "/site_transitions/ajax/ajax_transitions_all.php")]
+        self.assertEqual(len(claims), 2)
+
+    def test_transitions_claim_rejected_no_verified(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse("10.50|0")
+            if url == "https://seo-fast.bz/work_surfing":
+                return FakeResponse(SEOFAST_SURFING_ROWS)
+            if url.endswith("viewing_transitions.php"):
+                return FakeResponse(json.dumps({
+                    "success": True,
+                    "button": '<a href="https://example.com/t">Go</a>'}))
+            if url == "https://example.com/t":
+                return FakeResponse("<html>t</html>")
+            if url.endswith("/site_transitions/ajax/ajax_transitions_all.php"):
+                return FakeResponse("1")  # bukan '0' = tidak dibayar
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists = {"transitions": [{"id": "131410", "price_rub": 0.03,
+                                  "timer_s": 60}]}
+        outcome, _ = eng.run_transitions_once(lists)
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "FAILED")
+
+
+class TestSeoFastYouTube(_SeoFastEngineCase):
+    def test_youtube_verified_via_delta(self):
+        balance = self._balances((10.50, 10.80))
+        eng = self._engine(self._lists_handler(balance))
+        lists, _ = eng.client.fetch_work_lists()
+        outcome, n = eng.run_youtube_once(lists)
+        self.assertEqual((outcome, n), ("ok", 1))
+        self.assertAlmostEqual(eng.total_verified_rub, 0.30)
+        urls = [c[1] for c in eng.client.session.calls]
+        self.assertIn("https://example.com/video", urls)
+        self.assertTrue(any(
+            u.endswith("/statica/ajax/ajax-youtube-external.php")
+            for u in urls))
+
+    def test_youtube_claim_fails_no_verified(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                return FakeResponse("10.50|0")
+            if url.endswith("/site_youtube/ajax/ajax_youtube_nobd.php"):
+                return FakeResponse(json.dumps({
+                    "success": True, "url": "https://example.com/video",
+                    "hash": "h1"}))
+            if url == "https://example.com/video":
+                return FakeResponse("<html>v</html>")
+            if url.endswith("/statica/ajax/ajax-youtube-external.php"):
+                return FakeResponse(json.dumps({"result": "error"}))
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists = {"youtube": [{"id": "5683171", "time_s": 30,
+                              "hash": "h1", "type_viev": "1"}]}
+        outcome, _ = eng.run_youtube_once(lists)
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+
+
+class TestSeoFastFetchLists(_SeoFastEngineCase):
+    def test_fetch_all_lists(self):
+        eng = self._engine(self._lists_handler(self._balances((10.50,))))
+        lists, err = eng.client.fetch_work_lists()
+        self.assertIsNone(err)
+        self.assertEqual(len(lists["surfing"]), 1)
+        self.assertEqual(len(lists["transitions"]), 2)
+        self.assertEqual(len(lists["mails"]), 1)
+        self.assertEqual(len(lists["youtube"]), 1)
+
+    def test_fetch_lists_relog_when_logged_out(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/work_surfing":
+                return FakeResponse(SEOFAST_SURFING_ROWS)
+            if url == "https://seo-fast.bz/work_mails":
+                return FakeResponse(SEOFAST_MAILS_ROWS)
+            if url == "https://seo-fast.bz/work_youtube":
+                return FakeResponse(SEOFAST_YOUTUBE_ROWS_LOGGED_OUT)
+            return FakeResponse("not found", 404)
+
+        eng = self._engine(handler)
+        lists, err = eng.client.fetch_work_lists()
+        self.assertIsNone(lists)
+        self.assertEqual(err, "relog")
+
+
+class TestSeoFastEngineControl(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_history = server.HISTORY_FILE
+        server.HISTORY_FILE = os.path.join(self._tmp.name, "history.json")
+        self._orig_token = server.Config.status_token
+        self._orig_user = server.Config.seofast_username
+        self._orig_pass = server.Config.seofast_password
+        self._orig_enabled = server.Config.seofast_enabled
+        self._orig_engine = server.seofast_engine
+        server.Config.status_token = ""
+        server.Config.seofast_username = "user@example.com"
+        server.Config.seofast_password = "pass1"
+        server.Config.seofast_enabled = False
+
+    def tearDown(self):
+        try:
+            server.seofast_engine.request_stop()
+        except Exception:
+            pass
+        server.seofast_engine = self._orig_engine
+        server.Config.seofast_enabled = self._orig_enabled
+        server.Config.seofast_password = self._orig_pass
+        server.Config.seofast_username = self._orig_user
+        server.Config.status_token = self._orig_token
+        server.HISTORY_FILE = self._orig_history
+        self._tmp.cleanup()
+
+    def _stub_loop(self, eng):
+        def loop():
+            eng.running = True
+            eng.stop_event.wait()
+            eng.running = False
+        eng.run_loop = loop
+
+    def _wait(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_default_stopped(self):
+        # SEOFAST_ENABLED default 0 -> engine tidak jalan otomatis.
+        eng = server.SeoFastEngine()
+        self.assertFalse(eng.enabled)
+        self.assertFalse(eng.running)
+        self.assertEqual(eng.phase, "stopped")
+
+    def test_start_without_credentials_400(self):
+        server.Config.seofast_username = ""
+        server.Config.seofast_password = ""
+        server.seofast_engine = server.SeoFastEngine()
+        client = server.app.test_client()
+        r = client.post("/seofast/control",
+                        json={"action": "start"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("SEOFAST_USERNAME", r.get_json()["message"])
+
+    def test_start_stop_json(self):
+        eng = server.SeoFastEngine()
+        self._stub_loop(eng)
+        server.seofast_engine = eng
+        client = server.app.test_client()
+        r = client.post("/seofast/control", json={"action": "start"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        snap = r.get_json()["seofast"]
+        self.assertTrue(snap["enabled"])
+        self.assertEqual(snap["username"], "us*****")
+        r2 = client.post("/seofast/control", json={"action": "stop"})
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(self._wait(lambda: not eng.running))
+
+    def test_invalid_action_400(self):
+        client = server.app.test_client()
+        r = client.post("/seofast/control", json={"action": "pause"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_pin_action_400_no_pin_flow(self):
+        # SeoFast TIDAK PUNYA alur PIN — action pin ditolak dengan
+        # penjelasan, bukan pura-pura diproses.
+        client = server.app.test_client()
+        r = client.post("/seofast/control",
+                        json={"action": "pin", "code": "123456"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("tidak punya alur PIN", r.get_json()["message"])
+
+    def test_control_token_protection(self):
+        server.Config.status_token = "tok-xyz"
+        client = server.app.test_client()
+        self.assertEqual(
+            client.post("/seofast/control",
+                        json={"action": "stop"}).status_code, 401)
+        self.assertEqual(
+            client.post("/seofast/control",
+                        json={"action": "stop"},
+                        headers={"X-Status-Token": "salah"})
+            .status_code, 401)
+        eng = server.SeoFastEngine()
+        self._stub_loop(eng)
+        server.seofast_engine = eng
+        r = client.post("/seofast/control", json={"action": "start"},
+                        headers={"X-Status-Token": "tok-xyz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        client.post("/seofast/control", json={"action": "stop"},
+                    headers={"X-Status-Token": "tok-xyz"})
+
+    def test_form_post_redirects_to_status(self):
+        eng = server.SeoFastEngine()
+        self._stub_loop(eng)
+        server.seofast_engine = eng
+        client = server.app.test_client()
+        r = client.post("/seofast/control",
+                        data={"action": "start"})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/status"))
+        self.assertTrue(self._wait(lambda: eng.running))
+        r2 = client.post("/seofast/control", data={"action": "stop"})
+        self.assertEqual(r2.status_code, 302)
+
+    def test_health_json_has_seofast_and_version(self):
+        client = server.app.test_client()
+        data = client.get("/").get_json()
+        self.assertEqual(data["version"], "4.3.0")
+        self.assertIn("seofast", data)
+        self.assertFalse(data["seofast"]["enabled"])
+        self.assertEqual(data["seofast"]["status"], "stopped")
+        # Alur Satoshion + Aviso + Kronaz tidak berubah: field lama
+        # tetap ada.
+        self.assertIn("balance_sats", data)
+        self.assertIn("total_verified_claims", data)
+        self.assertIn("aviso", data)
+        self.assertIn("kronaz", data)
+
+    def test_combined_health_degraded_when_seofast_blocked(self):
+        eng = server.SeoFastEngine()
+        server.seofast_engine = eng
+        eng._set_last_task("surfing", "blocked",
+                           "Surfing: tantangan captcha")
+        client = server.app.test_client()
+        try:
+            data = client.get("/").get_json()
+            self.assertEqual(data["health"], "degraded")
+            tasks = [i["task"] for i in data["issues"]]
+            self.assertIn("seofast-surfing", tasks)
+            html = client.get("/status").data.decode()
+            self.assertIn("ADA MASALAH", html)
+            self.assertIn("SeoFast Surfing", html)
+            self.assertIn("START SEOFAST", html)
+            self.assertIn("STOP SEOFAST", html)
+        finally:
+            eng.last_tasks = {}
+
+    def test_status_page_shows_seofast_card(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("ENGINE SEOFAST", html)
+        self.assertIn("START SEOFAST", html)
+
+
+class TestSeoFastUnsupported(unittest.TestCase):
+    def test_snapshot_unsupported_and_health_ok(self):
+        eng = server.SeoFastEngine()
+        snap = eng.snapshot()
+        self.assertIn("tests", snap["unsupported"])
+        self.assertIn("tasks", snap["unsupported"])
+        self.assertIn("social", snap["unsupported"])
+        self.assertEqual(snap["health"], "ok")
+        self.assertEqual(snap["issues"], [])
+
+    def test_status_page_shows_not_supported(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("TIDAK DIDUKUNG", html)
+        self.assertIn("VK/Telegram/TikTok", html)
+
+
+class TestSeoFastCaptchaBlocked(unittest.TestCase):
+    """v4.3: Yandex SmartCaptcha di login -> blocked (bukan retry
+    tanpa henti, bukan solve), loop berhenti. TIDAK ADA formulir PIN
+    di /status untuk SeoFast."""
+
+    def setUp(self):
+        self._orig_user = server.Config.seofast_username
+        self._orig_pass = server.Config.seofast_password
+        server.Config.seofast_username = "user@example.com"
+        server.Config.seofast_password = "pass1"
+        self._engines = []
+        self._patcher = None
+
+    def tearDown(self):
+        if self._patcher is not None:
+            self._patcher.stop()
+        for eng in self._engines:
+            try:
+                eng.request_stop()
+            except Exception:
+                pass
+        server.Config.seofast_password = self._orig_pass
+        server.Config.seofast_username = self._orig_user
+
+    def _wait(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_captcha_at_login_blocks_engine(self):
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/login":
+                return FakeResponse(SEOFAST_LOGIN_PAGE_CAPTCHA)
+            return FakeResponse("not found", 404)
+
+        patcher = mock.patch.object(
+            server.requests, "Session",
+            return_value=FakeSession(handler))
+        patcher.start()
+        self._patcher = patcher
+        eng = server.SeoFastEngine()
+        eng._sleep_interruptible = lambda s: True
+        self._engines.append(eng)
+        t = threading.Thread(target=eng.run_loop, daemon=True)
+        eng.thread = t
+        t.start()
+        self.assertTrue(
+            self._wait(lambda: eng.phase == "blocked"),
+            "engine tidak masuk blocked saat captcha login")
+        self.assertIn("SmartCaptcha", eng.blocked_reason or "")
+        self.assertEqual(eng.snapshot()["health"], "degraded")
+        # Loop berhenti (bukan jalan terus): thread keluar sendiri.
+        t.join(timeout=3)
+        self.assertFalse(t.is_alive())
+
+    def test_no_pin_form_on_status(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        # Kartu SeoFast ada, tapi TIDAK ADA formulir KIRIM PIN untuknya
+        # (Aviso/Kronaz punya; SeoFast tidak punya alur PIN).
+        self.assertIn("ENGINE SEOFAST", html)
+        self.assertNotIn("KIRIM PIN", html.split("ENGINE SEOFAST")[1])
 
 
 if __name__ == "__main__":

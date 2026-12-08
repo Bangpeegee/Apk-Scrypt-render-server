@@ -51,6 +51,39 @@ Python yang jalan di Render free tier:
     Tantangan pictures/math -> blocked dengan alasan spesifik, TIDAK
     ditebak. WARYONO_API_KEY kosong + prepare butuh captcha -> phase
     menunggu dengan alasan jelas (bukan blocked, bukan retry).
+  - v4.3: engine SeoFast KEEMPAT (seo-fast.bz — Surfing + Surat +
+    Transitions + YouTube jalur DESKTOP), thread latar independen.
+    Alur dari JS frontend publik seo-fast.bz (login.js, head.js,
+    work_jump_youtube.js — BUKAN /webapp/, yang 403 tanpa
+    X-App-Token): login POST ajax/ajax_login.php {sf: l_entrance
+    (token per-halaman, dibaca dari /login — JANGAN hardcode),
+    logusername, logpassword, ...} -> sukses kalau respons '0';
+    saldo POST infoall.php?echo_info_us=ok -> "uang|rating" (RUB
+    desimal); Surfing start POST /site_surfing/ajax/
+    ajax_surfing_all.php {sf: viewing_surfing, id} -> GET URL
+    advertiser -> tunggu timer 10-60 detik -> verifikasi delta saldo
+    (test_pay DICOMMENT-OUT di frontend — kredit kemungkinan
+    server-side, TIDAK ADA endpoint klaim yang bisa dipanggil);
+    Surat start POST /site_mails/ajax/ajax_mails_all.php
+    {sf: viewing_mails, id} (tanpa klaim — kredit saat baca);
+    Transitions start POST viewing_transitions.php
+    {sf: start_transitions, id} -> GET URL -> tunggu timer -> klaim
+    POST /site_transitions/ajax/ajax_transitions_all.php
+    {sf: test_pay, id} (data=='0' = dibayar, logika terbalik);
+    YouTube start POST /site_youtube/ajax/ajax_youtube_nobd.php
+    {sf: start_youtube_view_y, id, hash, go-jump: true, type_viev}
+    -> GET r.url -> tunggu timer -> klaim POST /statica/ajax/
+    ajax-youtube-external.php {hash} -> result=='success'.
+    VK/Telegram/TikTok, Tests, Tasks TIDAK DIDUKUNG (aksi sosial
+    diverifikasi / butuh baca+jawab / kerja manual + review manusia).
+    Anti-bot: Yandex SmartCaptcha (sitekey 4uJL8Ux12Ai5TFZtPamOIgL4
+    evbtTq93Veqo1wnv di /login) + fingerprint cookie — Waryono
+    HANYA bisa Turnstile/hCaptcha, jadi captcha yang muncul ->
+    BLOCKED dengan alasan spesifik, jangan ditebak atau pura-pura
+    sukses. Default STOPPED (SEOFAST_ENABLED=0); start/stop lewat
+    POST /seofast/control + tombol di /status. TIDAK ADA alur PIN
+    di SeoFast (login tidak memakai PIN) — action "pin" di control
+    dibalas 400 dengan penjelasan itu.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -149,6 +182,35 @@ KRONAZ_MINING_COLLECT_MIN_BLOCKS = 0.01  # frontend: tombol collect
 # aktif kalau chargeUnits >= 0,01 blok.
 KRONAZ_CRANE_ACCESS_REQUIRED_DEFAULT = 3  # frontend: aktivasi kran
 # butuh menyelesaikan N tugas dulu (access.required, default 3).
+
+# SeoFast (v4.3) — engine keempat. seo-fast.bz: PTC Rusia (keluarga
+# yang sama dengan Aviso/Kronaz, tapi situs + endpoint berbeda).
+# JALUR DESKTOP (js publik: login.js, head.js, work_jump_youtube.js)
+# — JANGAN pakai /webapp/ (403 "hanya dari aplikasi", butuh
+# X-App-Token yang cara hitungnya tidak ada di strings APK).
+# Saldo RUB desimal ("uang|rating" dari infoall.php). Timer surfing
+# publik 10-60 detik (REPORT.md /tmp/seofast-inv).
+SEOFAST_HOST = "https://seo-fast.bz"
+# UA desktop (situs desktop; UA Android TIDAK dipakai di sini).
+SEOFAST_UA = DEFAULT_UA
+# Sitekey Yandex SmartCaptcha yang teramati di halaman /login
+# (8 Des 2026, fetch read-only). Dipakai HANYA untuk mengenali/
+# melaporkan tantangan — Waryono TIDAK BISA solve SmartCaptcha
+# (hanya Turnstile/hCaptcha), jadi captcha -> BLOCKED, bukan solve.
+SEOFAST_SMARTCAPTCHA_SITEKEY = "4uJL8Ux12Ai5TFZtPamOIgL4evbtTq93Veqo1wnv"
+SEOFAST_VIEW_OPEN_TIMEOUT_S = 25  # GET URL advertiser/video
+SEOFAST_SURF_TIMER_MIN_S = 10  # timer publik surfing (detik)
+SEOFAST_SURF_TIMER_MAX_S = 60
+SEOFAST_YOUTUBE_TIMER_MAX_S = 300  # pengaman: jangan tunggu > 5 mnt
+SEOFAST_MAILS_WAIT_S = 3  # jeda baca surat sebelum cek saldo
+# Fingerprint login (online.js): info_monitor = resolusi layar,
+# cashe_pl = plugin browser (NONE kalau tidak ada), video_gpu =
+# renderer WebGL (error_br1 kalau WebGL tidak ada). Nilai desktop
+# yang konsisten dengan UA di atas; dikirim apa adanya, bukan
+# hasil hitung browser nyata.
+SEOFAST_INFO_MONITOR = "1920|1040|1920|1080|24|24"
+SEOFAST_CASHE_PL = "NONE"
+SEOFAST_VIDEO_GPU = "error_br1"
 
 # Klasifikasi error solver Waryono — porting solver_err_map() dari
 # script Kronaz v2 (KRONAZ-BOT-REFERENCE-v2.php). Dipakai engine Kronaz
@@ -296,6 +358,20 @@ class Config:
     kronaz_enabled = os.environ.get("KRONAZ_ENABLED", "0").strip().lower() in (
         "1", "true", "yes", "on")
 
+    # SeoFast (v4.3) — kredensial HANYA lewat env var.
+    # SEOFAST_USERNAME / SEOFAST_PASSWORD: akun seo-fast.bz user
+    # (login pakai E-mail; diisi sendiri di Railway; username
+    # disamarkan di log/JSON). WARYONO_API_KEY yang sudah ada TIDAK
+    # dipakai engine ini — Yandex SmartCaptcha tidak bisa di-solve
+    # Waryono (hanya Turnstile/hCaptcha).
+    # SEOFAST_ENABLED: "1" = engine SeoFast jalan otomatis setelah
+    # deploy; default "0" = STOPPED (mode aman — start manual lewat
+    # POST /seofast/control atau tombol di /status).
+    seofast_username = os.environ.get("SEOFAST_USERNAME", "").strip()
+    seofast_password = os.environ.get("SEOFAST_PASSWORD", "").strip()
+    seofast_enabled = os.environ.get("SEOFAST_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+
     @classmethod
     def configured(cls):
         return bool(cls.email and cls.solver_key)
@@ -307,6 +383,10 @@ class Config:
     @classmethod
     def kronaz_configured(cls):
         return bool(cls.kronaz_email and cls.kronaz_password)
+
+    @classmethod
+    def seofast_configured(cls):
+        return bool(cls.seofast_username and cls.seofast_password)
 
 
 # --------------------------------------------------------------------------
@@ -1592,6 +1672,591 @@ class SatoshionClient:
         m = re.search(r"collected\s+(\d+(?:\.\d+)?)\s*sats", answer, re.I)
         reward = float(m.group(1)) if m else None
         return ("done", reward, answer[:200])
+
+
+def parse_rub(text):
+    """Uang Rusia -> float RUB desimal, atau None.
+
+    Format yang teramati di seo-fast.bz: "0.03", "1.000", "1,5",
+    "1 234,56". Aturan: buang spasi (termasuk spasi non-breaking
+    pemisah ribuan); kalau ada koma, koma = desimal (titik sebelumnya
+    = pemisah ribuan, dibuang); kalau hanya ada titik, titik =
+    desimal. "1.000" -> 1.0 (satu rubel, bukan seribu — harga task
+    YouTube subscribe di daftar; konsisten dengan "0.03 руб." di
+    surfing). Jangan pernah cast ke int."""
+    if text is None:
+        return None
+    s = str(text).strip()
+    s = s.replace("\u00a0", "").replace(" ", "")
+    s = re.sub(r"[^0-9.,\-]", "", s)
+    if not s:
+        return None
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Client HTTP seo-fast.bz — porting dari JS frontend publik (login.js,
+# head.js, work_jump_youtube.js; bukti di /tmp/seofast-inv/REPORT.md).
+# JALUR DESKTOP — JANGAN pakai /webapp/ (403 tanpa X-App-Token).
+# TIDAK ADA captcha solver di sini: Yandex SmartCaptcha TIDAK BISA
+# di-solve Waryono — kalau situs menampilkan tantangan, client
+# MELAPORKAN ("captcha") bukan menebak atau pura-pura sukses.
+# --------------------------------------------------------------------------
+
+
+class SeoFastClient:
+    def __init__(self, emit, session=None):
+        # session bisa di-inject (test).
+        self.emit = emit
+        self.session = session if session is not None else requests.Session()
+        self.session.headers.update({"User-Agent": SEOFAST_UA})
+
+    def _headers(self, referer=None):
+        return {
+            "User-Agent": SEOFAST_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;"
+                      "q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+            "Referer": referer or f"{SEOFAST_HOST}/",
+            "Origin": SEOFAST_HOST,
+        }
+
+    def _ajax_headers(self, referer):
+        headers = self._headers(referer)
+        headers.update({
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+        })
+        return headers
+
+    def _post_ajax(self, url, data, referer, timeout_s=25):
+        """POST form AJAX -> teks respons, atau "" kalau gagal.
+        timeout_s default 25 detik; login memakai 45 detik karena
+        situs terbukti menjawab login gagal ~25 detik (tarpit /
+        respons kosong HTTP 200 — teramati 8 Des 2026 via curl)."""
+        try:
+            r = self.session.post(url, data=data,
+                                  headers=self._ajax_headers(referer),
+                                  timeout=timeout_s)
+        except requests.RequestException:
+            return ""
+        if not (200 <= r.status_code < 300):
+            return ""
+        return r.text
+
+    @staticmethod
+    def _looks_like_captcha(text):
+        low = (text or "").lower()
+        return any(k in low for k in (
+            "captcha", "капч", "smartcaptcha", "yandex",
+            "подтвердите, что вы не робот", "я не робот"))
+
+    @staticmethod
+    def _looks_like_pin(text):
+        # SeoFast TIDAK PUNYA alur PIN yang teramati di JS publik —
+        # helper ini hanya untuk membedakan pesan "kode dari email"
+        # (kalau situs menambahkannya nanti) dari error login biasa.
+        low = (text or "").lower()
+        return any(k in low for k in (
+            "код подтверждения", "confirm code", "код из письма",
+            "verification code"))
+
+    @staticmethod
+    def is_logged(html_text):
+        """Penanda sesi login: tautan 'Выход' (fungsi exit_us di
+        head.js). Halaman login TIDAK mengandung kata itu."""
+        return "Выход" in (html_text or "")
+
+    @staticmethod
+    def extract_l_entrance(html_text):
+        """Token login per-halaman dari /login (login.js):
+        var l_entrance = $.trim('...'). Token ini BERUBAH tiap
+        muat halaman — JANGAN hardcode nilainya."""
+        m = re.search(
+            r"var\s+l_entrance\s*=\s*\$\.trim\('([^']+)'\)",
+            html_text or "")
+        if m:
+            return m.group(1)
+        m = re.search(r"l_entrance\s*=\s*['\"]([0-9A-Fa-f]{16,})['\"]",
+                      html_text or "")
+        return m.group(1) if m else None
+
+    @staticmethod
+    def extract_val_entrance(html_text):
+        """Nilai evercookie 'entrance' dari /login:
+        var val_entrance = '...'. Dipakai sebagai cookie entrance
+        kalau sesi evercookie belum ada (login.js)."""
+        m = re.search(r"var\s+val_entrance\s*=\s*'([^']+)'",
+                      html_text or "")
+        return m.group(1) if m else None
+
+    @staticmethod
+    def _page_has_captcha_widget(html_text):
+        """True kalau halaman /login benar-benar menampilkan widget
+        SmartCaptcha (ada <div id='captcha-container'>) — bukan
+        sekadar script onloadFunction global yang selalu ada di
+        semua halaman. Widget tampil = login butuh token captcha
+        yang TIDAK BISA di-solve otomatis."""
+        return bool(re.search(
+            r"<[^>]*id\s*=\s*['\"]captcha-container['\"]",
+            html_text or "", re.I))
+
+    def login(self, username, password):
+        """Login email/password (login.js: login('1')):
+        GET /login (ambil l_entrance + val_entrance) -> POST
+        ajax/ajax_login.php {sf: l_entrance, logusername,
+        logpassword, entrance_session, capcha_mat, info_monitor,
+        cashe_pl, video_gpu, c_choice: 2, captcha} -> sukses kalau
+        respons body persis '0', lalu verifikasi sesi lewat GET /.
+        -> ("ok", html_home) | ("captcha", alasan) | ("err", alasan).
+        Password TIDAK PERNAH ditulis ke log."""
+        try:
+            page = self.session.get(f"{SEOFAST_HOST}/login",
+                                    headers=self._headers(), timeout=25)
+            page_text = page.text if 200 <= page.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"gagal buka /login: {e}")
+        if self._page_has_captcha_widget(page_text):
+            return ("captcha",
+                    "Yandex SmartCaptcha tampil di halaman login — "
+                    "Waryono hanya bisa Turnstile/hCaptcha, captcha "
+                    "ini tidak bisa di-solve otomatis.")
+        l_entrance = self.extract_l_entrance(page_text)
+        if not l_entrance:
+            return ("err", "token login (l_entrance) tidak ditemukan "
+                           "di halaman /login — struktur situs berubah")
+        val_entrance = self.extract_val_entrance(page_text)
+        if val_entrance:
+            # Seperti login.js saat evercookie belum ada: set cookie
+            # entrance = val_entrance (32 hex).
+            try:
+                self.session.cookies.set("entrance", val_entrance,
+                                         domain="seo-fast.bz", path="/")
+            except Exception:
+                pass
+        body = {
+            "sf": l_entrance,
+            "logusername": username,
+            "logpassword": password,
+            "entrance_session": "",
+            "capcha_mat": "",
+            "info_monitor": SEOFAST_INFO_MONITOR,
+            "cashe_pl": SEOFAST_CASHE_PL,
+            "video_gpu": SEOFAST_VIDEO_GPU,
+            "c_choice": "2",
+            "captcha": "",
+        }
+        res = self._post_ajax(f"{SEOFAST_HOST}/ajax/ajax_login.php",
+                              body, f"{SEOFAST_HOST}/login",
+                              timeout_s=45)
+        if res.strip() != "0":
+            msg = clean_txt(res)[:200] if res else (
+                "login gagal (respons kosong)")
+            if self._looks_like_captcha(res) or self._looks_like_captcha(msg):
+                return ("captcha",
+                        f"tantangan captcha saat login: {msg}")
+            return ("err", msg or "login gagal")
+        # Verifikasi sesi terbentuk (seperti Aviso ensure_login).
+        try:
+            home = self.session.get(f"{SEOFAST_HOST}/",
+                                    headers=self._headers(), timeout=25)
+            home_text = home.text if 200 <= home.status_code < 300 else ""
+        except requests.RequestException as e:
+            return ("err", f"gagal cek sesi: {e}")
+        if not self.is_logged(home_text):
+            return ("err", "sesi tidak terbentuk setelah login")
+        return ("ok", home_text)
+
+    def ensure_login(self, username, password):
+        """GET / dulu (sesi mungkin masih hidup), kalau belum login
+        baru login penuh."""
+        try:
+            home = self.session.get(f"{SEOFAST_HOST}/",
+                                    headers=self._headers(), timeout=25)
+            home_text = home.text if 200 <= home.status_code < 300 else ""
+        except requests.RequestException:
+            home_text = ""
+        if self.is_logged(home_text):
+            return ("ok", home_text)
+        return self.login(username, password)
+
+    def fetch_balance(self):
+        """POST infoall.php?echo_info_us=ok -> "uang|rating"
+        (renew_balance_rating di head.js). -> RUB desimal, atau None
+        kalau tidak terbaca."""
+        try:
+            r = self.session.post(
+                f"{SEOFAST_HOST}/infoall.php?echo_info_us=ok",
+                headers=self._ajax_headers(f"{SEOFAST_HOST}/"),
+                timeout=25)
+        except requests.RequestException:
+            return None
+        if not (200 <= r.status_code < 300):
+            return None
+        raw = (r.text or "").strip()
+        if not raw:
+            return None
+        value = parse_rub(raw.split("|")[0])
+        self.emit(f"Saldo mentah infoall.php: {raw[:120]} -> "
+                  f"{'tidak terbaca' if value is None else str(value) + ' RUB'}")
+        return value
+
+    # -- daftar tugas (halaman kerja, server-rendered) ------------------
+    # Halaman: /work_surfing (berisi baris Surfing DAN Transitions —
+    # teramati di page_work_surfing.html), /work_mails, /work_youtube.
+    # Baris task dikenali dari onclick-nya: start_surfing_go('id'),
+    # start_mails_go('id'), start_transitions('id'),
+    # func_js['go-jump']('elem', 'id', time, 'hash', 'type').
+    # Kalau halaman menampilkan go_login('id') ("Войдите в аккаунт")
+    # = sesi mati -> relog. Baris tanpa pola yang dikenali dilewati
+    # (bukan ditebak).
+
+    @staticmethod
+    def _rows(html_text):
+        """Pecah halaman daftar jadi potongan <tr>...</tr> (satu
+        potongan per task). Kalau tidak ada <tr>, seluruh halaman
+        jadi satu potongan."""
+        text = html_text or ""
+        rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", text, re.I | re.S)
+        return rows if rows else [text]
+
+    @staticmethod
+    def _row_price_rub(row_html):
+        m = re.search(
+            r"class\s*=\s*['\"]price_pay['\"][^>]*>\s*([\d\s.,]+)\s*руб",
+            row_html or "", re.I)
+        if m:
+            return parse_rub(m.group(1))
+        m = re.search(r"([\d\s.,]+)\s*руб", row_html or "")
+        return parse_rub(m.group(1)) if m else None
+
+    @staticmethod
+    def _row_timer_s(row_html):
+        """Timer dari '60 сек.' (title 'Просмотреть секунд')."""
+        m = re.search(r"(\d+)\s*сек", row_html or "", re.I)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def parse_surfing_tasks(cls, html_text):
+        """-> list {id, price_rub, timer_s} dari
+        start_surfing_go('id'). Timer default 60 (maks publik)
+        kalau tidak tertulis di baris."""
+        out = []
+        for row in cls._rows(html_text):
+            for m in re.finditer(r"start_surfing_go\('(\d+)'\)", row):
+                timer = cls._row_timer_s(row)
+                out.append({
+                    "id": m.group(1),
+                    "price_rub": cls._row_price_rub(row),
+                    "timer_s": timer if timer is not None
+                               else SEOFAST_SURF_TIMER_MAX_S,
+                })
+        return out
+
+    @classmethod
+    def parse_mails_tasks(cls, html_text):
+        """-> list {id, price_rub} dari start_mails_go('id').
+        Surat tidak punya timer (kredit saat baca)."""
+        out = []
+        for row in cls._rows(html_text):
+            for m in re.finditer(r"start_mails_go\('(\d+)'\)", row):
+                out.append({
+                    "id": m.group(1),
+                    "price_rub": cls._row_price_rub(row),
+                })
+        return out
+
+    @classmethod
+    def parse_transitions_tasks(cls, html_text):
+        """-> list {id, price_rub, timer_s} dari
+        start_transitions('id')."""
+        out = []
+        for row in cls._rows(html_text):
+            for m in re.finditer(r"start_transitions\('(\d+)'\)", row):
+                timer = cls._row_timer_s(row)
+                out.append({
+                    "id": m.group(1),
+                    "price_rub": cls._row_price_rub(row),
+                    "timer_s": timer if timer is not None
+                               else SEOFAST_SURF_TIMER_MAX_S,
+                })
+        return out
+
+    @classmethod
+    def parse_youtube_tasks(cls, html_text):
+        """-> list {id, time_s, hash, type_viev} dari
+        func_js['go-jump']('elem', 'id', time, 'hash', 'type')
+        (work_jump_youtube.js). hash WAJIB ada — tanpa hash, klaim
+        /statica/ajax/ajax-youtube-external.php tidak bisa dipanggil
+        dan task dilewati (bukan ditebak). Tanda kutip tunggal/ganda
+        dua-duanya diterima."""
+        out = []
+        pattern = re.compile(
+            r"go-jump['\"]?\]\(\s*['\"]([^'\"]*)['\"]\s*,\s*['\"](\d+)['\"]"
+            r"\s*,\s*(\d+)\s*,\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]*)['\"]",
+            re.I)
+        for row in cls._rows(html_text):
+            for m in pattern.finditer(row):
+                try:
+                    time_s = int(m.group(3))
+                except ValueError:
+                    continue
+                out.append({
+                    "id": m.group(2),
+                    "time_s": min(max(time_s, 0),
+                                  SEOFAST_YOUTUBE_TIMER_MAX_S),
+                    "hash": m.group(4),
+                    "type_viev": m.group(5),
+                })
+        return out
+
+    @staticmethod
+    def _looks_logged_out(html_text):
+        """Halaman daftar menampilkan go_login('id') / ajakan login
+        = sesi mati (teramati di page_work_youtube.html saat
+        logged-out)."""
+        text = html_text or ""
+        return ("go_login(" in text
+                or "Войдите в аккаунт" in text)
+
+    def _fetch_list_page(self, path):
+        """GET halaman daftar kerja. -> (html, None) | (None, "relog")
+        | (None, "failed")."""
+        try:
+            r = self.session.get(f"{SEOFAST_HOST}{path}",
+                                 headers=self._headers(), timeout=25)
+        except requests.RequestException as e:
+            return (None, f"gagal buka {path}: {e}")
+        if not (200 <= r.status_code < 300):
+            return (None, f"{path} HTTP {r.status_code}")
+        if self._looks_logged_out(r.text):
+            return (None, "relog")
+        return (r.text, None)
+
+    def fetch_work_lists(self):
+        """Ambil SEMUA daftar kerja sekaligus (3 halaman).
+        -> ({"surfing": [...], "mails": [...], "transitions": [...],
+             "youtube": [...]}, None)
+        | (None, "relog") | (None, alasan).
+        /work_surfing berisi baris Surfing + Transitions (satu
+        halaman yang sama); /work_mails dan /work_youtube terpisah.
+        Sesi mati di halaman mana pun -> relog (satu sesi untuk
+        semua)."""
+        lists = {"surfing": [], "mails": [], "transitions": [],
+                 "youtube": []}
+        html, err = self._fetch_list_page("/work_surfing")
+        if err == "relog":
+            return (None, "relog")
+        if err is not None:
+            return (None, err)
+        lists["surfing"] = self.parse_surfing_tasks(html)
+        lists["transitions"] = self.parse_transitions_tasks(html)
+        html, err = self._fetch_list_page("/work_mails")
+        if err == "relog":
+            return (None, "relog")
+        if err is not None:
+            return (None, err)
+        lists["mails"] = self.parse_mails_tasks(html)
+        html, err = self._fetch_list_page("/work_youtube")
+        if err == "relog":
+            return (None, "relog")
+        if err is not None:
+            return (None, err)
+        lists["youtube"] = self.parse_youtube_tasks(html)
+        return (lists, None)
+
+    # -- start / klaim per jenis ----------------------------------------
+    # Semua start mengembalikan ("ok", payload) | ("captcha", alasan)
+    # | ("err", alasan) | ("relog", alasan). Respons yang mengandung
+    # kata captcha -> "captcha" (BLOCKED di engine), bukan "err"
+    # biasa — supaya alasannya spesifik di /status.
+
+    def _ajax_json(self, url, data, referer):
+        """POST AJAX -> (dict, None) | (None, "captcha") |
+        (None, alasan)."""
+        raw = self._post_ajax(url, data, referer)
+        if not raw:
+            return (None, "respons kosong / HTTP gagal")
+        if self._looks_like_captcha(raw):
+            return (None, "captcha")
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return (None, f"respons bukan JSON: {clean_txt(raw)[:120]}")
+        if not isinstance(parsed, dict):
+            return (None, "respons JSON bukan objek")
+        return (parsed, None)
+
+    @staticmethod
+    def _button_url(button_html):
+        """URL advertiser dari r.button (HTML tombol hasil start):
+        href pertama. None kalau tidak ada."""
+        if not button_html:
+            return None
+        m = re.search(r"href\s*=\s*['\"]([^'\"]+)['\"]",
+                      button_html, re.I)
+        if m:
+            return m.group(1)
+        m = re.search(r"(https?://[^\s\"'<>]+)", button_html)
+        return m.group(1) if m else None
+
+    def surfing_start(self, task_id):
+        """POST /site_surfing/ajax/ajax_surfing_all.php
+        {sf: viewing_surfing, id} (head.js: start_surfing_go) ->
+        {success, button} dengan URL advertiser.
+        -> ("ok", url) | ("captcha", alasan) | ("err", alasan)."""
+        data, err = self._ajax_json(
+            f"{SEOFAST_HOST}/site_surfing/ajax/ajax_surfing_all.php",
+            {"sf": "viewing_surfing", "id": str(task_id)},
+            f"{SEOFAST_HOST}/work_surfing")
+        if err == "captcha":
+            return ("captcha", "tantangan captcha saat start Surfing")
+        if err is not None:
+            return ("err", err)
+        if not data.get("success"):
+            return ("err", clean_txt(str(data.get("text") or
+                                        "start Surfing ditolak"))[:200])
+        url = self._button_url(data.get("button") or "")
+        if not url:
+            return ("err", "start Surfing OK tapi tanpa URL advertiser")
+        return ("ok", url)
+
+    def mails_start(self, task_id):
+        """POST /site_mails/ajax/ajax_mails_all.php
+        {sf: viewing_mails, id} (head.js: start_mails_go) ->
+        {success, button}. TIDAK ADA panggilan klaim sesudahnya
+        (frontend hanya tampil "Спасибо за просмотр") — kredit
+        tampaknya saat baca.
+        -> ("ok", url_atau_None) | ("captcha", alasan)
+        | ("err", alasan)."""
+        data, err = self._ajax_json(
+            f"{SEOFAST_HOST}/site_mails/ajax/ajax_mails_all.php",
+            {"sf": "viewing_mails", "id": str(task_id)},
+            f"{SEOFAST_HOST}/work_mails")
+        if err == "captcha":
+            return ("captcha", "tantangan captcha saat start Surat")
+        if err is not None:
+            return ("err", err)
+        if not data.get("success"):
+            return ("err", clean_txt(str(data.get("text") or
+                                        "start Surat ditolak"))[:200])
+        return ("ok", self._button_url(data.get("button") or ""))
+
+    def transitions_start(self, task_id):
+        """POST viewing_transitions.php {sf: start_transitions, id}
+        (head.js: start_transitions) -> {success, button} dengan
+        URL advertiser.
+        -> ("ok", url) | ("captcha", alasan) | ("err", alasan)."""
+        data, err = self._ajax_json(
+            f"{SEOFAST_HOST}/viewing_transitions.php",
+            {"sf": "start_transitions", "id": str(task_id)},
+            f"{SEOFAST_HOST}/work_surfing")
+        if err == "captcha":
+            return ("captcha",
+                    "tantangan captcha saat start Transitions")
+        if err is not None:
+            return ("err", err)
+        if not data.get("success"):
+            return ("err", clean_txt(str(data.get("text") or
+                                        "start Transitions ditolak"))[:200])
+        url = self._button_url(data.get("button") or "")
+        if not url:
+            return ("err",
+                    "start Transitions OK tapi tanpa URL advertiser")
+        return ("ok", url)
+
+    def transitions_claim(self, task_id):
+        """POST /site_transitions/ajax/ajax_transitions_all.php
+        {sf: test_pay, id} (head.js: start_transitions_result) ->
+        data == '0' = DIBAYAR (logika terbalik, hati-hati: '0'
+        BUKAN gagal di sini).
+        -> ("paid", None) | ("not_paid", teks) | ("captcha", alasan)
+        | ("err", alasan)."""
+        raw = self._post_ajax(
+            f"{SEOFAST_HOST}/site_transitions/ajax/ajax_transitions_all.php",
+            {"sf": "test_pay", "id": str(task_id)},
+            f"{SEOFAST_HOST}/work_surfing")
+        if not raw:
+            return ("err", "klaim Transitions: respons kosong")
+        if self._looks_like_captcha(raw):
+            return ("captcha", "tantangan captcha saat klaim Transitions")
+        if raw.strip() == "0":
+            return ("paid", None)
+        return ("not_paid", clean_txt(raw)[:120])
+
+    def youtube_start(self, task_id, task_hash, type_viev):
+        """POST /site_youtube/ajax/ajax_youtube_nobd.php
+        {sf: start_youtube_view_y, id, hash, go-jump: true,
+        type_viev} (work_jump_youtube.js: func_js['go-jump']) ->
+        {success, url, hash}. Hash di respons dipakai untuk klaim
+        (bisa berbeda dari hash daftar — pakai yang dari respons).
+        -> ("ok", (url, hash)) | ("captcha", alasan)
+        | ("err", alasan)."""
+        data, err = self._ajax_json(
+            f"{SEOFAST_HOST}/site_youtube/ajax/ajax_youtube_nobd.php",
+            {"sf": "start_youtube_view_y", "id": str(task_id),
+             "hash": task_hash, "go-jump": "true",
+             "type_viev": str(type_viev)},
+            f"{SEOFAST_HOST}/work_youtube")
+        if err == "captcha":
+            return ("captcha", "tantangan captcha saat start YouTube")
+        if err is not None:
+            return ("err", err)
+        if not data.get("success"):
+            return ("err", clean_txt(str(data.get("text") or
+                                        "start YouTube ditolak"))[:200])
+        url = data.get("url") or ""
+        claim_hash = data.get("hash") or task_hash
+        if not url:
+            return ("err", "start YouTube OK tapi tanpa URL video")
+        if not claim_hash:
+            return ("err", "start YouTube OK tapi tanpa hash klaim")
+        return ("ok", (url, claim_hash))
+
+    def youtube_claim(self, claim_hash):
+        """POST /statica/ajax/ajax-youtube-external.php {hash}
+        (work_jump_youtube.js: func_js['start_jump']) ->
+        {result: 'success'}.
+        -> ("paid", None) | ("not_paid", teks) | ("captcha", alasan)
+        | ("err", alasan)."""
+        data, err = self._ajax_json(
+            f"{SEOFAST_HOST}/statica/ajax/ajax-youtube-external.php",
+            {"hash": claim_hash},
+            f"{SEOFAST_HOST}/work_youtube")
+        if err == "captcha":
+            return ("captcha", "tantangan captcha saat klaim YouTube")
+        if err is not None:
+            return ("err", err)
+        if data.get("result") == "success":
+            return ("paid", None)
+        return ("not_paid", clean_txt(str(data))[:120])
+
+    def open_url(self, url):
+        """GET URL advertiser/video (r.url dari start) supaya server
+        melihat URL pernah dimuat — frontend membuka URL ini di
+        window baru; server BISA menolak klaim kalau URL tidak pernah
+        dimuat. -> True kalau HTTP 2xx/3xx, False kalau gagal
+        (pemanggil tetap lanjut + catat warning; isi URL tidak
+        dipakai)."""
+        if not url:
+            return False
+        try:
+            r = self.session.get(url, headers=self._headers(
+                f"{SEOFAST_HOST}/"), timeout=SEOFAST_VIEW_OPEN_TIMEOUT_S)
+            return 200 <= r.status_code < 400
+        except requests.RequestException:
+            return False
 
 
 # --------------------------------------------------------------------------
@@ -5335,6 +6000,701 @@ class KronazEngine:
 
 
 # --------------------------------------------------------------------------
+# Engine SeoFast (v4.3) — thread latar KEEMPAT, independen dari thread
+# Satoshion, Aviso, dan Kronaz. Satu siklus: login -> Surfing -> Surat
+# -> Transitions -> YouTube -> jeda 30-60 detik -> ulang. Daftar
+# tugas dibaca dari halaman kerja (/work_surfing, /work_mails,
+# /work_youtube) tiap siklus. Gagal satu jenis TIDAK menghentikan
+# jenis lain dan TIDAK menambah consecutive_fails utama (hanya login
+# yang dihitung — backoff 5 gagal beruntun tetap berlaku). Tantangan
+# Yandex SmartCaptcha -> BLOCKED dengan alasan spesifik (Waryono
+# tidak bisa solve SmartCaptcha — jangan ditebak). Default STOPPED
+# (SEOFAST_ENABLED=0); start/stop lewat request_start/stop.
+# TIDAK ADA alur PIN di SeoFast — login tidak memakai PIN.
+# --------------------------------------------------------------------------
+
+
+class SeoFastEngine:
+    SEOFAST_TASK_ORDER = ("surfing", "mails", "transitions", "youtube")
+    # Alasan unsupported — tampil di JSON + /status, BUKAN issues
+    # (keterbatasan yang diketahui, bukan error yang harus diperbaiki).
+    SEOFAST_UNSUPPORTED = {
+        "tests": ("Tidak didukung — harus baca soal lalu jawab "
+                  "dengan benar (POST ajax/ajax_tests.php sf="
+                  "test_interval lalu jawab); otomasi butuh pemahaman "
+                  "bacaan (non-deterministik)."),
+        "tasks": ("Tidak didukung — tiap tugas = kerja manual berbeda "
+                  "di situs advertiser + laporan + screenshot bukti + "
+                  "review manusia oleh advertiser; tidak ada jalan "
+                  "HTTP deterministik."),
+        "social": ("Tidak didukung — VK/Telegram/TikTok/Twitter: "
+                   "aksinya (subscribe/like/repost) terjadi di "
+                   "jejaring sosial itu sendiri dan server kemungkinan "
+                   "memverifikasi via API sosial/akun terhubung — "
+                   "klaim HTTP saja kemungkinan gagal tanpa aksi "
+                   "nyata."),
+    }
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.started_at = time.time()
+        self.phase = "stopped"  # stopped|idle|login|running|waiting|backoff|blocked
+        self.enabled = Config.seofast_enabled
+        self.running = False
+        self.configured = Config.seofast_configured()
+        self.username_masked = (mask_username(Config.seofast_username)
+                                if Config.seofast_username else "-")
+        self.balance = None
+        self.total_verified_claims = 0
+        self.total_verified_rub = 0.0
+        self.total_failed = 0
+        self.consecutive_fails = 0
+        self.backoff_cycle = 0
+        self.backoff_until = None
+        self.last_claim = None
+        self.history = []  # in-memory saja (tidak dicampur history lain)
+        self.log_lines = deque(maxlen=MAX_LOG_LINES)
+        self.last_tasks = {}  # surfing/mails/transitions/youtube
+        self.client = None
+        self.thread = None
+        self.blocked_reason = None
+        self.blocked_at = None
+        self.blocked_task = None  # "seofast-login" | "seofast-surfing" | ...
+        # Klaim terverifikasi per jenis (surfing/mails/transitions/youtube).
+        self.task_counts = {}
+
+    # -- log & state ------------------------------------------------------
+
+    def emit(self, text):
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
+        line = f"{stamp} {text}"
+        with self.lock:
+            self.log_lines.append(line)
+        log.info(text)
+
+    def _set_phase(self, phase):
+        with self.lock:
+            self.phase = phase
+
+    def _set_balance(self, value):
+        with self.lock:
+            if value is not None:
+                self.balance = value
+
+    def _set_last_task(self, task, outcome, detail, extra=None):
+        with self.lock:
+            info = {
+                "outcome": outcome,
+                "detail": detail,
+                "time": datetime.now(timezone.utc).astimezone().strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+            }
+            if extra:
+                info.update(extra)
+            self.last_tasks[task] = info
+
+    def _task_stats(self, task):
+        """Ringkasan per jenis untuk JSON: klaim terverifikasi + total
+        RUB."""
+        counts = self.task_counts.get(task, {})
+        return {
+            "verified_claims": counts.get("verified", 0),
+            "verified_rub": round(counts.get("verified_rub", 0.0), 4),
+        }
+
+    def _refresh_config(self):
+        """Baca ulang Config (env dibaca saat import; request_start
+        memanggil ini supaya test/patch Config ikut berlaku)."""
+        self.configured = Config.seofast_configured()
+        self.username_masked = (mask_username(Config.seofast_username)
+                                if Config.seofast_username else "-")
+
+    # -- start / stop ("mode aman") ---------------------------------------
+
+    def request_start(self):
+        """Start manual (POST /seofast/control atau tombol /status).
+        -> (ok, pesan)."""
+        with self.lock:
+            self._refresh_config()
+            if not self.configured:
+                return (False, "Isi SEOFAST_USERNAME dan SEOFAST_PASSWORD "
+                               "di Environment Variables Railway dulu, "
+                               "lalu tekan Start lagi.")
+            if self.thread is not None and self.thread.is_alive():
+                return (True, "Engine SeoFast sudah jalan.")
+            self.enabled = True
+            self.blocked_reason = None
+            self.blocked_at = None
+            self.blocked_task = None
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self.run_loop,
+                                           daemon=True, name="seofast-loop")
+            self.thread.start()
+            return (True, "Engine SeoFast dimulai.")
+
+    def request_stop(self):
+        """Stop manual. Task yang sedang jalan diselesaikan dulu sampai
+        titik cek berikutnya; thread keluar sendiri. -> (True, pesan)."""
+        with self.lock:
+            self.enabled = False
+            self.stop_event.set()
+            return (True, "Engine SeoFast dihentikan.")
+
+    def start(self):
+        """Jalur boot (SEOFAST_ENABLED=1). Tidak jalan kalau kredensial
+        kosong — phase idle + pesan, bukan crash."""
+        if not self.enabled:
+            return
+        ok, msg = self.request_start()
+        if not ok:
+            self.emit(f"SeoFast: {msg}")
+            self._set_phase("idle")
+
+    # -- loop -------------------------------------------------------------
+
+    def _sleep_interruptible(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.stop_event.is_set():
+                return False
+            time.sleep(min(1.0, end - time.time()))
+        return not self.stop_event.is_set()
+
+    def _enter_backoff(self, reason):
+        delay_min = backoff_delay_min(self.backoff_cycle)
+        self.backoff_cycle += 1
+        self.consecutive_fails = 0
+        self.backoff_until = time.time() + delay_min * 60
+        self._set_phase("backoff")
+        self.emit(f"SeoFast: gagal {MAX_CONSECUTIVE_FAILS}x beruntun "
+                  f"({reason}) — jeda {delay_min} menit, lalu coba lagi "
+                  "otomatis. Bukan berhenti total.")
+        self._sleep_interruptible(delay_min * 60)
+        self.backoff_until = None
+
+    def _enter_blocked(self, reason, task=None):
+        """Tantangan yang tidak bisa di-solve (Yandex SmartCaptcha di
+        login/daftar/start/klaim): laporkan blocked, loop berhenti.
+        TIDAK ditebak / di-solve. User tekan Start lagi setelah
+        tantangan di situs selesai. `task` = id task penyebab
+        ("seofast-login" / "seofast-surfing" / ...) untuk banner
+        /status."""
+        self.blocked_reason = reason
+        self.blocked_at = (datetime.now(timezone.utc).astimezone()
+                           .strftime("%Y-%m-%d %H:%M:%S"))
+        self.blocked_task = task or "seofast-login"
+        self._set_phase("blocked")
+        self.emit(f"SeoFast BLOCKED: {reason}")
+
+    def _make_record(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        return {
+            "uuid": f"seofast-{task}-{int(time.time() * 1000)}",
+            "timestamp": time.time(),
+            "time": datetime.now(timezone.utc).astimezone().strftime(
+                "%Y-%m-%d %H:%M:%S"),
+            "task": f"seofast-{task}",
+            "reported_reward": reported,
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "verification": verification,
+            "raw_status": raw_status,
+            "error": error,
+        }
+
+    def _record_task(self, task, reported, balance_before, balance_after,
+                     verification, raw_status, error):
+        record = self._make_record(task, reported, balance_before,
+                                   balance_after, verification, raw_status,
+                                   error)
+        with self.lock:
+            self.history.append(record)
+            self.history = self.history[-MAX_HISTORY:]
+            self.last_claim = record
+            if verification == "VERIFIED":
+                self.total_verified_claims += 1
+                self.total_verified_rub += reported
+                tid = task.split("-")[0]
+                counts = self.task_counts.setdefault(
+                    tid, {"verified": 0, "verified_rub": 0.0})
+                counts["verified"] += 1
+                counts["verified_rub"] += reported
+            elif verification == "FAILED":
+                self.total_failed += 1
+        return record
+
+    def verified_last_24h(self):
+        cutoff = time.time() - 24 * 3600
+        with self.lock:
+            return sum(
+                h.get("reported_reward", 0.0)
+                for h in self.history
+                if h.get("verification") == "VERIFIED"
+                and h.get("timestamp", 0) >= cutoff
+            )
+
+    def login_once(self):
+        """-> ("ok", html_home) | ("captcha", alasan) | ("err", alasan)."""
+        self._set_phase("login")
+        self.emit("Login ke SeoFast...")
+        kind, payload = self.client.ensure_login(
+            Config.seofast_username, Config.seofast_password)
+        if kind == "ok":
+            self.emit("Login SeoFast berhasil!")
+            return ("ok", payload)
+        if kind == "captcha":
+            return ("captcha", payload)
+        self.emit(f"Login SeoFast gagal: {payload}")
+        return ("err", payload)
+
+    def _verify_and_record(self, task, label, reported, balance_before):
+        """Verifikasi delta saldo sesudah task + catat record.
+        -> ("verified", detail) | ("unverified", detail). reported
+        boleh None (tidak ada angka laporan — delta sendiri jadi
+        angka, seperti verify_task_reward)."""
+        balance_after = self.client.fetch_balance()
+        self._set_balance(balance_after)
+        ver_reported, ver = verify_task_reward(
+            reported, balance_before, balance_after)
+        if ver == "VERIFIED":
+            self._record_task(task, ver_reported, balance_before,
+                              balance_after, ver,
+                              f"{task}: {label} +{ver_reported} RUB", None)
+            self.emit(f"SeoFast {label}: VERIFIED +{ver_reported} RUB.")
+            return ("verified", f"+{ver_reported} RUB")
+        self._record_task(task, ver_reported, balance_before,
+                          balance_after, ver,
+                          f"{task}: {label} {ver}", None)
+        return ("unverified",
+                f"{label}: reward tidak terverifikasi ({ver})")
+
+    def _run_surf_view(self, task):
+        """Satu view Surfing (head.js: start_surfing_go +
+        start_surfing_result): start -> GET URL advertiser -> tunggu
+        timer 10-60 detik -> verifikasi delta saldo. TIDAK ADA
+        endpoint klaim (test_pay DICOMMENT-OUT di frontend) — kredit
+        kemungkinan server-side saat visit; kalau tidak ada kredit,
+        laporkan belum terverifikasi, BUKAN sukses.
+        -> (True, detail) | (False, "relog" | "stop" | "captcha" |
+        alasan)."""
+        tid = task["id"]
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        kind, url = self.client.surfing_start(tid)
+        if kind == "captcha":
+            return (False, "captcha")
+        if kind != "ok":
+            return (False, f"start gagal: {url}")
+        if not self.client.open_url(url):
+            self.emit(f"Surfing #{tid}: URL advertiser gagal dimuat "
+                      "(server bisa menolak kredit) — tetap coba.")
+        timer = min(max(int(task.get("timer_s")
+                            or SEOFAST_SURF_TIMER_MAX_S),
+                        SEOFAST_SURF_TIMER_MIN_S),
+                    SEOFAST_SURF_TIMER_MAX_S)
+        if not self._sleep_interruptible(timer):
+            return (False, "stop")
+        ok, detail = self._verify_and_record(
+            "surfing", f"Surfing #{tid}", task.get("price_rub"),
+            balance_before)
+        return (ok == "verified", detail)
+
+    def run_surfing_once(self, lists):
+        """Satu putaran Surfing: tiap task di daftar view+verifikasi.
+        Gagal satu task TIDAK menghentikan task lain.
+        -> ("ok", n) | ("empty", 0) | ("failed", alasan)
+        | ("captcha", alasan) | ("stop", 0)."""
+        tasks = (lists or {}).get("surfing") or []
+        if not tasks:
+            self._set_last_task("surfing", "empty",
+                                "Surfing: tidak ada task tersedia.",
+                                self._task_stats("surfing"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for task in tasks:
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            ok, detail = self._run_surf_view(task)
+            if ok:
+                verified += 1
+            elif detail == "captcha":
+                return ("captcha", "Surfing: tantangan captcha")
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"Surfing #{task['id']}: gagal ({detail}).")
+        if verified:
+            detail = (f"Surfing: {verified} task terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("surfing", "ok", detail,
+                                self._task_stats("surfing"))
+            return ("ok", verified)
+        detail = (f"Surfing: {failed} task gagal, tidak ada yang "
+                  "terverifikasi.")
+        self._set_last_task("surfing", "failed", detail,
+                            self._task_stats("surfing"))
+        return ("failed", detail)
+
+    def _run_mail_view(self, task):
+        """Satu Surat (head.js: start_mails_go): start -> tunggu
+        sebentar -> verifikasi delta saldo. TIDAK ADA panggilan
+        klaim (frontend hanya tampil "Спасибо за просмотр") — kredit
+        tampaknya saat baca.
+        -> (True, detail) | (False, "captcha" | alasan)."""
+        tid = task["id"]
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        kind, url = self.client.mails_start(tid)
+        if kind == "captcha":
+            return (False, "captcha")
+        if kind != "ok":
+            return (False, f"start gagal: {url}")
+        if url:
+            self.client.open_url(url)
+        if not self._sleep_interruptible(SEOFAST_MAILS_WAIT_S):
+            return (False, "stop")
+        ok, detail = self._verify_and_record(
+            "mails", f"Surat #{tid}", task.get("price_rub"),
+            balance_before)
+        return (ok == "verified", detail)
+
+    def run_mails_once(self, lists):
+        """Satu putaran Surat. -> ("ok", n) | ("empty", 0)
+        | ("failed", alasan) | ("captcha", alasan) | ("stop", 0)."""
+        tasks = (lists or {}).get("mails") or []
+        if not tasks:
+            self._set_last_task("mails", "empty",
+                                "Surat: tidak ada surat tersedia.",
+                                self._task_stats("mails"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for task in tasks:
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            ok, detail = self._run_mail_view(task)
+            if ok:
+                verified += 1
+            elif detail == "captcha":
+                return ("captcha", "Surat: tantangan captcha")
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"Surat #{task['id']}: gagal ({detail}).")
+        if verified:
+            detail = (f"Surat: {verified} surat terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("mails", "ok", detail,
+                                self._task_stats("mails"))
+            return ("ok", verified)
+        detail = (f"Surat: {failed} surat gagal, tidak ada yang "
+                  "terverifikasi.")
+        self._set_last_task("mails", "failed", detail,
+                            self._task_stats("mails"))
+        return ("failed", detail)
+
+    def _run_transitions_view(self, task):
+        """Satu Transitions (head.js: start_transitions +
+        start_transitions_result): start -> GET URL -> tunggu timer
+        -> klaim test_pay (data=='0' = dibayar) -> verifikasi delta.
+        -> (True, detail) | (False, "captcha" | "stop" | alasan)."""
+        tid = task["id"]
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        kind, url = self.client.transitions_start(tid)
+        if kind == "captcha":
+            return (False, "captcha")
+        if kind != "ok":
+            return (False, f"start gagal: {url}")
+        if not self.client.open_url(url):
+            self.emit(f"Transitions #{tid}: URL gagal dimuat — "
+                      "tetap coba.")
+        timer = min(max(int(task.get("timer_s")
+                            or SEOFAST_SURF_TIMER_MAX_S),
+                        SEOFAST_SURF_TIMER_MIN_S),
+                    SEOFAST_SURF_TIMER_MAX_S)
+        if not self._sleep_interruptible(timer):
+            return (False, "stop")
+        kind, payload = self.client.transitions_claim(tid)
+        if kind == "captcha":
+            return (False, "captcha")
+        if kind == "err":
+            return (False, f"klaim gagal: {payload}")
+        if kind == "not_paid":
+            self._record_task("transitions", 0.0, balance_before, None,
+                              "FAILED",
+                              f"transitions: klaim ditolak ({payload})",
+                              f"klaim Transitions ditolak: {payload}")
+            return (False, f"klaim ditolak ({payload})")
+        # paid (data == '0') — tetap verifikasi via delta saldo.
+        ok, detail = self._verify_and_record(
+            "transitions", f"Transitions #{tid}", task.get("price_rub"),
+            balance_before)
+        return (ok == "verified", detail)
+
+    def run_transitions_once(self, lists):
+        """Satu putaran Transitions. -> ("ok", n) | ("empty", 0)
+        | ("failed", alasan) | ("captcha", alasan) | ("stop", 0)."""
+        tasks = (lists or {}).get("transitions") or []
+        if not tasks:
+            self._set_last_task("transitions", "empty",
+                                "Transitions: tidak ada task tersedia.",
+                                self._task_stats("transitions"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for task in tasks:
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            ok, detail = self._run_transitions_view(task)
+            if ok:
+                verified += 1
+            elif detail == "captcha":
+                return ("captcha", "Transitions: tantangan captcha")
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"Transitions #{task['id']}: gagal ({detail}).")
+        if verified:
+            detail = (f"Transitions: {verified} task terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("transitions", "ok", detail,
+                                self._task_stats("transitions"))
+            return ("ok", verified)
+        detail = (f"Transitions: {failed} task gagal, tidak ada yang "
+                  "terverifikasi.")
+        self._set_last_task("transitions", "failed", detail,
+                            self._task_stats("transitions"))
+        return ("failed", detail)
+
+    def _run_youtube_view(self, task):
+        """Satu view YouTube (work_jump_youtube.js: func_js['go-jump']
+        + func_js['start_jump']): start -> GET r.url -> tunggu timer
+        -> klaim {hash} -> verifikasi delta saldo.
+        -> (True, detail) | (False, "captcha" | "stop" | alasan)."""
+        tid = task["id"]
+        balance_before = self.client.fetch_balance()
+        self._set_balance(balance_before)
+        kind, payload = self.client.youtube_start(
+            tid, task.get("hash") or "", task.get("type_viev") or "")
+        if kind == "captcha":
+            return (False, "captcha")
+        if kind != "ok":
+            return (False, f"start gagal: {payload}")
+        url, claim_hash = payload
+        if not self.client.open_url(url):
+            self.emit(f"YouTube #{tid}: URL video gagal dimuat — "
+                      "tetap coba.")
+        timer = int(task.get("time_s") or 30)
+        if not self._sleep_interruptible(timer):
+            return (False, "stop")
+        kind, payload = self.client.youtube_claim(claim_hash)
+        if kind == "captcha":
+            return (False, "captcha")
+        if kind == "err":
+            return (False, f"klaim gagal: {payload}")
+        if kind == "not_paid":
+            self._record_task("youtube", 0.0, balance_before, None,
+                              "FAILED",
+                              f"youtube: klaim ditolak ({payload})",
+                              f"klaim YouTube ditolak: {payload}")
+            return (False, f"klaim ditolak ({payload})")
+        ok, detail = self._verify_and_record(
+            "youtube", f"YouTube #{tid}", task.get("price_rub"),
+            balance_before)
+        return (ok == "verified", detail)
+
+    def run_youtube_once(self, lists):
+        """Satu putaran YouTube. -> ("ok", n) | ("empty", 0)
+        | ("failed", alasan) | ("captcha", alasan) | ("stop", 0)."""
+        tasks = (lists or {}).get("youtube") or []
+        if not tasks:
+            self._set_last_task("youtube", "empty",
+                                "YouTube: tidak ada video tersedia.",
+                                self._task_stats("youtube"))
+            return ("empty", 0)
+        verified = 0
+        failed = 0
+        for task in tasks:
+            if self.stop_event.is_set():
+                return ("stop", 0)
+            ok, detail = self._run_youtube_view(task)
+            if ok:
+                verified += 1
+            elif detail == "captcha":
+                return ("captcha", "YouTube: tantangan captcha")
+            elif detail == "stop":
+                return ("stop", 0)
+            else:
+                failed += 1
+                self.emit(f"YouTube #{task['id']}: gagal ({detail}).")
+        if verified:
+            detail = (f"YouTube: {verified} video terverifikasi"
+                      + (f", {failed} gagal" if failed else ""))
+            self._set_last_task("youtube", "ok", detail,
+                                self._task_stats("youtube"))
+            return ("ok", verified)
+        detail = (f"YouTube: {failed} video gagal, tidak ada yang "
+                  "terverifikasi.")
+        self._set_last_task("youtube", "failed", detail,
+                            self._task_stats("youtube"))
+        return ("failed", detail)
+
+    def run_loop(self):
+        """Loop utama SeoFast. Berjalan sampai stop / proses mati.
+        Satu siklus: baca daftar kerja -> Surfing -> Surat ->
+        Transitions -> YouTube -> jeda 30-60 detik -> ulang. Sesi
+        mati -> login ulang. Captcha (Yandex SmartCaptcha) ->
+        BLOCKED, loop berhenti (bukan spam). Gagal satu jenis TIDAK
+        menambah consecutive_fails utama (hanya login yang
+        dihitung)."""
+        self._refresh_config()
+        if not self.configured:
+            self._set_phase("idle")
+            self.emit("SeoFast idle: isi SEOFAST_USERNAME dan "
+                      "SEOFAST_PASSWORD di Environment Variables "
+                      "Railway, lalu tekan Start.")
+            return
+        self.client = SeoFastClient(self.emit)
+        self.running = True
+        self._set_phase("running")
+        self.emit(f"Engine SeoFast dimulai (username: "
+                  f"{self.username_masked}).")
+        logged_in = False
+        try:
+            while not self.stop_event.is_set():
+                if not logged_in:
+                    kind, payload = self.login_once()
+                    if kind == "captcha":
+                        self._enter_blocked(payload,
+                                            task="seofast-login")
+                        return
+                    if kind != "ok":
+                        self.consecutive_fails += 1
+                        if (self.consecutive_fails
+                                >= MAX_CONSECUTIVE_FAILS):
+                            self._enter_backoff("login SeoFast gagal")
+                            continue
+                        self.emit("Login SeoFast gagal, mencoba ulang "
+                                  "dalam 10 detik...")
+                        if not self._sleep_interruptible(
+                                LOGIN_FAIL_DELAY_S):
+                            break
+                        continue
+                    self.consecutive_fails = 0
+                    logged_in = True
+                    self._set_phase("running")
+                    bal = self.client.fetch_balance()
+                    self._set_balance(bal)
+                    if bal is not None:
+                        self.emit(f"Saldo SeoFast saat ini: {bal} RUB")
+
+                lists, err = self.client.fetch_work_lists()
+                if self.stop_event.is_set():
+                    break
+                if err == "relog":
+                    logged_in = False
+                    continue
+                if err is not None:
+                    self.emit(f"SeoFast: daftar kerja gagal dibaca "
+                              f"({err}) — jeda 60 detik.")
+                    if not self._sleep_interruptible(60):
+                        break
+                    continue
+
+                for runner, task_id in (
+                        (self.run_surfing_once, "seofast-surfing"),
+                        (self.run_mails_once, "seofast-mails"),
+                        (self.run_transitions_once, "seofast-transitions"),
+                        (self.run_youtube_once, "seofast-youtube")):
+                    if self.stop_event.is_set():
+                        break
+                    result = runner(lists)
+                    if result[0] == "captcha":
+                        self._enter_blocked(
+                            f"{result[1]} — Yandex SmartCaptcha tidak "
+                            "bisa di-solve Waryono (hanya Turnstile/"
+                            "hCaptcha).",
+                            task=task_id)
+                        return
+                    if result[0] == "stop":
+                        break
+                if self.stop_event.is_set():
+                    break
+                if not self._sleep_interruptible(random.randint(30, 60)):
+                    break
+        finally:
+            self.running = False
+            if self.phase != "blocked":
+                self._set_phase("stopped")
+            self.emit("Engine SeoFast dihentikan.")
+
+    def _health_issues(self):
+        """(health, issues) SeoFast: captcha blocked + task
+        blocked/failed. Tests/Tasks/Sosial TIDAK masuk issues —
+        ketiganya unsupported yang diketahui, bukan error."""
+        issues = []
+        if self.blocked_reason:
+            issues.append({
+                "task": self.blocked_task or "seofast-login",
+                "outcome": "blocked",
+                "detail": self.blocked_reason,
+                "time": self.blocked_at or "",
+            })
+        for tid in self.SEOFAST_TASK_ORDER:
+            info = self.last_tasks.get(tid)
+            if info and info.get("outcome") in ("blocked", "failed"):
+                issues.append({
+                    "task": f"seofast-{tid}",
+                    "outcome": info["outcome"],
+                    "detail": info.get("detail", ""),
+                    "time": info.get("time", ""),
+                })
+        return ("degraded" if issues else "ok", issues)
+
+    def snapshot(self):
+        with self.lock:
+            health, issues = self._health_issues()
+            tasks = {}
+            for tid in self.SEOFAST_TASK_ORDER:
+                info = dict(self.last_tasks.get(tid) or {})
+                info.update(self._task_stats(tid))
+                if not self.last_tasks.get(tid):
+                    info.setdefault("outcome", "-")
+                    info.setdefault("detail", "Belum jalan")
+                    info.setdefault("time", "-")
+                tasks[tid] = info
+            return {
+                "enabled": self.enabled,
+                "running": self.running,
+                "status": self.phase,
+                "configured": self.configured,
+                "username": self.username_masked,
+                "balance_rub": self.balance,
+                "total_verified_claims": self.total_verified_claims,
+                "total_verified_rub": round(self.total_verified_rub, 4),
+                "verified_last_24h_rub": round(self.verified_last_24h(), 4),
+                "total_failed": self.total_failed,
+                "consecutive_fails": self.consecutive_fails,
+                "backoff_cycle": self.backoff_cycle,
+                "backoff_until": self.backoff_until,
+                "last_claim": self.last_claim,
+                "recent_log": list(self.log_lines)[-15:],
+                "health": health,
+                "issues": issues,
+                "tasks": tasks,
+                "unsupported": dict(self.SEOFAST_UNSUPPORTED),
+                "blocked_reason": self.blocked_reason,
+                "blocked_task": self.blocked_task,
+            }
+
+
+# --------------------------------------------------------------------------
 # Flask app — GET / (health JSON) dan GET /status (dashboard HTML)
 # --------------------------------------------------------------------------
 
@@ -5342,6 +6702,7 @@ app = Flask(__name__)
 engine = Engine()
 aviso_engine = AvisoEngine()
 kronaz_engine = KronazEngine()
+seofast_engine = SeoFastEngine()
 _engine_started = False
 _engine_start_lock = threading.Lock()
 
@@ -5350,7 +6711,8 @@ def ensure_engine_started():
     """Jalankan thread klaim sekali (saat proses web pertama kali siap).
     Dilewati kalau SATOSHION_ENGINE_AUTOSTART=0 (dipakai test lokal).
     Engine Aviso hanya auto-start kalau AVISO_ENABLED=1 (default 0);
-    engine Kronaz hanya auto-start kalau KRONAZ_ENABLED=1 (default 0)."""
+    engine Kronaz hanya auto-start kalau KRONAZ_ENABLED=1 (default 0);
+    engine SeoFast hanya auto-start kalau SEOFAST_ENABLED=1 (default 0)."""
     global _engine_started
     if os.environ.get("SATOSHION_ENGINE_AUTOSTART", "1") != "1":
         return
@@ -5360,6 +6722,7 @@ def ensure_engine_started():
             engine.start()
             aviso_engine.start()
             kronaz_engine.start()
+            seofast_engine.start()
 
 
 @app.before_request
@@ -5389,17 +6752,20 @@ def health():
     snap = engine.snapshot()
     aviso_snap = aviso_engine.snapshot()
     kronaz_snap = kronaz_engine.snapshot()
-    # Health top-level mempertimbangkan KETIGA engine (v4.0, v4.2):
-    # degraded kalau ada blocked/failed di Satoshion, Aviso, ATAU Kronaz.
+    seofast_snap = seofast_engine.snapshot()
+    # Health top-level mempertimbangkan KEEMPAT engine (v4.0, v4.2, v4.3):
+    # degraded kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
+    # ATAU SeoFast.
     combined_issues = (snap["issues"] + aviso_snap["issues"]
-                       + kronaz_snap["issues"])
+                       + kronaz_snap["issues"] + seofast_snap["issues"])
     snap["health"] = "degraded" if combined_issues else "ok"
     snap["issues"] = combined_issues
     snap["aviso"] = aviso_snap
     snap["kronaz"] = kronaz_snap
+    snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.2.0",
+        "version": "4.3.0",
         **snap,
     })
 
@@ -5511,6 +6877,61 @@ def kronaz_control():
     return redirect(f"/status{qs}", code=302)
 
 
+@app.route("/seofast/control", methods=["POST"])
+def seofast_control():
+    """Start/stop engine SeoFast ("mode aman").
+    Body JSON {"action": "start"|"stop"}; form POST action=start|stop
+    (tombol di /status). Dilindungi STATUS_TOKEN kalau di-set (header
+    X-Status-Token atau ?token=). JSON -> JSON; form -> redirect
+    kembali ke /status (token query dipertahankan kalau ada).
+
+    TIDAK ADA action "pin": SeoFast tidak punya alur PIN/2FA di JS
+    publiknya (login hanya email+password; tantangan yang ada adalah
+    Yandex SmartCaptcha, yang tidak bisa di-solve otomatis) — action
+    pin dibalas 400 dengan penjelasan itu, bukan pura-pura diproses."""
+    if not _status_authorized():
+        if request.is_json:
+            return jsonify({"error": "unauthorized"}), 401
+        return ("<h1>401 Unauthorized</h1>"
+                "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
+                401, {"Content-Type": "text/html; charset=utf-8"})
+    action = None
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        action = data.get("action")
+    if not action:
+        action = request.form.get("action")
+    if action == "start":
+        ok, msg = seofast_engine.request_start()
+        status = 200 if ok else 400
+    elif action == "stop":
+        ok, msg = seofast_engine.request_stop()
+        status = 200
+    elif action == "pin":
+        ok, msg = (False, "SeoFast tidak punya alur PIN — login "
+                          "SeoFast hanya email+password; tantangan "
+                          "yang ada adalah Yandex SmartCaptcha yang "
+                          "tidak bisa di-solve otomatis. Kalau engine "
+                          "blocked karena captcha, selesaikan captcha "
+                          "di situs lalu tekan Start lagi.")
+        status = 400
+    else:
+        if request.is_json:
+            return jsonify(
+                {"error": "action harus 'start' atau 'stop'"}), 400
+        return ("<h1>400 Bad Request</h1>"
+                "<p>action harus 'start' atau 'stop'.</p>",
+                400, {"Content-Type": "text/html; charset=utf-8"})
+    if request.is_json:
+        return jsonify({"seofast": seofast_engine.snapshot(),
+                        "message": msg}), status
+    qs = ""
+    tok = request.args.get("token")
+    if tok:
+        qs = f"?token={tok}"
+    return redirect(f"/status{qs}", code=302)
+
+
 STATUS_HTML = """<!DOCTYPE html>
 <html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -5562,6 +6983,7 @@ a{{color:#40c4ff}}
 <div class="card"><h2>TASK LAIN (WHEEL / HACK / FAUCET / CHECK-IN / MINING)</h2>{extra_tasks_html}</div>
 <div class="card"><h2>ENGINE AVISO (SURFING + YOUTUBE, RUB)</h2>{aviso_card}</div>
 <div class="card"><h2>ENGINE KRONAZ (CRANE + BONUS HARIAN, RUB)</h2>{kronaz_card}</div>
+<div class="card"><h2>ENGINE SEOFAST (SURFING + SURAT + TRANSITIONS + YOUTUBE, RUB)</h2>{seofast_card}</div>
 <div class="card"><h2>LOG TERAKHIR</h2><pre>{log_html}</pre></div>
 <p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier tidur kalau idle (Render 15 menit tanpa traffic masuk; Railway 5–10 menit tanpa traffic keluar): pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
 </div></body></html>"""
@@ -5779,6 +7201,80 @@ def _kronaz_card_html(kronaz_snap, token_qs):
     )
 
 
+def _seofast_card_html(seofast_snap, token_qs):
+    """Kartu engine SeoFast di /status: status, saldo RUB, klaim, task
+    per jenis (Surfing/Surat/Transitions/YouTube) + baris unsupported
+    (Tests/Tasks/Sosial) + log SeoFast + tombol Start/Stop (form POST
+    ke /seofast/control; token query dipertahankan kalau halaman
+    dibuka dengan ?token=). TIDAK ADA formulir PIN — SeoFast tidak
+    punya alur PIN."""
+    phase = seofast_snap["status"]
+    phase_class = phase if phase in (
+        "running", "waiting", "backoff", "idle", "login", "stopped",
+        "blocked") else "stopped"
+    rows = ""
+    for tid, label in (("surfing", "Surfing"),
+                       ("mails", "Surat"),
+                       ("transitions", "Transitions"),
+                       ("youtube", "YouTube")):
+        info = (seofast_snap.get("tasks") or {}).get(tid)
+        if info:
+            rows += (f"<tr><th>{label}</th><td>{_esc(info['outcome'].upper())}</td>"
+                     f"<td>{_esc(info['detail'])}</td><td>{_esc(info['time'])}</td></tr>")
+        else:
+            rows += (f"<tr><th>{label}</th><td>—</td>"
+                     f"<td>Belum jalan</td><td>—</td></tr>")
+    for tid, label in (("tests", "Tests"), ("tasks", "Tasks"),
+                       ("social", "VK/Telegram/TikTok")):
+        reason = (seofast_snap.get("unsupported") or {}).get(tid, "")
+        rows += (f"<tr><th>{label}</th><td>TIDAK DIDUKUNG</td>"
+                 f"<td>{_esc(reason)}</td><td>—</td></tr>")
+    tasks_html = ("<table><tr><th>Task</th><th>Status</th>"
+                  "<th>Detail</th><th>Waktu</th></tr>"
+                  f"{rows}</table>")
+    if seofast_snap.get("blocked_reason"):
+        tasks_html += (f"<p class=\"note\" style=\"color:#ff5252;margin-top:8px\">"
+                       f"{_esc(seofast_snap['blocked_reason'])}</p>")
+    if not seofast_snap.get("configured"):
+        tasks_html += ("<p class=\"note\" style=\"margin-top:8px\">"
+                       "Isi SEOFAST_USERNAME dan SEOFAST_PASSWORD di "
+                       "Environment Variables Railway, lalu tekan Start.</p>")
+    last = seofast_snap.get("last_claim")
+    last_html = ("<p class=\"note\">Belum ada klaim SeoFast.</p>" if not last
+                 else (f"<p class=\"note\">Terakhir klaim: "
+                       f"{_esc(last.get('time', '-'))} &middot; "
+                       f"{_esc(last.get('task', '-'))} &middot; "
+                       f"{last.get('reported_reward')} RUB &middot; "
+                       f"{_esc(last.get('verification', '-'))}</p>"))
+    running = seofast_snap.get("running")
+    start_dis = "disabled" if running else ""
+    stop_dis = "" if running else "disabled"
+    return (
+        f"<p><span class=\"pill {phase_class}\">{_esc(phase.upper())}</span>"
+        f" <span class=\"note\">Enabled: "
+        f"{'ya' if seofast_snap.get('enabled') else 'tidak (stopped)'}</span></p>"
+        f"<p style=\"margin-top:10px\">Saldo: <span class=\"big\">"
+        f"{seofast_snap['balance_rub'] if seofast_snap['balance_rub'] is not None else '-'} "
+        f"<small>RUB</small></span></p>"
+        f"<p class=\"note\">Username: {_esc(seofast_snap.get('username', '-'))} "
+        f"&middot; Klaim terverifikasi: {seofast_snap['total_verified_claims']} "
+        f"&middot; Total: {seofast_snap['total_verified_rub']} RUB "
+        f"&middot; Gagal: {seofast_snap['total_failed']} "
+        f"&middot; Gagal beruntun: {seofast_snap['consecutive_fails']}</p>"
+        f"<div style=\"margin:12px 0\">{tasks_html}</div>"
+        f"{last_html}"
+        f"<div style=\"display:flex;gap:10px;margin-top:12px\">"
+        f"<form method=\"post\" action=\"/seofast/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"start\">"
+        f"<button class=\"start\" type=\"submit\" {start_dis}>▶ START SEOFAST</button></form>"
+        f"<form method=\"post\" action=\"/seofast/control{token_qs}\">"
+        f"<input type=\"hidden\" name=\"action\" value=\"stop\">"
+        f"<button class=\"stop\" type=\"submit\" {stop_dis}>■ STOP SEOFAST</button></form>"
+        f"</div>"
+        f"<pre style=\"margin-top:12px\">{_esc(chr(10).join(seofast_snap.get('recent_log') or []) or '(log SeoFast kosong)')}</pre>"
+    )
+
+
 @app.route("/status", methods=["GET"])
 def status_page():
     if not _status_authorized():
@@ -5788,6 +7284,7 @@ def status_page():
     snap = engine.snapshot()
     aviso_snap = aviso_engine.snapshot()
     kronaz_snap = kronaz_engine.snapshot()
+    seofast_snap = seofast_engine.snapshot()
     # Token query yang dipakai untuk membuka halaman ini (kalau valid)
     # dipertahankan di action form Start/Stop supaya tombol tetap
     # berfungsi saat STATUS_TOKEN di-set.
@@ -5815,12 +7312,13 @@ def status_page():
         last_claim_html = "<p class=\"note\">Belum ada klaim.</p>"
         last_time = "-"
     extra = snap.get("extra_tasks") or {}
-    # Banner kesehatan (v3.1, diperluas v4.0 + v4.2): MENCOLOK di atas supaya
+    # Banner kesehatan (v3.1, diperluas v4.0 + v4.2 + v4.3): MENCOLOK di atas supaya
     # error langsung ketahuan dari /status — "ADA MASALAH: Wheel
     # BLOCKED — <detail>; Aviso Login BLOCKED — <detail>" atau "Semua
-    # task normal" (hijau). Issues digabung dari KETIGA engine.
+    # task normal" (hijau). Issues digabung dari KEEMPAT engine.
     issues = ((snap.get("issues") or []) + (aviso_snap.get("issues") or [])
-              + (kronaz_snap.get("issues") or []))
+              + (kronaz_snap.get("issues") or [])
+              + (seofast_snap.get("issues") or []))
     if issues:
         labels = {"wheel": "Wheel", "hack": "Hack", "faucet": "Faucet",
                   "checkin": "Check-in", "mining": "Mining",
@@ -5832,7 +7330,12 @@ def status_page():
                   "kronaz-surfing": "Kronaz Surfing",
                   "kronaz-youtube": "Kronaz YouTube",
                   "kronaz-mining": "Kronaz Mining",
-                  "kronaz-mining-claim": "Kronaz Mining Claim"}
+                  "kronaz-mining-claim": "Kronaz Mining Claim",
+                  "seofast-login": "SeoFast Login",
+                  "seofast-surfing": "SeoFast Surfing",
+                  "seofast-mails": "SeoFast Surat",
+                  "seofast-transitions": "SeoFast Transitions",
+                  "seofast-youtube": "SeoFast YouTube"}
         items = "; ".join(
             f"{labels.get(i['task'], i['task'])} "
             f"{_esc(i['outcome'].upper())} — {_esc(i['detail'])}"
@@ -5883,6 +7386,7 @@ def status_page():
         extra_tasks_html=extra_tasks_html,
         aviso_card=_aviso_card_html(aviso_snap, token_qs),
         kronaz_card=_kronaz_card_html(kronaz_snap, token_qs),
+        seofast_card=_seofast_card_html(seofast_snap, token_qs),
         log_html=_esc("\n".join(snap["recent_log"]) or "(log kosong)"),
     )
     return html, 200, {"Content-Type": "text/html; charset=utf-8"}

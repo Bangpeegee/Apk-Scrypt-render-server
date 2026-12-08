@@ -295,9 +295,11 @@ jenis tidak menghentikan jenis lain dan tidak menambah
   jenis; `unsupported` berisi `{letters, jobs, tap}` dengan alasan.
   `status` bisa `"waiting_for_pin"` (butuh kode PIN) atau
   `"waiting"` (mis. menunggu `WARYONO_API_KEY`).
-- Field **`health`** top-level mempertimbangkan **ketiga** engine:
+- Field **`health`** top-level mempertimbangkan **ketiga** engine
+  (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` sekarang `"4.2.0"`.
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.0"`,
+  lihat bagian Engine SeoFast).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Letters/Jobs/Tap, info Mining (blok, share %, estimasi RUB, waktu
@@ -326,6 +328,114 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 - **Mining Collect tidak menambah RUB langsung** — RUB masuk saat
   settlement ronde (00:00/12:00 MSK). Jangan salah baca angka blok
   sebagai RUB.
+
+## Engine SeoFast — bot #4 (Surfing + Surat + Transitions + YouTube) — v4.3.0, 8 Des 2026
+
+Engine keempat di service yang sama (thread latar independen dari
+Satoshion, Aviso, dan Kronaz), untuk **seo-fast.bz** — situs PTC
+Rusia (satu keluarga dengan Aviso/Kronaz, tapi situs + endpoint
+berbeda). Dibangun dari **JS frontend publik** seo-fast.bz
+(`js/login.js`, `js/head.js`, `js/work_jump_youtube.js`, plus
+`js/online.js` untuk fingerprint login) — investigasi endpoint ada
+di `/tmp/seofast-inv/REPORT.md`. **Bukan dari /webapp/**: halaman
+`/webapp/` mengembalikan 403 "hanya dari aplikasi" dan butuh header
+`X-App-Token` yang cara hitungnya tidak ditemukan di strings APK —
+jadi engine ini memakai **jalur desktop**, bukan webapp/APK.
+
+### Cara kerja per jenis tugas
+
+Urutan tiap siklus: **baca daftar kerja → Surfing → Surat →
+Transitions → YouTube → tidur 30–60 detik.** Daftar tugas dibaca
+dari halaman kerja tiap siklus (`/work_surfing` berisi baris
+Surfing DAN Transitions, `/work_mails`, `/work_youtube`).
+Kegagalan satu jenis tidak menghentikan jenis lain dan tidak
+menambah `consecutive_fails` utama (hanya login yang menambahnya).
+
+| Jenis | Aturan |
+|---|---|
+| **Login** | GET `/login` dulu untuk mengambil token `l_entrance` (inline `<script>`: `var l_entrance = $.trim('...')`) — token ini **berubah tiap muat halaman, JANGAN hardcode** — plus `val_entrance` (evercookie `entrance`). Lalu POST `ajax/ajax_login.php` `{sf: l_entrance, logusername, logpassword, entrance_session, capcha_mat, info_monitor, cashe_pl, video_gpu, c_choice: 2, captcha}` (persis `login('1')` di `login.js`). **Sukses kalau respons body persis `'0'`**, lalu verifikasi sesi lewat GET `/` (ada tautan `Выход`). Kalau respons kosong / bukan `'0'` → login gagal (pesan error situs ditampilkan). Situs terbukti menjawab login gagal **~25 detik dengan HTTP 200 body kosong** (tarpit — teramati 8 Des 2026 via curl), jadi timeout POST login di-set **45 detik** (bukan 25). Kalau halaman `/login` menampilkan widget SmartCaptcha (`<div id='captcha-container'>`) → **BLOCKED dengan alasan spesifik** (lihat baris Captcha). |
+| **Saldo** | POST `infoall.php?echo_info_us=ok` → `"uang|rating"` dipisah `\|` (persis `renew_balance_rating` di `head.js`). Satuan **RUB desimal** (format Rusia: `0.03`, `1.000`, `1,5`, `1 234,56` — parser `parse_rub`). |
+| **Surfing** | Baris daftar dikenali dari `start_surfing_go('id')` (+ harga `0.03 руб.` + timer `60 сек.` di baris yang sama) → POST `/site_surfing/ajax/ajax_surfing_all.php` `{sf: viewing_surfing, id}` → `{success, button}` dengan URL advertiser → **GET URL advertiser** (server bisa menolak kredit kalau URL tidak pernah dimuat) → tunggu timer **10–60 detik** (dari baris daftar; default 60 kalau tidak tertulis) → verifikasi via **delta saldo**. **TIDAK ADA endpoint klaim**: `test_pay` di `start_surfing_result` **DICOMMENT-OUT** di frontend — kredit kemungkinan server-side saat visit. Kalau tidak ada kredit setelah timer → **belum terverifikasi, bukan sukses**. |
+| **Surat** | Baris daftar dari `start_mails_go('id')` → POST `/site_mails/ajax/ajax_mails_all.php` `{sf: viewing_mails, id}` → `{success, button}` → tunggu 3 detik → verifikasi via delta saldo. **TIDAK ADA panggilan klaim** (frontend hanya tampil "Спасибо за просмотр") — kredit tampaknya saat baca. Paling sederhana. |
+| **Transitions** | Baris daftar dari `start_transitions('id')` (satu halaman dengan Surfing) → POST `viewing_transitions.php` `{sf: start_transitions, id}` → `{success, button}` → GET URL → tunggu timer → klaim POST `/site_transitions/ajax/ajax_transitions_all.php` `{sf: test_pay, id}` → **`data == '0'` = DIBAYAR (logika terbalik, hati-hati)** → tetap verifikasi via delta saldo. |
+| **YouTube** | Baris daftar dari `func_js['go-jump']('elem', 'id', time, 'hash', 'type')` — **`hash` WAJIB ada** (tanpa hash, klaim tidak bisa dipanggil dan task dilewati, bukan ditebak) → POST `/site_youtube/ajax/ajax_youtube_nobd.php` `{sf: start_youtube_view_y, id, hash, go-jump: true, type_viev}` → `{success, url, hash}` → GET `r.url` → tunggu timer → klaim POST `/statica/ajax/ajax-youtube-external.php` `{hash}` → `result == 'success'` → verifikasi via delta saldo. Hash klaim memakai **hash dari respons start** (bisa berbeda dari hash daftar). Cek "window tertutup" di frontend DICOMMENT-OUT — tidak dipakai. |
+| **Captcha (Yandex SmartCaptcha)** | Situs memakai **Yandex SmartCaptcha** (sitekey `4uJL8Ux12Ai5TFZtPamOIgL4evbtTq93Veqo1wnv` di `/login`) + fingerprint cookie (`Fingerprint2` / FingerprintJS → cookie `fingerprint` / `_buzz_fpc_`). **Waryono HANYA bisa Turnstile/hCaptcha** — SmartCaptcha **TIDAK BISA** di-solve Waryono, dan `WARYONO_API_KEY` **TIDAK dipakai** engine ini. Kalau captcha muncul (di login, daftar, start, atau klaim) → engine **BLOCKED dengan alasan spesifik** ("Yandex SmartCaptcha tidak bisa di-solve Waryono"), loop berhenti, user selesaikan captcha di situs lalu tekan Start lagi. **Jangan ditebak, jangan pura-pura sukses.** |
+| **PIN / 2FA** | **TIDAK ADA alur PIN di SeoFast** (login hanya email+password; tantangan yang ada adalah SmartCaptcha). `POST /seofast/control {"action": "pin"}` dibalas **400** dengan penjelasan itu — bukan pura-pura diproses. |
+| **Verifikasi reward (RUB, desimal)** | Saldo dari `infoall.php` sebelum vs sesudah tiap task. VERIFIED hanya kalau delta saldo ≥ reward (epsilon kecil); reward 0 bukan pemasukan; saldo tidak terbaca → UNVERIFIED. |
+| **Tidak dikenali = tidak ada POST** | Halaman/payload tidak dikenali → task BLOCKED/failed dengan alasan spesifik. Endpoint tidak ditebak. |
+
+### Yang TIDAK didukung (jujur, tampil di JSON + /status)
+
+| Jenis | Alasan |
+|---|---|
+| **Tests** | Start `POST ajax/ajax_tests.php {sf: test_interval, id}` lalu jawab soal (`POST ajax/ajax_task.php {sf: otvettask, ...}`) — harus **baca soal lalu jawab dengan benar**; otomasi butuh pemahaman bacaan (non-deterministik). |
+| **Tasks** | Tiap tugas = kerja manual berbeda di situs advertiser + laporan + screenshot bukti + review manusia oleh advertiser → **tidak ada jalan HTTP deterministik**. |
+| **VK / Telegram / TikTok / Twitter** | Aksinya (subscribe/like/repost) terjadi di jejaring sosial itu sendiri dan server kemungkinan memverifikasi via API sosial/akun terhubung — klaim HTTP saja kemungkinan gagal tanpa aksi nyata. |
+
+### Start / Stop ("mode aman")
+
+- **Default STOPPED.** Env `SEOFAST_ENABLED=0` (default): setelah deploy
+  atau reboot, engine SeoFast tidak jalan sampai ditekan Start.
+  `SEOFAST_ENABLED=1` = auto-start (tidak disarankan kalau belum yakin
+  kredensial benar).
+- **Start:** `POST /seofast/control` JSON `{"action": "start"}` atau
+  tombol **START SEOFAST** di `/status`. Kalau kredensial kosong, dibalas
+  400 dengan pesan jelas (bukan crash).
+- **Stop:** `POST /seofast/control` JSON `{"action": "stop"}` atau tombol
+  **STOP SEOFAST** di `/status`. Task yang sedang jalan diselesaikan
+  dulu sampai titik cek berikutnya; thread keluar sendiri.
+- **Proteksi token:** kalau `STATUS_TOKEN` di-set, `/seofast/control`
+  butuh header `X-Status-Token` atau `?token=` yang sama (salah/tanpa
+  token → 401). Kalau `STATUS_TOKEN` kosong, endpoint terbuka seperti
+  `/` dan `/status` saat ini.
+- **Form POST** (tombol di `/status`) me-redirect kembali ke `/status`
+  (token query dipertahankan kalau halaman dibuka dengan `?token=`).
+- **Satoshion, Aviso, dan Kronaz tidak disentuh:** engine lain jalan
+  terus seperti biasa selama SeoFast di-start/stop.
+
+### Yang tampil di status
+
+- `GET /` JSON tambah field **`"seofast"`**: `{enabled, running, status,
+  configured, username (disamarkan), balance_rub, total_verified_claims,
+  total_verified_rub, verified_last_24h_rub, total_failed,
+  consecutive_fails, backoff_cycle, backoff_until, last_claim,
+  recent_log, health, issues, tasks, blocked_reason, blocked_task,
+  unsupported}`. `tasks` berisi per jenis (`surfing`, `mails`,
+  `transitions`, `youtube`) dengan status + klaim terverifikasi per
+  jenis; `unsupported` berisi `{tests, tasks, social}` dengan alasan.
+  `status` bisa `"blocked"` (Yandex SmartCaptcha).
+- Field **`health`** top-level mempertimbangkan **keempat** engine:
+  `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
+  ATAU SeoFast. `version` sekarang `"4.3.0"`.
+- Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
+  klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
+  Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
+  — **tanpa formulir PIN**) dan banner **ADA MASALAH** ikut
+  menampilkan masalah SeoFast.
+
+### Batas jujur (baca sebelum pakai)
+
+- **Solve captcha + "nonton" palsu + fingerprint = pelanggaran ToS
+  seo-fast.bz.** Akun bisa di-ban dan saldo hilang. Ini risiko yang
+  sama seperti bot HTTP Aviso/Kronaz — server tidak mengubahnya.
+- **Bayaran per task pecahan rubel** (Surfing/Surat/Transitions/
+  YouTube pecahan rubel). Jangan harap cuan besar dari sini.
+- **Endpoint dipetik dari JS frontend publik**, bukan dari dokumentasi
+  resmi seo-fast.bz. Kalau situs mengubah struktur/endpoint, task
+  jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
+  baru yang teramati.
+- **Klaim sungguhan SeoFast belum pernah jalan dari server ini.**
+  Yang terverifikasi: test mock 51 test SeoFast + live run lokal
+  dengan kredensial dummy (login dummy ditolak situs: respons kosong
+  HTTP 200 setelah ~25 detik — membuktikan request login sampai ke
+  situs dengan format yang diterima, tapi BUKAN bukti login berhasil).
+  Klaim pertama dengan kredensial asli adalah bukti yang menentukan
+  — terutama apakah Surfing/YouTube benar-benar dibayar tanpa
+  membuka URL/video (kredit server-side), dan apakah SmartCaptcha
+  muncul saat login dari IP server.
+- **Tidak ada referral SeoFast di engine ini** — investigasi tidak
+  menemukan link referral SeoFast (tidak seperti Aviso/Kronaz), jadi
+  tidak ada kunjungan referral yang dikarang.
 
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
@@ -662,11 +772,14 @@ lanjut klaim dengan jeda kecil.
 | `KRONAZ_EMAIL` | Tidak* | (kosong) | Email login kronaz.com. *Wajib kalau mau pakai engine Kronaz. |
 | `KRONAZ_PASSWORD` | Tidak* | (kosong) | Password login kronaz.com. *Wajib kalau mau pakai engine Kronaz. Tidak pernah ditulis ke log. |
 | `KRONAZ_ENABLED` | Tidak | `0` | `0` = engine Kronaz STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
+| `SEOFAST_USERNAME` | Tidak* | (kosong) | Email login seo-fast.bz. *Wajib kalau mau pakai engine SeoFast. Username disamarkan di log/JSON. |
+| `SEOFAST_PASSWORD` | Tidak* | (kosong) | Password login seo-fast.bz. *Wajib kalau mau pakai engine SeoFast. Tidak pernah ditulis ke log. |
+| `SEOFAST_ENABLED` | Tidak | `0` | `0` = engine SeoFast STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
 > Belum punya `WARYONO_API_KEY`? Ketik `/dailycheckin` di bot [@ski_control_api_Bot](https://t.me/ski_control_api_Bot?start=_tgr_jb1rkpIzZmY1) untuk token gratis.
 
-## Kesehatan server (v4.2.0, 8 Des 2026)
+## Kesehatan server (v4.3.0, 8 Des 2026)
 
 Supaya error langsung ketahuan tanpa membaca log panjang:
 
@@ -674,11 +787,12 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   task yang blocked/failed, `"degraded"` kalau ada) dan **`issues`**:
   list `{task, outcome, detail, time}` untuk setiap extra task yang
   outcome-nya `blocked` atau `failed` (kosong kalau tidak ada).
-  Sejak v4.0, `health`/`issues` mempertimbangkan **ketiga engine**
-  (Satoshion + Aviso + Kronaz, sejak v4.2) dan ada field
-  **`"aviso"`** dan **`"kronaz"`** dengan snapshot masing-masing
-  engine (lihat bagian Engine Aviso / Engine Kronaz). Field lama
-  tidak berubah; `version` sekarang `"4.2.0"`.
+  Sejak v4.0, `health`/`issues` mempertimbangkan **keempat engine**
+  (Satoshion + Aviso + Kronaz + SeoFast, sejak v4.3) dan ada field
+  **`"aviso"`**, **`"kronaz"`**, dan **`"seofast"`** dengan snapshot
+  masing-masing engine (lihat bagian Engine Aviso / Engine Kronaz /
+  Engine SeoFast). Field lama
+  tidak berubah; `version` sekarang `"4.3.0"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau
@@ -698,13 +812,14 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
 - Multi-bot paralel (bot kedua) — sesuai keputusan 8 Des 2026: bot jalan
   bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
   (langkah berat antre satu per satu). **Sisi server selesai di v4.0
-  (engine Aviso) dan v4.2.0 (engine Kronaz, bot #3).** Sisi APK (Aviso
-  sebagai bot #2, v2.1.0) masih dibangun terpisah; bot keempat dan
+  (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
+  SeoFast, bot #4).** Sisi APK (Aviso
+  sebagai bot #2, v2.1.0) masih dibangun terpisah; bot kelima dan
   seterusnya menunggu script dari user.
 
 ## Lisensi / tanggung jawab
 
 Pakai dengan risiko sendiri. Bot ini berinteraksi dengan situs pihak
 ketiga (satoshion.top, api.skipcha.online, api.waryono.my.id,
-aviso.bz, kronaz.com) dan kepatuhan terhadap aturan situs-situs itu
+aviso.bz, kronaz.com, seo-fast.bz) dan kepatuhan terhadap aturan situs-situs itu
 adalah tanggung jawab pemilik akun.

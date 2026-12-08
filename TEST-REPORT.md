@@ -4,6 +4,192 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3 — Engine SeoFast, bot #4 (8 Des 2026, 14:37–14:55 WIB)
+
+SeoFast (seo-fast.bz, PTC Rusia keluarga Aviso/Kronaz) diintegrasikan
+sebagai engine keempat setelah user menyetujui 14:36 WIB ("SeoFast
+gabung jadi bot #4"). Sumber kebenaran: **JS frontend publik**
+seo-fast.bz — `js/login.js` (login), `js/head.js` (saldo, surfing,
+surat, transitions, YouTube jalur b), `js/work_jump_youtube.js`
+(YouTube jalur nobd), `js/online.js` (fingerprint login) — difetch
+read-only 8 Des 2026 14:38–14:44 WIB; bukti mentah di
+`/tmp/seofast-inv/REPORT.md` + `/tmp/seofast-build/` (login.html,
+login.js, head.js). **Jalur DESKTOP, bukan /webapp/** (403 tanpa
+X-App-Token). Temuan login yang memperbaiki REPORT.md: endpoint POST
+login **ADA** — `ajax/ajax_login.php` dengan `sf = l_entrance`
+(token per-halaman dari `/login`, bukan hardcode), sukses = respons
+body persis `'0'`.
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **250/250 PASS** (4,5–5,5 dtk) — naik dari 199 (v4.2); **51 test baru** |
+| Live run lokal (server beneran, kredensial dummy) | **PASS** — server jalan v4.3.0, SeoFast STOPPED default, start/stop + PIN 400, Satoshion + Aviso + Kronaz tidak regresi, PIN/key tidak muncul di log; login dummy ke situs nyata: respons kosong HTTP 200 setelah ~25 detik (tarpit — timeout login di-set 45 detik) |
+| Klaim sungguhan SeoFast | **BELUM** — butuh kredensial asli + deploy v4.3 + tekan Start (tanpa PIN; captcha SmartCaptcha kalau muncul = blocked) |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server` (commit hash di bawah); Railway auto-deploy jalan; engine tetap STOPPED |
+
+### Yang dibangun (file: `server.py`, `test_server.py`, `README.md`)
+
+- `parse_rub(teks)`: uang Rusia → float RUB (`0.03`, `1.000` → 1.0,
+  `1,5`, `1 234,56`; koma = desimal, titik sebelum koma = pemisah
+  ribuan). Jangan pernah cast ke int.
+- `SeoFastClient`: login `POST ajax/ajax_login.php` (l_entrance dari
+  GET `/login` + val_entrance sebagai cookie `entrance`; sukses =
+  respons `'0'` + sesi `Выход` di GET `/`; timeout POST login 45
+  detik karena situs menjawab login gagal ~25 detik body kosong),
+  saldo `POST infoall.php?echo_info_us=ok` → `uang|rating`,
+  parser daftar (`parse_surfing_tasks` / `parse_mails_tasks` /
+  `parse_transitions_tasks` / `parse_youtube_tasks` dari
+  `start_*_go('id')` + `func_js['go-jump'](...)` — hash YouTube
+  WAJIB ada, tanpa hash task dilewati), `fetch_work_lists`
+  (`/work_surfing` = Surfing + Transitions, `/work_mails`,
+  `/work_youtube`; `go_login` = sesi mati → relog), Surfing
+  (`surfing_start` — **tidak ada** klaim, test_pay dicomment-out),
+  Surat (`mails_start` — **tidak ada** klaim), Transitions
+  (`transitions_start` + `transitions_claim`, `'0'` = dibayar),
+  YouTube (`youtube_start` nobd + `youtube_claim` `{hash}` →
+  `result == 'success'`; klaim pakai hash dari respons start),
+  `open_url` (GET URL advertiser/video). Deteksi captcha
+  (`_looks_like_captcha`: captcha/капч/smartcaptcha/yandex) →
+  `"captcha"`, bukan `"err"` biasa. UA desktop Chrome 131.
+- `SeoFastEngine`: siklus baca daftar → Surfing → Surat →
+  Transitions → YouTube → tidur 30–60 detik; hanya login yang
+  menambah `consecutive_fails` (backoff 5→10→20→30 menit); per-jenis
+  `task_counts`; `snapshot()` dengan `tasks` per jenis +
+  `unsupported` (tests/tasks/social); `_health_issues`
+  (tests/tasks/social BUKAN issues). Captcha (Yandex SmartCaptcha)
+  → `_enter_blocked` spesifik + loop berhenti (Waryono tidak bisa
+  solve SmartCaptcha — **TIDAK dipakai** engine ini). **TIDAK ADA
+  alur PIN** (login hanya email+password).
+- `POST /seofast/control {"action": "start"|"stop"}` (action `pin`
+  → **400** "SeoFast tidak punya alur PIN") + `GET /` objek
+  `"seofast"` + kartu ENGINE SEOFAST di `/status` (rincian per jenis
+  + baris TIDAK DIDUKUNG + tombol START/STOP, **tanpa formulir
+  PIN**) + banner ADA MASALAH ikut masalah SeoFast.
+  `SEOFAST_ENABLED` default `0` = STOPPED. `version` `"4.3.0"`.
+  Top-level `health` mempertimbangkan keempat engine. Satu worker
+  gunicorn tetap.
+
+### Test baru (51)
+
+- `TestSeoFastParsers` (9): `parse_rub` (semua format Rusia);
+  ekstraksi `l_entrance`/`val_entrance` (token asli dari halaman
+  login 8 Des 2026); deteksi widget captcha (script global saja
+  BUKAN bukti widget); `is_logged` (`Выход`); parser baris
+  Surfing/Transitions (harga + timer dari `<tr>` yang sama),
+  Surat, YouTube (id/time/hash/type); `go_login` = tidak ada task
+  yang dikarang; `_button_url`.
+- `TestSeoFastClient` (16): login ok (`'0'` + sesi `Выход`, token
+  `l_entrance` dari halaman WAJIB dikirim — ditegaskan di test);
+  login ditolak dengan pesan situs; widget captcha di login →
+  `("captcha", ...)` + pesan SmartCaptcha; `l_entrance` hilang →
+  err; `'0'` tapi sesi tidak terbentuk → err; `ensure_login`
+  pakai sesi hidup (tanpa POST login); saldo `10.50|1234` → 10.50
+  dan saldo kosong → None; Surfing start (sf/id ditegaskan);
+  Surat start (tanpa URL klaim); Transitions claim `'0'` = paid /
+  `'1'` = not_paid; YouTube start+claim (hash respons dipakai
+  klaim, `go-jump: true`, `type_viev` ditegaskan); klaim YouTube
+  gagal; captcha di respons AJAX → `("captcha", ...)`.
+- `TestSeoFastSurfing` (4): view terverifikasi via delta (+0.03
+  RUB, URL advertiser di-GET, **tidak ada** panggilan `test_pay`);
+  tanpa kredit → UNVERIFIED (bukan sukses); daftar kosong;
+  captcha saat start → `("captcha", ...)`.
+- `TestSeoFastMails` (2): surat terverifikasi (+0.02 RUB, tanpa
+  endpoint klaim); tanpa kredit → UNVERIFIED.
+- `TestSeoFastTransitions` (2): 2 task terverifikasi (+0.08 RUB,
+  klaim `test_pay` 2x); klaim `'1'` → FAILED, 0 terverifikasi.
+- `TestSeoFastYouTube` (2): terverifikasi via delta (+0.30 RUB,
+  URL video di-GET + klaim `ajax-youtube-external.php` 1x); klaim
+  `result != success` → FAILED.
+- `TestSeoFastFetchLists` (2): 3 halaman → 1 surfing + 2
+  transitions + 1 surat + 1 YouTube; halaman YouTube logged-out
+  (`go_login`) → `("relog")`.
+- `TestSeoFastEngineControl` (10): default STOPPED; start/stop
+  JSON; start tanpa kredensial → 400; aksi invalid → 400; **PIN →
+  400 "tidak punya alur PIN"**; proteksi token; form POST →
+  redirect; `GET /` berisi `seofast` + version `"4.3.0"` (Satoshion
+  + Aviso + Kronaz tetap ada); `/status` menampilkan kartu ENGINE
+  SEOFAST; health gabungan `degraded` saat SeoFast blocked.
+- `TestSeoFastUnsupported` (2): snapshot `unsupported`
+  (tests/tasks/social) + health ok tanpa issues; `/status`
+  menampilkan TIDAK DIDUKUNG + VK/Telegram/TikTok.
+- `TestSeoFastCaptchaBlocked` (2): SmartCaptcha di login →
+  blocked + loop berhenti (thread keluar); `/status` kartu
+  SeoFast **tanpa** formulir KIRIM PIN.
+- 3 test lama diperbarui (bukan baru): asersi versi `4.2.0` →
+  `4.3.0` di `TestEndpoints`, `TestAvisoEngineControl`,
+  `TestKronazEngineControl` (+ rename
+  `test_health_json_version_4_2` → `test_health_json_version_4_3`).
+
+### Live run lokal (kredensial dummy, tanpa klaim sungguhan)
+
+Server dijalankan di port 18101 (`SATOSHION_EMAIL=dummy@example.com`,
+`SOLVER_API_KEY=dummy`, `AVISO_USERNAME=dummyuser`,
+`AVISO_PASSWORD=dummypass`, `WARYONO_API_KEY=` kosong,
+`KRONAZ_EMAIL=kronaz-dummy@example.com`,
+`KRONAZ_PASSWORD=dummypass`, `KRONAZ_ENABLED=0`,
+`SEOFAST_USERNAME=seofast-dummy@example.com`,
+`SEOFAST_PASSWORD=dummypass`, `SEOFAST_ENABLED=0`):
+
+- `GET /` 200: `version "4.3.0"`, `seofast.status="stopped"`,
+  `running=false`, `enabled=false`, `configured=true`, username
+  tersamar `se*****`, `tasks` berisi mails/surfing/transitions/
+  youtube, `unsupported` berisi social/tasks/tests.
+- `POST /seofast/control {"action":"pin","code":"123456"}` saat
+  tidak menunggu → **400** ("SeoFast tidak punya alur PIN — ...").
+- `POST /seofast/control {"action":"start"}` 200; engine
+  `running=true`, `status="login"`; login dummy ke situs nyata:
+  **respons kosong HTTP 200 setelah ~25 detik** ("login gagal
+  (respons kosong)", `consecutive_fails` 1) — diverifikasi ulang
+  via curl langsung (24,6 detik, HTTP 200, body kosong). Format
+  request login sampai ke situs; ini BUKAN bukti login berhasil
+  (kredensial dummy memang salah), tapi juga bukan bukti format
+  salah — situs menarpit login gagal. Timeout POST login di-set
+  45 detik supaya jawaban lambat tidak terpotong.
+- `POST /seofast/control {"action":"stop"}` 200.
+- `/status` 200: kartu ENGINE SEOFAST tampil (tombol START/STOP,
+  baris TIDAK DIDUKUNG Tests/Tasks/VK-Telegram-TikTok); formulir
+  **KIRIM PIN tidak tampil** di kartu SeoFast.
+
+### Bug yang ditemukan & diperbaiki saat test v4.3
+
+- **Timeout login 25 detik terlalu mepet.** Login dummy ke situs
+  nyata memakan ~25–27 detik lalu respons kosong (tarpit situs).
+  Timeout POST login dinaikkan ke 45 detik (hanya login; endpoint
+  lain tetap 25 detik) supaya jawaban lambat yang valid tidak
+  terpotong tepat sebelum dijawab.
+- **`parse_rub("10.50|1234")` menggabungkan dua angka.** Separator
+  `|` dihapus regex sehingga "10.50" + "1234" jadi 10.501234.
+  Bukan bug produksi (`fetch_balance` memisah `|` dulu), tapi
+  asersi test dihapus — `parse_rub` hanya menerima satu angka.
+- **Edit `_post_ajax` sempat mengenai AvisoClient.** Anchor
+  duplikat: `muse.edit` mengganti kemunculan pertama (Aviso).
+  Diverifikasi lewat `grep "class \|def _post_ajax"` — ternyata
+  edit mendarat di `SeoFastClient` (1712) yang benar, dan Aviso
+  (2286) tidak berubah. Pelajaran v4.2 tetap berlaku: edit
+  method bernama sama harus dicek nomor barisnya.
+
+### Yang belum terbukti (jujur)
+
+- **Klaim sungguhan SeoFast belum pernah jalan.** Yang menentukan:
+  deploy v4.3 + isi `SEOFAST_USERNAME`/`SEOFAST_PASSWORD` di
+  Railway + tekan Start → apakah login berhasil (respons `'0'`),
+  apakah Surfing/Surat/Transitions/YouTube dibayar (delta saldo),
+  dan apakah SmartCaptcha muncul saat login dari IP Railway.
+- **Kredit Surfing server-side belum terbukti.** `test_pay`
+  dicomment-out di frontend — engine hanya bisa verifikasi via
+  delta saldo setelah timer; kalau situs ternyata mensyaratkan
+  visit nyata yang terdeteksi (fingerprint/cookie), klaim bisa
+  gagal diam-diam → dilaporkan UNVERIFIED, bukan sukses.
+- **Tombol YouTube saat login belum teramati langsung.** Parser
+  `go-jump` ditulis dari signature fungsi di
+  `work_jump_youtube.js` + markup baris logged-out (`go_login`);
+  bentuk onclick persis saat login (urutan argumen, kutip) belum
+  terlihat — kalau situs memakai format berbeda, task YouTube
+  dilewati dengan alasan "hash tidak ditemukan" sampai parser
+  disesuaikan.
+- **Saldo `infoall.php` belum terverifikasi live** (format
+  `uang|rating` dari JS; satuan RUB dari label "р." di daftar).
+
 ## v4.2 — Engine Kronaz, bot #3 (8 Des 2026, 13:22–13:55 WIB)
 
 Kronaz (kronaz.com, PTC Rusia keluarga Aviso) diintegrasikan sebagai
