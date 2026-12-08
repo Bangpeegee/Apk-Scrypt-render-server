@@ -20,7 +20,7 @@ jalur gate + finish. Engine SeoFast (bot #4, v4.3.0) TIDAK disentuh.
 |---|---|
 | Unit test (mock penuh, tanpa klaim sungguhan) | **260/260 PASS** (4,1–4,7 dtk) — naik dari 250 (v4.3.0); **10 test baru** (9 di `TestKronazCrane431` + 1 update perilaku gate), 4 asersi versi lama `"4.3.0"` diperbarui ke `"4.3.1"`; SeoFast tidak regresi (semua test SeoFast lolos) |
 | Klaim Crane sungguhan pasca-perbaikan | **BELUM** — butuh deploy v4.3.1 + tekan Start Kronaz dengan kredensial asli; gate 0/1, efek finish, dan perilaku gate setelah 1 tugas Jobs diselesaikan user masih belum terverifikasi live |
-| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `<COMMIT>` ("Server v4.3.1: Perbaikan Kronaz Crane ..."), diverifikasi remote (`server.py` berisi `"4.3.1"` + `finish_error` + `is_activation_error`); Railway auto-deploy jalan; engine tetap STOPPED |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `293ad82f17d5237ca4cd9cd23e6f6cdd019a8158` ("Server v4.3.1: Perbaikan Kronaz Crane ..."), diverifikasi remote (`server.py` berisi `"4.3.1"` + `finish_error` + `is_activation_error`); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
 
