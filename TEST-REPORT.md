@@ -10,7 +10,7 @@ Perintah: `python3 -m unittest test_server -v`
 |---|---|
 | Unit test (mock penuh, tanpa klaim sungguhan) | **310/310 PASS** (~18 dtk) — naik dari 305 (v4.3.6): 6 test infoall dihapus + 11 test baru (+1 test log diganti namanya); 4 test pengunci versi diperbarui `"4.3.6"` → `"4.3.7"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
 | Penyebab | **Jalur infoall.php DITINGGALKAN, bukan diperbaiki ke-3 kalinya** — live menjawab HTML menu walau sudah 2x diperbaiki (v4.3.3 body-form, v4.3.6 empty-body), dan premis definisi `renew_balance_rating` tidak dapat direproduksi (ronde v4.3.7: fetch ulang independen `head.js` 2.653 baris mereproduksi hasil v4.3.4 — hanya 2 call site, tanpa definisi; klaim "TERBUKTI live 17:10 WIB" di TEST-REPORT v4.3.6 tidak dapat direproduksi). Saldo yang tampil di sidebar halaman login ("Основной счёт 78.4416 Рублей", teramati live di browser login 8 Des 2026 17:08 WIB, akun nealzzcr) dibaca langsung dari HTML itu |
-| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `TBD` (diisi setelah push; lihat entri sync record); Railway auto-deploy jalan; engine tetap STOPPED |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `6c8ad8f8c16f439ec18149bd6c1b73c341d64c41` ("Server v4.3.7: saldo SeoFast dari parse HTML homepage login, infoall.php DITINGGALKAN (S1 masih BLOKIR sampai saldo live terbaca)"), diverifikasi remote (remote head `6c8ad8f8`, `server.py` berisi `parse_homepage_balance`, `README.md` + `TEST-REPORT.md` berisi v4.3.7); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### Yang diubah (`server.py`)
 
