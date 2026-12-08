@@ -15,7 +15,7 @@ SeoFast server — engine server tidak punya `visit_referral`.
 |---|---|
 | Unit test (mock penuh, tanpa klaim sungguhan) | **280/280 PASS** (~19 dtk) — naik dari 276 (v4.3.1) setelah **4 test baru** SeoFast; 4 test pengunci versi diperbarui `"4.3.1"` → `"4.3.2"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
 | Login/klaim SeoFast sungguhan | **BELUM** — kunjungan pra-login hanya terverifikasi mock; atribusi server tidak bisa diverifikasi dari client |
-| Push / deploy | MENUNGGU — diisi setelah push (commit SHA + verifikasi remote) |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `cef70d3aec30427b0909a9a5c5a89c5acbad56fc` ("Server v4.3.2: kunjungan pra-login SeoFast ..."), diverifikasi remote (`server.py` berisi `"4.3.2"` + `SEOFAST_REFERRAL_URL`); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
 
