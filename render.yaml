@@ -1,0 +1,24 @@
+# Render Blueprint — Satoshion Auto-Claim Server (free tier, tanpa kartu kredit)
+# Cara pakai: repo GitHub "Bangpeegee/Apk-Scrypt-render-server" -> Render Dashboard -> New ->
+# Blueprint -> pilih repo ini. Render membaca file ini dan membuat service.
+# Secrets (sync: false) HARUS diisi manual di dashboard Render setelah deploy.
+
+services:
+  - type: web
+    name: satoshion-autoclaim
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # 1 worker saja: background thread klaim harus jalan SATU kali.
+    # Jangan naikkan workers — klaim ganda = token solver kebakar 2x.
+    startCommand: gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
+    healthCheckPath: /
+    envVars:
+      - key: SATOSHION_EMAIL
+        sync: false
+      - key: SOLVER_API_KEY
+        sync: false
+      - key: SOLVER
+        value: skipcha
+      - key: POLL_INTERVAL
+        value: "2"

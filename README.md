@@ -1,0 +1,195 @@
+# Satoshion Auto-Claim — Server (Render Gratis)
+
+Bot auto-claim faucet **satoshion.top** yang jalan di server Render gratis —
+HP 0% beban, bot jalan terus tanpa perlu HP nyala.
+
+Ini adalah versi server dari logika yang sama dengan APK Satoshion
+Auto-Claim v2.0.5 (porting dari script Termux `satoshion_36_u933.py`):
+login → klaim Unlimited faucet → solve captcha Adslab → **verifikasi
+reward lewat delta saldo** (bukan sekadar status "done" server).
+
+## Yang dilakukan bot ini
+
+- Loop klaim Unlimited faucet otomatis, 24 jam (selama service hidup).
+- Verifikasi setiap klaim lewat saldo `/balance` sebelum vs sesudah:
+  - Saldo terbukti naik sebesar reward → **VERIFIED** (dihitung).
+  - Reward 0 → **ZERO_REWARD** (bukan pemasukan, tidak dihitung).
+  - Saldo tidak bertambah / tidak terbaca → **UNVERIFIED** (bukan sukses).
+- Kunjungi link referral `https://satoshion.top/?ref=3179` sebelum setiap
+  login (atribusi server tidak bisa diverifikasi dari client — aplikasi
+  hanya memastikan link dikunjungi).
+- Backoff setelah 5 gagal beruntun (jeda 5 → 10 → 20 → 30 menit, lalu coba
+  lagi otomatis). **Tidak pernah berhenti total karena gagal.**
+- Dashboard status di `GET /status` + health JSON di `GET /`.
+
+## Yang TIDAK dilakukan bot ini
+
+- **Tidak ada auto-withdraw.** Withdraw tetap manual lewat situs/APK.
+- **Tidak ada kendali Telegram.** Pemantauan hanya lewat endpoint `/` dan
+  `/status`; menghentikan bot = Suspend service di dashboard Render.
+- Hanya Unlimited faucet. Wheel / Hack / Faucet Biasa belum ikut
+  (lihat "Langkah berikutnya").
+
+## Jujur soal free tier Render (baca dulu!)
+
+1. **Service gratis tidur setelah 15 menit tanpa traffic masuk** — dan
+   thread klaim ikut tidur bersamanya. Workaround: keep-alive gratis
+   (UptimeRobot / cron-job.org) yang ping `https://<service>.onrender.com/`
+   tiap 5 menit (langkah 6 di bawah). Ini **bukan jaminan 100% nonstop**:
+   kalau Render mengubah aturan / service restart, engine re-login dan
+   lanjut dari awal.
+2. **Filesystem ephemeral**: file `history.json` (riwayat klaim) bisa hilang
+   saat service restart. Saldo & klaim yang sudah masuk ke akun Satoshion
+   tidak hilang — yang hilang hanya riwayat lokal di server.
+3. **750 jam/bulan** untuk satu service gratis — cukup untuk 1 service
+   jalan sebulan penuh (~730 jam).
+4. **Background worker tidak gratis** di Render — karena itu bot ini jalan
+   sebagai thread di dalam web service, bukan worker terpisah.
+
+## Peringatan (dari FAQ resmi Satoshion)
+
+> "Duplicate accounts, bots and self-referrals lose their balance and
+> can be closed."
+
+Bot otomatis + self-referral bisa menyebabkan akun ditutup dan saldo
+hilang. Keputusan memakai bot ini ada di kamu — dan jangan pernah memakai
+bot ini di akun yang saldonya tidak rela hilang.
+
+## Yang kamu butuhkan sebelum deploy
+
+- Akun **GitHub** (gratis).
+- Akun **Render** (gratis, **tanpa kartu kredit**).
+- Akun **UptimeRobot** (gratis) ATAU **cron-job.org** (gratis) untuk keep-alive.
+- Email Satoshion (email FaucetPay) + API key solver (Waryono atau
+  Skipcha). **Key dimasukkan di dashboard Render, TIDAK PERNAH di repo,
+  TIDAK PERNAH di chat.**
+
+## Deploy langkah demi langkah
+
+### Langkah 1 — Repo GitHub (sudah dibuat)
+
+Repo target: **`Bangpeegee/Apk-Scrypt-render-server`**
+(`https://github.com/Bangpeegee/Apk-Scrypt-render-server`) — repo ini
+sudah dibuat di github.com dan masih kosong. Kode di folder ini akan
+di-push ke repo itu (oleh Kit/parent setelah paket selesai).
+
+### Langkah 2 — Buat akun Render (gratis, tanpa kartu)
+
+1. Buka https://dashboard.render.com/register — daftar pakai email atau
+   GitHub. **Tidak perlu kartu kredit** untuk free tier.
+2. Setelah masuk, hubungkan akun GitHub kamu kalau belum (Settings →
+   GitHub → Connect).
+
+### Langkah 3 — Deploy dari Blueprint
+
+1. Di dashboard Render, klik **New → Blueprint**.
+2. Pilih repo **`Bangpeegee/Apk-Scrypt-render-server`**.
+3. Render membaca `render.yaml` dan membuat satu web service bernama
+   `satoshion-autoclaim` (plan **free**). Klik **Apply**.
+4. Tunggu build selesai (sekitar 2–5 menit). Service akan jalan dengan
+   status `live` di URL seperti
+   `https://satoshion-autoclaim.onrender.com`.
+
+> Catatan: `render.yaml` memakai **1 worker saja** (`--workers 1`).
+> Jangan naikkan workers — klaim ganda = token solver kebakar 2x.
+
+### Langkah 4 — Isi Environment Variables (WAJIB)
+
+Tanpa ini engine berstatus `idle` dan tidak klaim apa-apa. Di dashboard
+Render, buka service → **Environment** → isi:
+
+| Key | Isi | Contoh |
+|---|---|---|
+| `SATOSHION_EMAIL` | Email FaucetPay Satoshion kamu | `<email-satoshion-kamu>` |
+| `SOLVER_API_KEY` | API key solver kamu | `<api-key-solver-kamu>` |
+| `SOLVER` | `skipcha` (disarankan) atau `waryono` | `skipcha` |
+| `POLL_INTERVAL` | Interval polling solver (detik) | `2` |
+
+> **JANGAN** tulis key asli di file, di repo, atau di chat. Hanya di
+> kolom Environment Variables Render. Setelah disimpan, Render
+> me-restart service otomatis dan engine mulai jalan.
+
+**Pilih solver:**
+- **Skipcha (default, disarankan):** Turnstile 0,50 token, adslab_hosted
+  0,2 token. Jalur ini yang terbukti jalan di APK (Turnstile +
+  adslab_hosted, return URL).
+- **Waryono:** Turnstile 2,3 token, Adslab 0,5 token. **Adslab Waryono
+  hampir pasti gagal** (`ERROR_CAPTCHA_UNSOLVABLE`) karena sitekey yang
+  diminta adalah api key privat publisher Satoshion — bukan UUID. Turnstile
+  Waryono jalan, Adslab-nya tidak. Pakai Waryono hanya kalau kamu sadar
+  klaim akan gagal di langkah Adslab.
+
+### Langkah 5 — Cek bot jalan
+
+- Buka `https://satoshion-autoclaim.onrender.com/` — harus menampilkan
+  JSON status (`"status": "running"`, saldo, klaim terverifikasi).
+- Buka `https://satoshion-autoclaim.onrender.com/status` — dashboard
+  HTML: saldo, statistik, klaim terakhir, log terakhir.
+- Kalau status `idle`, berarti env var belum diisi (lihat Langkah 4).
+
+### Langkah 6 — Keep-alive (WAJIB untuk free tier)
+
+Tanpa ini service tidur setelah 15 menit idle dan bot berhenti.
+
+**Pilihan A — UptimeRobot (gratis):**
+1. Daftar di https://uptimerobot.com (gratis).
+2. Add New Monitor → Monitor Type: **HTTP(s)**.
+3. URL: `https://satoshion-autoclaim.onrender.com/` (ganti dengan URL
+   service kamu).
+4. Monitoring Interval: **5 minutes**. Simpan.
+
+**Pilihan B — cron-job.org (gratis):**
+1. Daftar di https://cron-job.org.
+2. Create cronjob → URL: `https://satoshion-autoclaim.onrender.com/`,
+   interval **every 5 minutes**. Simpan.
+
+Ping tiap 5 menit membuat service tidak pernah idle 15 menit, jadi
+thread klaim tetap hidup.
+
+## Memantau & menghentikan
+
+- **Pantau:** buka `/status` kapan saja (refresh otomatis 30 detik).
+- **Berhenti sementara:** dashboard Render → service → **Suspend**.
+- **Jalan lagi:** **Resume**. Engine re-login otomatis dari awal.
+- **Ganti solver / key:** ubah Environment Variables → Render restart
+  otomatis.
+
+## File di repo ini
+
+| File | Isi |
+|---|---|
+| `server.py` | Semua logika: solver (Skipcha/Waryono), client Satoshion, engine loop, endpoint Flask. |
+| `requirements.txt` | Flask 3.1.0, requests 2.32.3, gunicorn 23.0.0 (versi pin). |
+| `render.yaml` | Blueprint Render: 1 web service plan free, health check `/`. |
+| `test_server.py` | Test unit + siklus klaim mock (28 test). Jalankan: `python3 -m unittest test_server -v`. |
+| `TEST-REPORT.md` | Hasil test lokal + yang masih BLOCKED. |
+| `history.json` | Dibuat otomatis saat bot jalan (riwayat klaim, best-effort). Jangan commit file ini. |
+
+## Env var lengkap
+
+| Key | Wajib | Default | Keterangan |
+|---|---|---|---|
+| `SATOSHION_EMAIL` | Ya | — | Email login Satoshion. |
+| `SOLVER_API_KEY` | Ya | — | API key solver (Skipcha/Waryono). |
+| `SOLVER` | Tidak | `skipcha` | `skipcha` atau `waryono`. |
+| `POLL_INTERVAL` | Tidak | `2` | Detik antar polling solver. |
+| `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
+| `PORT` | Tidak | `10000` | Diisi otomatis oleh Render. |
+
+## Langkah berikutnya (belum di v1 server)
+
+- Wheel (spin ×1 kalau poin ≥ 1), Hack Blockchain (tiap 3 jam),
+  Faucet Biasa — seperti di APK v2.0.4, masing-masing dengan verifikasi
+  delta saldo.
+- Daily Check-in + Bitcoin Mining — masih butuh screenshot halaman dari
+  user (sama seperti APK).
+- Multi-bot paralel (bot kedua) — sesuai keputusan 8 Des 2026: bot jalan
+  bersamaan, toggle ON/OFF per bot, UI rapi, kerja HP/server ringan
+  (langkah berat antre satu per satu).
+
+## Lisensi / tanggung jawab
+
+Pakai dengan risiko sendiri. Bot ini berinteraksi dengan situs pihak
+ketiga (satoshion.top, api.skipcha.online, api.waryono.my.id) dan
+kepatuhan terhadap aturan situs-situs itu adalah tanggung jawab pemilik
+akun.
