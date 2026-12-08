@@ -270,6 +270,18 @@ SOLVER_LOCK = threading.Lock()
 # 0.06999999999999984, bukan persis 0.07 (pelajaran dari bug APK v2.0.0).
 EPSILON = 1e-9
 
+# Baca-ulang saldo verifikasi (v4.3.1 — perbaikan baca basi).
+# Bukti bug (Aviso, 8 Des 2026): klaim Surf +0,031 RUB MASUK di situs
+# (saldo 2,09 -> 2,13) tapi bacaan pertama server tetap 2,09 — saldo
+# yang disajikan situs bisa basi sesaat setelah klaim (cache sisi
+# server / update asinkron). Satu bacaan saja membuat klaim yang
+# berhasil tercatat UNVERIFIED. Karena itu saldo sesudah klaim dibaca
+# ulang dari GET baru (maks BALANCE_VERIFY_REREADS kali, jeda
+# BALANCE_VERIFY_DELAY_S detik) sampai delta >= reward; kalau semua
+# bacaan tetap tanpa delta -> UNVERIFIED (bukan VERIFIED palsu).
+BALANCE_VERIFY_REREADS = 2
+BALANCE_VERIFY_DELAY_S = 2.0
+
 HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history.json")
 MAX_HISTORY = 500
 MAX_LOG_LINES = 100
@@ -3434,6 +3446,48 @@ def verify_task_reward(reported, balance_before, balance_after):
     return (0.0, "UNVERIFIED")
 
 
+def _balance_delta_sufficient(balance_after, balance_before, reported):
+    """Apakah delta saldo sudah cukup untuk memverifikasi reward?
+    reported <= 0 -> delta tidak dibutuhkan (ZERO_REWARD).
+    Saldo tidak terbaca -> tidak cukup (layak dibaca ulang)."""
+    if balance_after is None or balance_before is None:
+        return False
+    if reported is not None and reported <= 0:
+        return True
+    delta = balance_after - balance_before
+    if reported is not None:
+        return delta >= reported - EPSILON
+    return delta > EPSILON
+
+
+def reread_balance_after(read_fn, balance_before, reported,
+                         sleep_fn=None):
+    """Baca saldo sesudah klaim, dengan baca-ulang kalau bacaan pertama
+    belum menunjukkan delta reward (saldo basi — lihat konstanta
+    BALANCE_VERIFY_* di atas).
+
+    read_fn HARUS melakukan request HTTP baru tiap dipanggil (bukan
+    nilai cache). Kalau balance_before None, tidak ada yang bisa
+    dibandingkan — kembalikan bacaan pertama apa adanya.
+    sleep_fn(detik) -> False = berhenti (stop diminta).
+    -> (balance_after, jumlah_baca_ulang). Kalau semua bacaan tetap
+    tanpa delta, kembalikan bacaan terakhir (pemanggil tetap
+    UNVERIFIED — tidak ada VERIFIED palsu)."""
+    balance_after = read_fn()
+    if balance_before is None:
+        return balance_after, 0
+    rereads = 0
+    while rereads < BALANCE_VERIFY_REREADS:
+        if _balance_delta_sufficient(balance_after, balance_before,
+                                     reported):
+            break
+        if sleep_fn is not None and not sleep_fn(BALANCE_VERIFY_DELAY_S):
+            break
+        rereads += 1
+        balance_after = read_fn()
+    return balance_after, rereads
+
+
 def backoff_delay_min(cycle):
     """Jeda backoff (menit) untuk siklus ke-`cycle`: 5 -> 10 -> 20 -> 30."""
     return BACKOFF_DELAYS_MIN[min(cycle, len(BACKOFF_DELAYS_MIN) - 1)]
@@ -3496,6 +3550,18 @@ class Engine:
         with self.lock:
             if value is not None:
                 self.balance = value
+
+    def _verify_balance_after(self, balance_before, reported):
+        """Saldo sesudah klaim + baca-ulang kalau bacaan pertama basi
+        (lihat reread_balance_after). -> balance_after (atau None)."""
+        balance_after, rereads = reread_balance_after(
+            self.client.fetch_balance, balance_before, reported,
+            self._sleep_interruptible)
+        self._set_balance(balance_after)
+        if rereads:
+            self.emit(f"Saldo sesudah klaim dibaca ulang {rereads}x "
+                      "(bacaan pertama belum menunjukkan delta).")
+        return balance_after
 
     # -- history (file JSON, best-effort — boleh hilang saat restart) -----
 
@@ -3633,8 +3699,8 @@ class Engine:
             polls += 1
             status, value = self.client.check_adslab_status(sub)
             if status == "done":
-                balance_after = self.client.fetch_balance()
-                self._set_balance(balance_after)
+                balance_after = self._verify_balance_after(
+                    balance_before, value)
                 raw = f"done reward={format_sats(value)}"
                 verification = verify_reward(value, balance_before,
                                              balance_after, raw)
@@ -3733,8 +3799,7 @@ class Engine:
             return ("blocked", f"Form Wheel tidak dikenali: {value[:120]}")
         if kind == "failed":
             return ("failed", value)
-        balance_after = self.client.fetch_balance()
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before, value)
         reported, verification = verify_task_reward(
             value, balance_before, balance_after)
         record = self._finish_task(
@@ -3780,8 +3845,7 @@ class Engine:
             return ("blocked", f"Form Hack tidak dikenali: {value[:120]}")
         if kind == "failed":
             return ("failed", value)
-        balance_after = self.client.fetch_balance()
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before, value)
         reported, verification = verify_task_reward(
             value, balance_before, balance_after)
         record = self._finish_task(
@@ -3830,8 +3894,9 @@ class Engine:
             return ("blocked", "Form klaim Faucet tidak dikenali.")
         if kind == "failed":
             return ("failed", value)
-        balance_after = self.client.fetch_balance()
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(
+            balance_before,
+            value if value is not None else info.get("reward_sats"))
         # Reward yang dilaporkan respons; kalau tidak ada, pakai reward
         # yang tertera di halaman (0.2628 sats).
         reported, verification = verify_task_reward(
@@ -3881,8 +3946,7 @@ class Engine:
             return ("blocked", f"Form Check-in tidak dikenali: {value[:120]}")
         if kind2 == "failed":
             return ("failed", value)
-        balance_after = self.client.fetch_balance()
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before, value)
         reported, verification = verify_task_reward(
             value, balance_before, balance_after)
         record = self._finish_task(
@@ -3929,8 +3993,7 @@ class Engine:
             return ("blocked", f"Mekanisme Collect tidak dikenali: {value[:120]}")
         if kind == "failed":
             return ("failed", value)
-        balance_after = self.client.fetch_balance()
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before, value)
         reported, verification = verify_task_reward(
             value, balance_before, balance_after)
         record = self._finish_task(
@@ -4220,6 +4283,19 @@ class AvisoEngine:
             if value is not None:
                 self.balance = value
 
+    def _verify_balance_after(self, balance_before, reported):
+        """Saldo sesudah klaim + baca-ulang kalau bacaan pertama basi
+        (lihat reread_balance_after). GET / baru tiap bacaan.
+        -> balance_after (atau None)."""
+        balance_after, rereads = reread_balance_after(
+            self.client.fetch_balance, balance_before, reported,
+            self._sleep_interruptible)
+        self._set_balance(balance_after)
+        if rereads:
+            self.emit(f"Saldo sesudah klaim dibaca ulang {rereads}x "
+                      "(bacaan pertama belum menunjukkan delta).")
+        return balance_after
+
     def _set_last_task(self, task, outcome, detail):
         with self.lock:
             self.last_tasks[task] = {
@@ -4418,8 +4494,8 @@ class AvisoEngine:
                 break
             if outcome == "ok":
                 reported = AvisoClient.parse_reward(msg)
-                balance_after = self.client.fetch_balance()
-                self._set_balance(balance_after)
+                balance_after = self._verify_balance_after(
+                    balance_before, reported)
                 rep, ver = verify_task_reward(reported, balance_before,
                                               balance_after)
                 self._record_task("surf", rep, balance_before,
@@ -4466,8 +4542,8 @@ class AvisoEngine:
                 continue
             if outcome == "ok":
                 reported = AvisoClient.parse_reward(msg)
-                balance_after = self.client.fetch_balance()
-                self._set_balance(balance_after)
+                balance_after = self._verify_balance_after(
+                    balance_before, reported)
                 rep, ver = verify_task_reward(reported, balance_before,
                                               balance_after)
                 self._record_task("youtube", rep, balance_before,
@@ -5072,6 +5148,19 @@ class KronazEngine:
         base = wait if wait and wait > 0 else 20.0
         return base + random.randint(KRONAZ_CD_MIN_S, KRONAZ_CD_MAX_S)
 
+    def _verify_balance_after(self, balance_before, reported):
+        """Saldo sesudah klaim + baca-ulang kalau bacaan pertama basi
+        (lihat reread_balance_after). GET /api/me baru tiap bacaan.
+        -> balance_after (atau None)."""
+        balance_after, rereads = reread_balance_after(
+            lambda: KronazClient.balance_rub(self.client.me()),
+            balance_before, reported, self._sleep_interruptible)
+        self._set_balance(balance_after)
+        if rereads:
+            self.emit(f"Saldo sesudah klaim dibaca ulang {rereads}x "
+                      "(bacaan pertama belum menunjukkan delta).")
+        return balance_after
+
     def run_crane_once(self):
         """Satu ronde Crane (alur FRONTEND — crane-ui.mjs +
         crane-captcha-ui.mjs, bukan script v2 mentah): state -> gate
@@ -5277,8 +5366,8 @@ class KronazEngine:
         # dihitung sukses — sukses HANYA kalau finish OK + state cocok
         # + delta saldo terverifikasi.
         st = KronazClient.claimed_state(self.client.crane_state(), cid)
-        balance_after = KronazClient.balance_rub(self.client.me())
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before,
+                                                   reported)
         done = bool(st and (st["reward_rub"] or 0) > 0)
         rep = st["reward_rub"] if st else reported
         ver_reported, ver = verify_task_reward(rep, balance_before,
@@ -5379,8 +5468,8 @@ class KronazEngine:
         if reward_raw is not None:
             parsed = parse_decimal_lenient(reward_raw)
             reported = (parsed / 100.0) if parsed is not None else None
-        balance_after = KronazClient.balance_rub(self.client.me())
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before,
+                                                   reported)
         ver_reported, ver = verify_task_reward(reported, balance_before,
                                                balance_after)
         if ver == "VERIFIED":
@@ -5482,8 +5571,7 @@ class KronazEngine:
             if not self._sleep_with_keepalive(left):
                 self.client.youtube_cancel(start.get("id") or campaign_id)
                 return (False, "stop")
-        balance_after = KronazClient.balance_rub(self.client.me())
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before, None)
         ver_reported, ver = verify_task_reward(None, balance_before,
                                                balance_after)
         if ver == "VERIFIED":
@@ -5615,8 +5703,8 @@ class KronazEngine:
                                 f"Mining Claim: {err}.",
                                 self._task_stats("mining_claim"))
             return ("error", err)
-        balance_after = KronazClient.balance_rub(self.client.me())
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before,
+                                                   expected_rub)
         if balance_before is None or balance_after is None:
             self._set_last_task(
                 "mining_claim", "failed",
@@ -6361,13 +6449,26 @@ class SeoFastEngine:
         self.emit(f"Login SeoFast gagal: {payload}")
         return ("err", payload)
 
+    def _verify_balance_after(self, balance_before, reported):
+        """Saldo sesudah task + baca-ulang kalau bacaan pertama basi
+        (lihat reread_balance_after). POST infoall.php baru tiap
+        bacaan. -> balance_after (atau None)."""
+        balance_after, rereads = reread_balance_after(
+            self.client.fetch_balance, balance_before, reported,
+            self._sleep_interruptible)
+        self._set_balance(balance_after)
+        if rereads:
+            self.emit(f"Saldo sesudah klaim dibaca ulang {rereads}x "
+                      "(bacaan pertama belum menunjukkan delta).")
+        return balance_after
+
     def _verify_and_record(self, task, label, reported, balance_before):
         """Verifikasi delta saldo sesudah task + catat record.
         -> ("verified", detail) | ("unverified", detail). reported
         boleh None (tidak ada angka laporan — delta sendiri jadi
         angka, seperti verify_task_reward)."""
-        balance_after = self.client.fetch_balance()
-        self._set_balance(balance_after)
+        balance_after = self._verify_balance_after(balance_before,
+                                                   reported)
         ver_reported, ver = verify_task_reward(
             reported, balance_before, balance_after)
         if ver == "VERIFIED":

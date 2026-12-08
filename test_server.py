@@ -43,6 +43,7 @@ from server import (  # noqa: E402
     mask_email,
     parse_decimal_lenient,
     parse_rub,
+    reread_balance_after,
     resolve_url,
     strip_tags,
     verify_reward,
@@ -679,6 +680,94 @@ class TestVerifyTaskReward(unittest.TestCase):
                          (0.0, "UNVERIFIED"))
 
 
+class TestBalanceReread(unittest.TestCase):
+    """v4.3.1 — baca-ulang saldo verifikasi: bacaan pertama sesudah
+    klaim bisa basi (kasus bukti Aviso 8 Des 2026: klaim +0,031 RUB
+    masuk tapi bacaan pertama tetap 2,09), jadi engine membaca ulang
+    dari GET baru sebelum menyimpulkan UNVERIFIED."""
+
+    def test_stale_first_read_then_fresh_verified(self):
+        reads = iter([2.09, 2.13])
+        after, rereads = reread_balance_after(
+            lambda: next(reads), 2.09, 0.031, lambda s: True)
+        self.assertEqual(after, 2.13)
+        self.assertEqual(rereads, 1)
+        self.assertEqual(
+            verify_task_reward(0.031, 2.09, after)[1], "VERIFIED")
+
+    def test_all_reads_stale_stays_unverified(self):
+        reads = iter([2.09, 2.09, 2.09])
+        after, rereads = reread_balance_after(
+            lambda: next(reads), 2.09, 0.031, lambda s: True)
+        self.assertEqual(after, 2.09)
+        self.assertEqual(rereads, 2)  # 1 bacaan awal + 2 baca-ulang
+        self.assertEqual(
+            verify_task_reward(0.031, 2.09, after)[1], "UNVERIFIED")
+
+    def test_fresh_first_read_no_reread(self):
+        calls = {"n": 0}
+
+        def read():
+            calls["n"] += 1
+            return 4.5396
+        after, rereads = reread_balance_after(
+            read, 2.2396, 2.3, lambda s: True)
+        self.assertEqual(after, 4.5396)
+        self.assertEqual(rereads, 0)
+        self.assertEqual(calls["n"], 1)
+
+    def test_reported_none_rereads_until_delta(self):
+        reads = iter([10.50, 10.53])
+        after, rereads = reread_balance_after(
+            lambda: next(reads), 10.50, None, lambda s: True)
+        self.assertEqual(after, 10.53)
+        self.assertEqual(rereads, 1)
+        self.assertEqual(
+            verify_task_reward(None, 10.50, after)[1], "VERIFIED")
+
+    def test_failed_first_read_then_fresh(self):
+        reads = iter([None, 2.13])
+        after, rereads = reread_balance_after(
+            lambda: next(reads), 2.09, 0.031, lambda s: True)
+        self.assertEqual(after, 2.13)
+        self.assertEqual(rereads, 1)
+
+    def test_stop_requested_halts_reread(self):
+        calls = {"n": 0}
+
+        def read():
+            calls["n"] += 1
+            return 2.09
+        after, rereads = reread_balance_after(
+            read, 2.09, 0.031, lambda s: False)
+        self.assertEqual(after, 2.09)
+        self.assertEqual(rereads, 0)
+        self.assertEqual(calls["n"], 1)
+
+    def test_no_before_balance_no_reread(self):
+        calls = {"n": 0}
+
+        def read():
+            calls["n"] += 1
+            return 2.09
+        after, rereads = reread_balance_after(
+            read, None, 0.031, lambda s: True)
+        self.assertEqual(after, 2.09)
+        self.assertEqual(rereads, 0)
+        self.assertEqual(calls["n"], 1)
+
+    def test_zero_reported_needs_no_delta(self):
+        calls = {"n": 0}
+
+        def read():
+            calls["n"] += 1
+            return 2.2396
+        after, rereads = reread_balance_after(
+            read, 2.2396, 0.0, lambda s: True)
+        self.assertEqual(rereads, 0)
+        self.assertEqual(calls["n"], 1)
+
+
 # ---------------------------------------------------------------------------
 # Task lain (mock Satoshion + mock Skipcha)
 # ---------------------------------------------------------------------------
@@ -805,6 +894,52 @@ class TestWheel(_HistoryTmpTestCase):
         self.assertAlmostEqual(record["reported_reward"], 2.3)
         self.assertEqual(engine.total_verified_claims, 1)
         self.assertAlmostEqual(engine.total_verified_sats, 2.3)
+
+    def test_spin_stale_first_balance_reread_verified(self):
+        # v4.3.1: bacaan saldo pertama sesudah spin basi (tetap
+        # 2.2396) — engine membaca ulang dari GET baru, bacaan segar
+        # 4.5396 menunjukkan delta -> VERIFIED.
+        balances = iter([2.2396, 2.2396, 4.5396])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                if method == "GET":
+                    return FakeResponse(WHEEL_PAGE_POINTS)
+                return FakeResponse("Congratulations! You won 2.30 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_wheel_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "VERIFIED")
+        self.assertAlmostEqual(record["reported_reward"], 2.3)
+        self.assertEqual(engine.total_verified_claims, 1)
+        balance_calls = [c for c in session.calls
+                         if c[1] == "https://satoshion.top/balance"]
+        self.assertEqual(len(balance_calls), 3)  # sebelum + 2x sesudah
+
+    def test_spin_all_balance_reads_stale_stays_unverified(self):
+        # v4.3.1: semua bacaan tetap tanpa delta -> UNVERIFIED, bukan
+        # VERIFIED palsu (1 sebelum + 1 sesudah + 2 baca-ulang).
+        balances = iter([2.2396, 2.2396, 2.2396, 2.2396])
+
+        def handler(method, url, **kwargs):
+            if url == "https://satoshion.top/wheel":
+                if method == "GET":
+                    return FakeResponse(WHEEL_PAGE_POINTS)
+                return FakeResponse("Congratulations! You won 2.30 sats")
+            if url == "https://satoshion.top/balance":
+                return FakeResponse(json.dumps({"balance": next(balances)}))
+            return FakeResponse("not found", 404)
+        engine, session = _engine_with_client(handler)
+        outcome, record = engine.run_wheel_once()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(record["verification"], "UNVERIFIED")
+        self.assertEqual(engine.total_verified_claims, 0)
+        balance_calls = [c for c in session.calls
+                         if c[1] == "https://satoshion.top/balance"]
+        self.assertEqual(len(balance_calls), 4)
 
     def test_try_again_is_zero_reward_not_income(self):
         balances = iter([2.2396, 2.2396])
@@ -1252,7 +1387,10 @@ class TestMining(_HistoryTmpTestCase):
     def test_zero_delta_is_unverified_not_income(self):
         # Respons collect tanpa angka + saldo tidak naik -> UNVERIFIED,
         # bukan pemasukan (aturan verifikasi delta yang sama).
-        balances = iter([14.6916, 14.6916])
+        # 4 bacaan: sebelum + sesudah + 2x baca-ulang (v4.3.1) — semua
+        # tetap tanpa delta, jadi tetap UNVERIFIED (bukan VERIFIED
+        # palsu).
+        balances = iter([14.6916, 14.6916, 14.6916, 14.6916])
 
         def handler(method, url, **kwargs):
             if url == "https://satoshion.top/mining":
@@ -1660,6 +1798,71 @@ class TestAvisoSurf(_HistoryTmpTestCase):
         self.assertEqual(n, 2)  # kedua task (timer 5 dan 0) diklaim
         self.assertEqual(engine.total_verified_claims, 2)
         self.assertAlmostEqual(engine.total_verified_rub, 0.10)
+
+    def test_surf_stale_first_balance_reread_verified(self):
+        # v4.3.1 — KASUS BUKTI live 8 Des 2026 14:52 WIB: klaim Surf
+        # +0,031 RUB masuk di situs (saldo 2,09 -> 2,13) tapi bacaan
+        # pertama server tetap 2,09. Engine membaca ulang dari GET
+        # baru -> bacaan segar 2,13 -> VERIFIED.
+        page = ('<html><body><a href="/logout">Выход</a>'
+                '<a class="start-surfing-btn" data-surfing-id="7" '
+                'data-hash="aabbcc" data-timer="5">Surf</a></body></html>')
+        balances = iter(["2.09", "2.09", "2.13"])
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-surf":
+                return FakeResponse(page)
+            if url == "https://aviso.bz/ajax/earnings/ajax-serf.php":
+                return FakeResponse(json.dumps({"success": True}))
+            if url == "https://aviso.bz/ajax/earnings/serf_status.php":
+                return FakeResponse(json.dumps(
+                    {"success": True,
+                     "message": "Награда <b>0.031</b> руб"}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(
+                    AVISO_HOME_PAGE.replace("12.34", next(balances)))
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, n = engine.run_surf_once("tab_x")
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(n, 1)
+        self.assertEqual(engine.total_verified_claims, 1)
+        self.assertAlmostEqual(engine.total_verified_rub, 0.031)
+        self.assertEqual(engine.last_claim["verification"], "VERIFIED")
+        home_calls = [c for c in engine.client.session.calls
+                      if c[1] == "https://aviso.bz/"]
+        self.assertEqual(len(home_calls), 3)  # sebelum + 2x sesudah
+
+    def test_surf_all_balance_reads_stale_stays_unverified(self):
+        # v4.3.1: semua bacaan tetap 2,09 (1 sebelum + 1 sesudah + 2
+        # baca-ulang) -> UNVERIFIED, bukan VERIFIED palsu.
+        page = ('<html><body><a href="/logout">Выход</a>'
+                '<a class="start-surfing-btn" data-surfing-id="7" '
+                'data-hash="aabbcc" data-timer="5">Surf</a></body></html>')
+        balances = iter(["2.09", "2.09", "2.09", "2.09"])
+
+        def handler(method, url, **kwargs):
+            if url == "https://aviso.bz/tasks-surf":
+                return FakeResponse(page)
+            if url == "https://aviso.bz/ajax/earnings/ajax-serf.php":
+                return FakeResponse(json.dumps({"success": True}))
+            if url == "https://aviso.bz/ajax/earnings/serf_status.php":
+                return FakeResponse(json.dumps(
+                    {"success": True,
+                     "message": "Награда <b>0.031</b> руб"}))
+            if url == "https://aviso.bz/":
+                return FakeResponse(
+                    AVISO_HOME_PAGE.replace("12.34", next(balances)))
+            return FakeResponse("not found", 404)
+        engine = self._engine(handler)
+        outcome, n = engine.run_surf_once("tab_x")
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(n, 1)
+        self.assertEqual(engine.total_verified_claims, 0)
+        self.assertEqual(engine.last_claim["verification"], "UNVERIFIED")
+        home_calls = [c for c in engine.client.session.calls
+                      if c[1] == "https://aviso.bz/"]
+        self.assertEqual(len(home_calls), 4)
 
     def test_surf_too_early_retries_3x(self):
         calls = {"n": 0}
@@ -3013,6 +3216,79 @@ class TestKronazCrane431(unittest.TestCase):
             places=1)
 
 
+class TestKronazBalanceReread(unittest.TestCase):
+    """v4.3.1 — baca-ulang saldo verifikasi Crane: saldo /api/me
+    sesudah finish bisa basi (seperti kasus Aviso 2,09), jadi engine
+    membaca ulang dari GET /api/me baru sebelum menyimpulkan
+    UNVERIFIED."""
+
+    def _engine(self, handler):
+        eng = server.KronazEngine()
+        eng.client = server.KronazClient(lambda m: None,
+                                         session=FakeSession(handler))
+        eng._sleep_interruptible = lambda s: True
+        eng._sleep_with_keepalive = lambda s: True
+        return eng
+
+    def _handler(self, me_balances):
+        """Fake Crane lengkap; /api/me mengembalikan saldo (kopeck)
+        berurutan dari me_balances."""
+        now_ms = int(time.time() * 1000)
+        state = {"me_calls": 0, "crane_gets": 0}
+
+        def handler(method, url, **kwargs):
+            if url == "https://kronaz.com/api/me":
+                bal = me_balances[min(state["me_calls"],
+                                      len(me_balances) - 1)]
+                state["me_calls"] += 1
+                return FakeResponse(json.dumps(
+                    {"user": dict(KRONAZ_USER, balance=bal)}))
+            if url == "https://kronaz.com/api/crane" and method == "GET":
+                state["crane_gets"] += 1
+                if state["crane_gets"] == 1:
+                    return FakeResponse(json.dumps(
+                        _kronaz_crane_state(now_ms, now_ms - 60000)))
+                return FakeResponse(json.dumps(
+                    _kronaz_crane_state(now_ms, now_ms + 120000,
+                                        last_id=55)))
+            if url == "https://kronaz.com/api/crane/prepare":
+                return FakeResponse(json.dumps({"required": False}))
+            if url == "https://kronaz.com/api/crane/claim":
+                return FakeResponse(json.dumps(
+                    {"claim": {"id": 55, "reward": 2500,
+                               "flight": json.dumps({"land": now_ms})},
+                     "now": now_ms}))
+            if url == "https://kronaz.com/api/crane/finish":
+                return FakeResponse("OK")
+            return FakeResponse("not found", 404)
+
+        return handler, state
+
+    def test_crane_stale_first_balance_reread_verified(self):
+        # Saldo /api/me: sebelum 100,00 RUB, sesudah finish bacaan
+        # pertama masih 100,00 (basi), baca-ulang 102,50 -> VERIFIED.
+        handler, state = self._handler([10000, 10000, 10250])
+        eng = self._engine(handler)
+        outcome, _ = eng.run_crane_once()
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertEqual(eng.last_claim["verification"], "VERIFIED")
+        self.assertEqual(state["me_calls"], 3)
+
+    def test_crane_all_balance_reads_stale_stays_unverified(self):
+        # Semua bacaan /api/me tetap 100,00 (1 sebelum + 1 sesudah +
+        # 2 baca-ulang) -> finish OK + state cocok TAPI delta 0 ->
+        # UNVERIFIED (bukan VERIFIED palsu), outcome failed.
+        handler, state = self._handler([10000, 10000, 10000, 10000])
+        eng = self._engine(handler)
+        outcome, reason = eng.run_crane_once()
+        self.assertEqual(outcome, "failed")
+        self.assertIn("tidak terverifikasi", reason)
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+        self.assertEqual(state["me_calls"], 4)
+
+
 class TestKronazSurfing(unittest.TestCase):
     """v4.2: Surfing (frontend surf-ui.mjs) — start -> GET openUrl ->
     pulse tiap 2 detik -> claim -> verifikasi delta saldo."""
@@ -4324,6 +4600,36 @@ class TestSeoFastSurfing(_SeoFastEngineCase):
         self.assertEqual(outcome, "failed")
         self.assertEqual(eng.total_verified_claims, 0)
         self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+
+    def test_surf_stale_first_balance_reread_verified(self):
+        # v4.3.1: bacaan infoall.php pertama sesudah view basi
+        # (tetap 10.50) — engine membaca ulang dari POST baru, bacaan
+        # segar 10.53 menunjukkan delta 0.03 -> VERIFIED.
+        balance = self._balances((10.50, 10.50, 10.53))
+        eng = self._engine(self._lists_handler(balance))
+        lists, err = eng.client.fetch_work_lists()
+        self.assertIsNone(err)
+        outcome, n = eng.run_surfing_once(lists)
+        self.assertEqual((outcome, n), ("ok", 1))
+        self.assertEqual(eng.total_verified_claims, 1)
+        self.assertAlmostEqual(eng.total_verified_rub, 0.03)
+        infoall_calls = [c for c in eng.client.session.calls
+                         if "infoall.php" in c[1]]
+        self.assertEqual(len(infoall_calls), 3)  # sebelum + 2x sesudah
+
+    def test_surf_all_balance_reads_stale_stays_unverified(self):
+        # v4.3.1: semua bacaan tetap 10.50 (1 sebelum + 1 sesudah + 2
+        # baca-ulang) -> UNVERIFIED, bukan VERIFIED palsu.
+        balance = self._balances((10.50, 10.50))
+        eng = self._engine(self._lists_handler(balance))
+        lists, _ = eng.client.fetch_work_lists()
+        outcome, _ = eng.run_surfing_once(lists)
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(eng.total_verified_claims, 0)
+        self.assertEqual(eng.last_claim["verification"], "UNVERIFIED")
+        infoall_calls = [c for c in eng.client.session.calls
+                         if "infoall.php" in c[1]]
+        self.assertEqual(len(infoall_calls), 4)
 
     def test_surf_empty_list(self):
         eng = self._engine(self._lists_handler(
