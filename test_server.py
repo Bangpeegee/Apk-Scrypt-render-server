@@ -485,7 +485,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.2")
+        self.assertEqual(data["version"], "4.3.3")
 
 
 class TestHealth(unittest.TestCase):
@@ -2136,7 +2136,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.2")
+        self.assertEqual(data["version"], "4.3.3")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3861,7 +3861,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.2")
+        self.assertEqual(data["version"], "4.3.3")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -4451,6 +4451,64 @@ class TestSeoFastClient(unittest.TestCase):
         client = self._client(handler)
         self.assertIsNone(client.fetch_balance())
 
+    def test_fetch_balance_sends_echo_info_us_in_post_body(self):
+        """v4.3.3: param echo_info_us=ok dikirim di BODY form (pola
+        infoall.php di head.js), bukan hanya di query string."""
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            if url == "https://seo-fast.bz/infoall.php?echo_info_us=ok":
+                seen["data"] = kwargs.get("data")
+                return FakeResponse("10.50|1234")
+            return FakeResponse("not found", 404)
+
+        client = self._client(handler)
+        self.assertEqual(client.fetch_balance(), 10.50)
+        self.assertEqual((seen.get("data") or {}).get("echo_info_us"),
+                         "ok")
+
+    def test_parse_infoall_balance_formats(self):
+        self.assertEqual(SeoFastClient.parse_infoall_balance("10.50|1234"),
+                         (10.50, "ok"))
+        self.assertEqual(SeoFastClient.parse_infoall_balance("0.27|0"),
+                         (0.27, "ok"))
+        self.assertEqual(SeoFastClient.parse_infoall_balance("10.50"),
+                         (10.50, "ok"))
+        self.assertEqual(
+            SeoFastClient.parse_infoall_balance("1 234,56|7"),
+            (1234.56, "ok"))
+        self.assertEqual(SeoFastClient.parse_infoall_balance(""),
+                         (None, "empty"))
+        self.assertEqual(SeoFastClient.parse_infoall_balance("abc"),
+                         (None, "unknown_format"))
+
+    def test_fetch_balance_html_menu_returns_none_with_specific_log(self):
+        """Kasus live 8 Des 2026 16:10 WIB: infoall.php menjawab HTML
+        menu (<ul class='menu_line_bot'>) — jangan crash, jangan
+        tebak angka, laporkan spesifik (HTML/menu, bukan generik)."""
+        seen = []
+
+        def handler(method, url, **kwargs):
+            return FakeResponse(
+                "<ul class='menu_line_bot'><li>menu</li></ul>")
+
+        client = SeoFastClient(seen.append,
+                               session=FakeSession(handler))
+        self.assertIsNone(client.fetch_balance())
+        self.assertTrue(any("HTML" in m and "menu" in m for m in seen),
+                        seen)
+        self.assertFalse(any("tidak terbaca: format" in m for m in seen))
+
+    def test_parse_infoall_balance_html_menu(self):
+        self.assertEqual(
+            SeoFastClient.parse_infoall_balance(
+                "<ul class='menu_line_bot'><li>x</li></ul>"),
+            (None, "html"))
+        self.assertEqual(
+            SeoFastClient.parse_infoall_balance(
+                "<html><body>menu</body></html>"),
+            (None, "html"))
+
     def test_surfing_start_ok(self):
         def handler(method, url, **kwargs):
             if url.endswith("/site_surfing/ajax/ajax_surfing_all.php"):
@@ -4475,6 +4533,23 @@ class TestSeoFastClient(unittest.TestCase):
         kind, msg = client.surfing_start("475292")
         self.assertEqual(kind, "err")
         self.assertIn("Лимит", msg)
+
+    def test_surfing_start_server_refusal_verbatim(self):
+        """Payload penolakan live 8 Des 2026 (Surfing #335388):
+        {"success": false, "error": true, "text": "Что-то пошло не
+        так [1]"} — teks server ditampilkan APA ADANYA (bukan
+        diganti pesan generik, bukan dianggap captcha / tidak ada
+        task). Request start sudah terverifikasi identik dengan
+        head.js, jadi ini penolakan sisi server."""
+        def handler(method, url, **kwargs):
+            return FakeResponse(json.dumps(
+                {"success": False, "error": True,
+                 "text": "Что-то пошло не так [1]"}))
+
+        client = self._client(handler)
+        kind, msg = client.surfing_start("335388")
+        self.assertEqual(kind, "err")
+        self.assertEqual(msg, "Что-то пошло не так [1]")
 
     def test_mails_start_ok_no_claim_endpoint(self):
         def handler(method, url, **kwargs):
@@ -4958,7 +5033,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.2")
+        self.assertEqual(data["version"], "4.3.3")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")

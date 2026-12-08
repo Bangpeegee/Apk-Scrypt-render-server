@@ -1927,13 +1927,50 @@ class SeoFastClient:
             return ("ok", home_text)
         return self.login(username, password)
 
+    @staticmethod
+    def parse_infoall_balance(raw):
+        """Parser respons infoall.php -> (nilai_RUB_atau_None, alasan).
+        Format yang DIHARAPKAN: "uang|rating" (angka pertama = saldo
+        RUB, dipisah "|"). Format ini BELUM terverifikasi live
+        (v4.3.0 mencatatnya dari JS, tapi fetch ulang head.js
+        8 Des 2026 membuktikan `renew_balance_rating` TIDAK
+        didefinisikan di head.js dan `echo_info_us` TIDAK ADA di
+        head.js — fungsi itu didefinisikan di tempat lain, jadi
+        format respons tidak bisa dibuktikan dari frontend publik).
+        Alasan: "ok" | "empty" | "html" | "unknown_format".
+        "html" = respons berupa HTML (mis. <ul class='menu_line_bot'>,
+        teramati live 8 Des 2026 16:10 WIB): server tidak mengenali
+        permintaan / sesi mati — BUKAN saldo, jangan ditebak angkanya.
+        """
+        text = (raw or "").strip()
+        if not text:
+            return (None, "empty")
+        low = text.lower()
+        if (text.startswith("<") or "<html" in low
+                or "<ul" in low or "menu_line_bot" in low):
+            return (None, "html")
+        value = parse_rub(text.split("|")[0])
+        if value is None:
+            return (None, "unknown_format")
+        return (value, "ok")
+
     def fetch_balance(self):
-        """POST infoall.php?echo_info_us=ok -> "uang|rating"
-        (renew_balance_rating di head.js). -> RUB desimal, atau None
-        kalau tidak terbaca."""
+        """POST infoall.php?echo_info_us=ok -> "uang|rating" (format
+        yang diharapkan — BELUM terverifikasi live, lihat
+        parse_infoall_balance). Parameter dikirim di BODY form
+        (data={"echo_info_us": "ok"}) DAN di query string: pola
+        infoall.php di head.js (fetch ulang 8 Des 2026) mengirim
+        parameter sebagai POST DATA di 4 dari 6 pemanggilan
+        (adv_gift, ref_all, test_list_m, sf=auth_soc); v4.3.2 ke
+        bawah hanya mengirim param di query string dengan body
+        kosong — kombinasi yang TIDAK PERNAH dipakai frontend dan
+        live dijawab HTML menu. Respons HTML / format tak dikenal
+        -> None + log SPESIFIK (bukan "tidak terbaca" generik).
+        -> RUB desimal, atau None kalau tidak terbaca."""
         try:
             r = self.session.post(
                 f"{SEOFAST_HOST}/infoall.php?echo_info_us=ok",
+                data={"echo_info_us": "ok"},
                 headers=self._ajax_headers(f"{SEOFAST_HOST}/"),
                 timeout=25)
         except requests.RequestException:
@@ -1941,11 +1978,17 @@ class SeoFastClient:
         if not (200 <= r.status_code < 300):
             return None
         raw = (r.text or "").strip()
-        if not raw:
-            return None
-        value = parse_rub(raw.split("|")[0])
-        self.emit(f"Saldo mentah infoall.php: {raw[:120]} -> "
-                  f"{'tidak terbaca' if value is None else str(value) + ' RUB'}")
+        value, reason = self.parse_infoall_balance(raw)
+        if reason == "html":
+            self.emit("Saldo infoall.php tidak terbaca: respons berupa "
+                      "HTML (menu) — server tidak mengenali permintaan "
+                      "infoall.php / sesi mati, bukan format uang|rating.")
+        elif reason == "unknown_format":
+            self.emit("Saldo infoall.php tidak terbaca: format tidak "
+                      f"dikenali: {raw[:120]}")
+        elif value is not None:
+            self.emit(f"Saldo mentah infoall.php: {raw[:120]} -> "
+                      f"{value} RUB")
         return value
 
     # -- daftar tugas (halaman kerja, server-rendered) ------------------
@@ -2156,6 +2199,17 @@ class SeoFastClient:
         """POST /site_surfing/ajax/ajax_surfing_all.php
         {sf: viewing_surfing, id} (head.js: start_surfing_go) ->
         {success, button} dengan URL advertiser.
+        TERVERIFIKASI 8 Des 2026 (fetch ulang head.js): request ini
+        IDENTIK dengan frontend — URL, method POST, dan parameter
+        {sf: viewing_surfing, id} sama persis, dan TIDAK ADA langkah
+        pra-start / token / parameter tambahan di head.js
+        (`viewing_surfing` hanya muncul di start_surfing_go).
+        Penolakan server "Что-то пошло не так [1]" (teramati live
+        8 Des 2026, Surfing #335388) adalah teks server — frasa itu
+        TIDAK ADA di head.js (yang ada hanya "Что то пошло не так."
+        tanpa "[1]" di alur klaim lama yang sudah dicomment-out) —
+        jadi penolakan itu keputusan server (task/akun), BUKAN
+        request yang salah format; teksnya ditampilkan apa adanya.
         -> ("ok", url) | ("captcha", alasan) | ("err", alasan)."""
         data, err = self._ajax_json(
             f"{SEOFAST_HOST}/site_surfing/ajax/ajax_surfing_all.php",
@@ -6836,6 +6890,11 @@ class SeoFastEngine:
                     self._set_balance(bal)
                     if bal is not None:
                         self.emit(f"Saldo SeoFast saat ini: {bal} RUB")
+                    else:
+                        self.emit("Saldo SeoFast tidak terbaca setelah "
+                                  "login (infoall.php) — klaim tetap "
+                                  "jalan tapi TIDAK BISA terverifikasi "
+                                  "(UNVERIFIED) sampai saldo terbaca.")
 
                 lists, err = self.client.fetch_work_lists()
                 if self.stop_event.is_set():
@@ -7008,7 +7067,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.2",
+        "version": "4.3.3",
         **snap,
     })
 

@@ -4,6 +4,95 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.3 — Perbaikan saldo SeoFast + penolakan start Surfing (8 Des 2026, 16:11 WIB)
+
+Bukti live 8 Des 2026 16:10 WIB (server v4.3.2, baru deploy): login
+SeoFast BERHASIL, kunjungan pra-login OK (r=3212676), tapi (1) saldo
+tidak terbaca — `POST infoall.php?echo_info_us=ok` dijawab HTML menu
+(`<ul class='menu_line_bot'>...`), `balance_rub` null; (2) Surfing
+#335388 gagal di start, server menjawab `{"success": false,
+"error": true, "text": "Что-то пошло не так [1]"}`. Investigasi lama
+`/tmp/seofast-inv/` sudah hilang — `head.js` (2.653 baris) di-fetch
+ulang dari `seo-fast.bz` secara read-only (tanpa login) 8 Des 2026
+~16:12 WIB sebagai bukti baru.
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **285/285 PASS** (~19 dtk) — naik dari 280 (v4.3.2) setelah **5 test baru** SeoFast; 4 test pengunci versi diperbarui `"4.3.2"` → `"4.3.3"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| Saldo SeoFast live | **BELUM** — perbaikan menunggu deploy v4.3.3 + tekan Start SeoFast; format `"uang|rating"` masih belum terverifikasi live |
+| Start Surfing live | **BELUM** — request terverifikasi identik dengan frontend; penolakan #335388 adalah keputusan server, alasannya (task tidak valid / akun dibatasi / lainnya) tidak bisa dibuktikan tanpa akses server situs |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `<SHA>` ("Server v4.3.3: ..."), diverifikasi remote (`server.py` berisi `"4.3.3"`); Railway auto-deploy jalan; engine tetap STOPPED |
+
+### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
+
+- **Saldo SeoFast — parameter kini di body form** (`SeoFastClient.fetch_balance`):
+  `POST infoall.php?echo_info_us=ok` kini mengirim `data={"echo_info_us": "ok"}`
+  (query string dipertahankan). Bukti: di `head.js` (fetch ulang),
+  4 dari 6 pemanggilan `infoall.php` mengirim parameter sebagai POST
+  DATA (`adv_gift`, `ref_all`, `test_list_m`, `sf=auth_soc`); hanya
+  `right_block_show` memakai query string tanpa body dan `admin`
+  memakai GET. v4.3.2 ke bawah mengirim param HANYA di query string
+  dengan body kosong — kombinasi yang TIDAK PERNAH dipakai frontend.
+- **KOREKSI atas klaim v4.3.0:** `"uang|rating"` (persis
+  `renew_balance_rating` di `head.js`) **tidak terbukti** — fetch
+  ulang membuktikan `renew_balance_rating` hanya *dipanggil* di
+  `head.js` (definisinya di tempat lain, bukan di file itu) dan
+  `echo_info_us` **tidak muncul satu kali pun** di `head.js` (2.653
+  baris). Format respons infoall.php yang sebenarnya masih **belum
+  terverifikasi live**; klaim lama diperbaiki di `server.py` +
+  `README.md`, bukan dipertahankan.
+- **Parser saldo spesifik** (`SeoFastClient.parse_infoall_balance` baru):
+  `"10.50|1234"` → `10.50`; angka tunggal tanpa `|` juga diterima;
+  respons HTML (`<ul class='menu_line_bot'>`, `<html>`, `<ul`) →
+  `(None, "html")` + log spesifik "respons berupa HTML (menu) — server
+  tidak mengenali permintaan / sesi mati, bukan format uang|rating";
+  kosong → `(None, "empty")`; teks lain → `(None, "unknown_format")`
+  + log berisi cuplikan respons. Tidak crash, tidak ada angka tebakan.
+- **Peringatan saldo di loop** (`SeoFastEngine.run_loop`): kalau saldo
+  `None` setelah login, log kini menulis peringatan eksplisit (klaim
+  tetap jalan tapi TIDAK BISA terverifikasi / UNVERIFIED sampai saldo
+  terbaca) — sebelumnya diam (silent).
+- **Surfing start — TIDAK ADA perubahan request** (sengaja): fetch
+  ulang `head.js` membuktikan `start_surfing_go(id)` = POST
+  `/site_surfing/ajax/ajax_surfing_all.php` `{sf: viewing_surfing, id}`
+  — URL, method, dan parameter engine **identik**; `viewing_surfing`
+  hanya muncul di fungsi itu (tidak ada langkah pra-start / token /
+  parameter tambahan). Penolakan `"Что-то пошло не так [1]"` adalah
+  teks server: frasa itu TIDAK ADA di `head.js` (yang ada hanya
+  `"Что то пошло не так."` tanpa `[1]` di alur klaim lama yang sudah
+  dicomment-out) — dan server menjawab dengan JSON terstruktur,
+  artinya request dipahami lalu ditolak karena alasan sisi server
+  (task sudah tidak valid / akun dibatasi / lainnya — tidak bisa
+  dibuktikan dari client). Tidak ada endpoint ditebak, tidak ada
+  klaim pura-pura berhasil.
+- **Kunjungan pra-login SeoFast + alur login Satoshion/Aviso/Kronaz
+  TIDAK disentuh.**
+- **Versi:** `"4.3.2"` → `"4.3.3"` (`server.py`, endpoint `GET /`).
+
+### Test baru (5)
+
+- `TestSeoFastClient` (5): (a) `fetch_balance` mengirim
+  `echo_info_us=ok` di body form POST; (b) parser format
+  `"uang|rating"` / angka tunggal / ribuan Rusia; (c) respons HTML
+  menu → `None` + log spesifik menyebut HTML/menu (bukan generik),
+  tanpa crash; (d) parser HTML menu (`<ul class='menu_line_bot'>`,
+  `<html>`); (e) penolakan start live `{"success": false, "error":
+  true, "text": "Что-то пошло не так [1]"}` → `("err", "Что-то пошло
+  не так [1]")` verbatim untuk Surfing #335388.
+
+### Yang masih belum terverifikasi live (jujur)
+
+- Apakah `POST infoall.php` dengan param di body kini menjawab
+  `"uang|rating"` (atau format lain) — hanya bisa dibuktikan setelah
+  deploy + Start dengan sesi login asli; kalau respons tetap HTML,
+  log spesifik baru akan menunjukkannya dan format sebenarnya harus
+  dicari dari halaman login lain (mis. saldo di header halaman `/`),
+  bukan ditebak.
+- Alasan penolakan start Surfing #335388 (task kedaluwarsa / sudah
+  dilihat / batas akun / lainnya) dan apakah task Surfing lain bisa
+  di-start — hanya bisa dibuktikan setelah deploy + Start.
+- Engine SeoFast tetap STOPPED setelah deploy (tidak di-start di sini).
+
 ## v4.3.2 — Kunjungan pra-login SeoFast, bot #4 (8 Des 2026, 15:58 WIB)
 
 Perintah user 15:58 WIB ("Tambahkan referral ke server juga"): link
