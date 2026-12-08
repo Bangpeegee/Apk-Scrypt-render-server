@@ -4,6 +4,28 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.4.3 — HOTFIX deploy: entrypoint.sh untuk $PORT (8 Des 2026, ~23:10 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **390/390 PASS** (tidak ada test baru — hanya pengunci versi `\"4.4.2\"` → `\"4.4.3\"` di 5 tempat; logika engine tidak berubah) |
+| Sumber | Screenshot log Railway user (156411_125_79ga.jpg, 23:05 WIB): deployment `ad6051ca` (v4.4.2) crash-loop 22:57:55–23:04:59 WIB, error gunicorn berulang `"'$PORT' bukan nomor port yang valid"` (aslinya "Error: '$PORT' is not a valid port number") + "Memulai ulang VM untuk replika 1". Build image-nya sendiri sukses (tidak ada error build di log) — murni runtime CMD. |
+| Pendekatan (KEPUTUSAN) | **entrypoint.sh + CMD exec-form.** `CMD gunicorn ... --bind 0.0.0.0:$PORT` (shell-form) ternyata TIDAK mengembang di runtime Railway ini — gunicorn menerima literal `"$PORT"`. Perbaikan: `entrypoint.sh` baru (`#!/bin/sh` + `exec gunicorn server:app --bind "0.0.0.0:${PORT:-8000}" --workers 1 --timeout 120`) dan Dockerfile `CMD ["/entrypoint.sh"]` (exec form) + `RUN chmod +x /app/entrypoint.sh` (push_files tidak menjaga mode file, jadi chmod di-build adalah pengaman). Base image, tesseract, requirements, dan logika engine TIDAK berubah. |
+| Versi | `\"4.4.2\"` → `\"4.4.3\"` (`server.py` endpoint `GET /`, `README.md` 4 penanda versi, `test_server.py` 5 pengunci versi). |
+
+### Yang diubah (`entrypoint.sh` [baru], `Dockerfile`, `server.py`, `test_server.py`, `README.md`)
+
+- **`entrypoint.sh` (baru):** `#!/bin/sh`, `exec gunicorn server:app --bind "0.0.0.0:${PORT:-8000}" --workers 1 --timeout 120`.
+- **`Dockerfile`:** `CMD ["/entrypoint.sh"]` + `RUN chmod +x /app/entrypoint.sh`; komentar diperbarui dengan diagnosis crash-loop.
+- **`server.py`:** entri changelog v4.4.3 di docstring + `\"version\": \"4.4.3\"`.
+- **`test_server.py`:** 5 pengunci versi `\"4.4.3\"`.
+- **`README.md`:** 4 penanda `version` sekarang `\"4.4.3\"`.
+
+### Yang masih belum terverifikasi live
+
+- **Deploy v4.4.3 harus dibuktikan live: `GET /` kembali HTTP 200 dengan `\"version\": \"4.4.3\"`, lalu START WMRFast di /status dan baca log OCR-nya.** Kalau entrypoint tetap gagal, log deploy Railway menunjukkan error persisnya — fallback: bind port tetap + set `PORT` di Variables (jangan diam-diam ganti pendekatan).
+- **PERINGATAN DEPLOY: setiap deploy Railway me-restart semua engine — Aviso + Kronaz yang sedang jalan akan berhenti dan perlu START lagi di /status setelah deploy ini (Aviso mungkin minta PIN baru).**
+
 ## v4.4.2 — Docker + Tesseract LOKAL untuk captcha login WMRFast (integrasi penuh) (8 Des 2026, ~22:50 WIB)
 
 | Bagian | Hasil |

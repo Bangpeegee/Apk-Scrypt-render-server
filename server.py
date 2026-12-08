@@ -138,6 +138,14 @@ Python yang jalan di Render free tier:
     hanya ukuran byte + dimensi + jumlah digit per PSM. Kalau
     Tesseract tidak tersedia di image, login berhenti di MENUNGGU
     CAPTCHA dengan alasan jelas (bukan ditebak).
+  - v4.4.3 (HOTFIX deploy): CMD shell-form Dockerfile v4.4.2
+    ("--bind 0.0.0.0:$PORT") TIDAK mengembang di runtime Railway —
+    gunicorn menerima literal "$PORT" dan crash-loop ("'$PORT' is
+    not a valid port number", log Railway 22:57-23:04 WIB 8 Des
+    2026; build image-nya sendiri sukses). Perbaikan: entrypoint.sh
+    (exec gunicorn --bind "0.0.0.0:${PORT:-8000}" --workers 1
+    --timeout 120) + Dockerfile CMD exec-form ["/entrypoint.sh"].
+    Isi engine tidak berubah.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -9254,7 +9262,7 @@ def health():
     snap["wmrfast"] = wmrfast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.4.2",
+        "version": "4.4.3",
         **snap,
     })
 

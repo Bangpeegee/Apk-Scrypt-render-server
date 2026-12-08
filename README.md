@@ -305,7 +305,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast; sejak
   v4.4.0 **kelima** engine — tambah WMRFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.4.2"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.4.3"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -422,7 +422,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **kelima** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.2"`.
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.3"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -515,7 +515,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   (MENUNGGU CAPTCHA / MENUNGGU OTP).
 - Field **`health`** top-level mempertimbangkan **kelima** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.2"`.
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.3"`.
 - Halaman `/status` tambah kartu **ENGINE WMRFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Withdraw/Referral, log WMRFast, tombol Start/Stop — **tanpa formulir
@@ -926,7 +926,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   **`"aviso"`**, **`"kronaz"`**, **`"seofast"`**, dan **`"wmrfast"`**
   dengan snapshot masing-masing engine (lihat bagian Engine Aviso /
   Engine Kronaz / Engine SeoFast / Engine WMRFast). Field lama
-  tidak berubah; `version` sekarang `"4.4.2"`.
+  tidak berubah; `version` sekarang `"4.4.3"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau

@@ -21,6 +21,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# $PORT di-inject Railway saat runtime (bentuk shell supaya $PORT
-# mengembang). Satu worker saja — lebih dari satu bisa klaim ganda.
-CMD gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
+# Entrypoint terpisah (v4.4.3): CMD shell-form sebelumnya
+# ("--bind 0.0.0.0:$PORT") TIDAK mengembang di runtime Railway —
+# gunicorn menerima literal "$PORT" dan crash-loop ("'$PORT' is not
+# a valid port number", log Railway 22:57-23:04 WIB 8 Des 2026).
+# Exec-form CMD + entrypoint.sh (shell) menjamin ${PORT:-8000}
+# mengembang. Satu worker saja — lebih dari satu bisa klaim ganda.
+RUN chmod +x /app/entrypoint.sh
+CMD ["/entrypoint.sh"]
