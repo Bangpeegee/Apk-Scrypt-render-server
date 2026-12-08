@@ -18,9 +18,10 @@ jalur gate + finish. Engine SeoFast (bot #4, v4.3.0) TIDAK disentuh.
 
 | Bagian | Hasil |
 |---|---|
-| Unit test (mock penuh, tanpa klaim sungguhan) | **260/260 PASS** (4,1–4,7 dtk) — naik dari 250 (v4.3.0); **10 test baru** (9 di `TestKronazCrane431` + 1 update perilaku gate), 4 asersi versi lama `"4.3.0"` diperbarui ke `"4.3.1"`; SeoFast tidak regresi (semua test SeoFast lolos) |
+| Unit test (mock penuh, tanpa klaim sungguhan) | **276/276 PASS** (19,8 dtk) — naik dari 260 (v4.3.1 Crane) setelah tambahan perbaikan baca saldo basi, **16 test baru** (8 unit `TestBalanceReread` + 2 Wheel + 2 Aviso Surf + 2 Kronaz Crane + 2 SeoFast Surfing); 1 fixture test lama (`TestMining.test_zero_delta_is_unverified_not_income`) diperbarui (2 → 4 bacaan saldo karena baca-ulang); SeoFast/Aviso/Kronaz/Satoshion tidak regresi |
 | Klaim Crane sungguhan pasca-perbaikan | **BELUM** — butuh deploy v4.3.1 + tekan Start Kronaz dengan kredensial asli; gate 0/1, efek finish, dan perilaku gate setelah 1 tugas Jobs diselesaikan user masih belum terverifikasi live |
 | Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `293ad82f17d5237ca4cd9cd23e6f6cdd019a8158` ("Server v4.3.1: Perbaikan Kronaz Crane ..."), diverifikasi remote (`server.py` berisi `"4.3.1"` + `finish_error` + `is_activation_error`); Railway auto-deploy jalan; engine tetap STOPPED |
+| Push / deploy (tambahan baca saldo basi, versi tetap 4.3.1) | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `c6308e48a5506006099d0c6cb4bf8762ac1139e4` ("Server v4.3.1: baca-ulang saldo verifikasi semua engine (baca basi Aviso 2,09)"), diverifikasi remote (`server.py` berisi `"4.3.1"` + `reread_balance_after` + 4x `_verify_balance_after`); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### Yang diubah (file: `server.py`, `test_server.py`, `README.md`)
 
@@ -71,8 +72,58 @@ jalur gate + finish. Engine SeoFast (bot #4, v4.3.0) TIDAK disentuh.
   hard-block yang dihapus, jadi diubah (bukan dihapus): gate 1/3 +
   klaim sukses → "ok" + VERIFIED + log gate mentah.
 
+### Tambahan v4.3.1 — Perbaikan baca saldo basi, semua engine (8 Des 2026, ~15:20–15:30 WIB)
+
+Bukti bug: klaim Surf Aviso +0,031 RUB (8 Des 2026 14:52:21 WIB)
+tercatat UNVERIFIED karena saldo dibaca 2,09 → 2,09, padahal di situs
+saldo sudah 2,13 RUB (screenshot user 14:55 WIB: situs 2,13 vs
+server/widget 2,09). Rewardnya MASUK, pembacaannya yang basi.
+Versi TETAP `"4.3.1"` (tidak naik).
+
+**Audit per engine** — TIDAK ADA cache saldo di sisi client di mana
+pun (`requests.Session` tanpa cache; `KronazClient.api` /
+`_request_raw` selalu request baru; `AvisoClient.fetch_balance()`
+selalu GET `/` baru; `SeoFastClient.fetch_balance()` selalu POST
+`infoall.php` baru; `SatoshionClient.fetch_balance()` selalu GET
+`/balance` baru). Yang basi adalah **satu bacaan tunggal sesudah
+klaim**: saldo yang disajikan situs bisa tertinggal sesaat setelah
+klaim (cache sisi server / update asinkron), jadi delta terlihat 0.
+Satu-satunya pemakaian `fetch_balance(html_text)` dengan HTML lama
+adalah tampilan saldo awal setelah login Aviso (`run_loop`) — BUKAN
+jalur verifikasi. Saldo "sebelum klaim" di semua jalur verifikasi
+sudah berupa GET segar tepat sebelum aksi klaim.
+Perbaikan: `reread_balance_after` (baru, `server.py`) — kalau bacaan
+pertama sesudah klaim belum menunjukkan delta ≥ reward, baca ulang
+dari request BARU (maks 2x, jeda 2 detik) sampai delta cukup; kalau
+semua bacaan tetap tanpa delta → UNVERIFIED (bukan VERIFIED palsu).
+Diterapkan di 13 titik verifikasi lewat `_verify_balance_after` per
+engine: Satoshion 6 (Unlimited `_poll_status` + Wheel + Hack +
+Faucet + Check-in + Mining), Aviso 2 (Surf + YouTube), Kronaz 4
+(Crane sesudah finish + Surfing + YouTube + Mining Claim), SeoFast 1
+(`_verify_and_record`, mencakup Surfing + Surat + Transitions +
+YouTube). Perbaikan Crane v4.3.1 (gate + finish) TIDAK disentuh;
+alur klaim tidak berubah, hanya pembacaan saldo verifikasi.
+
+**Test baru (16)** — `TestBalanceReread` (8 unit helper: basi lalu
+segar → VERIFIED; semua basi → UNVERIFIED + 2 baca-ulang; bacaan
+pertama segar → 0 baca-ulang; reported None → baca-ulang sampai
+delta; bacaan pertama gagal (None) lalu segar; stop diminta →
+berhenti; balance_before None → tanpa baca-ulang; reported 0 →
+tanpa baca-ulang); `TestWheel` (2: basi lalu segar → VERIFIED +
+3x GET /balance; semua basi → UNVERIFIED + 4x GET); `TestAvisoSurf`
+(2: kasus bukti 2,09 → 2,09 → 2,13 → VERIFIED +0,031 RUB, 3x GET
+`/`; semua basi → UNVERIFIED, 4x GET); `TestKronazBalanceReread`
+(2: Crane /api/me basi lalu segar → VERIFIED, 3x `me()`; semua basi
+→ UNVERIFIED + outcome failed, 4x `me()`); `TestSeoFastSurfing` (2:
+basi lalu segar → VERIFIED +0,03 RUB, 3x infoall.php; semua basi →
+UNVERIFIED, 4x infoall.php). Suite penuh: **276/276 PASS**.
+
 ### Yang masih belum terverifikasi live
 
+- Verifikasi saldo pasca-perbaikan di klaim NYATA (semua engine):
+  apakah baca-ulang benar-benar mengubah UNVERIFIED palsu jadi
+  VERIFIED saat saldo situs tertinggal sesaat — butuh deploy v4.3.1 +
+  klaim sungguhan; belum ada klaim live sejak perbaikan ini.
 - Klaim Crane nyata pasca-perbaikan (gate 0/1 → klaim → finish →
   VERIFIED) — butuh Start Kronaz di Railway setelah deploy.
 - Efek finish yang sebenarnya di situs (apakah reward dikreditkan
