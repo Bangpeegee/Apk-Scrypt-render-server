@@ -2,9 +2,9 @@
 
 Bot auto-claim faucet **satoshion.top** yang jalan di server gratis —
 HP 0% beban, bot jalan terus tanpa perlu HP nyala. Bisa di-deploy di
-**Render** (Blueprint `render.yaml`) atau **Railway** (Procfile +
-`railpack.json` + start command di dashboard) — kodenya sama, tinggal
-pilih platformnya.
+**Render** (Blueprint `render.yaml`) atau **Railway** (`Dockerfile` +
+`Procfile` — sejak v4.4.2 Railway memakai Dockerfile di root untuk
+build, bukan Railpack) — kodenya sama, tinggal pilih platformnya.
 
 Ini adalah versi server dari logika yang sama dengan APK Satoshion
 Auto-Claim v2.0.5 (porting dari script Termux `satoshion_36_u933.py`):
@@ -305,7 +305,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast; sejak
   v4.4.0 **kelima** engine — tambah WMRFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.4.1"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.4.2"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -422,7 +422,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **kelima** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.1"`.
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.2"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -476,27 +476,27 @@ JS frontend publik. **v4.4.0 adalah fitur bot #5 baru, BUKAN
 kelanjutan ronde investigasi v4.3.9 yang dibatalkan** (nomor itu
 tidak dipakai di sini).
 
-**PROBE OCR v4.4.1 (bukan integrasi penuh):** captcha login yang
-berhasil diunduh dikirim ke Skipcha OCR (`SkipchaSolver.solve_ocr`:
-POST `in.php` method `"base64"` dulu — standar protokol 2Captcha
-untuk captcha gambar, `body`=base64, `numeric=1`, `min_len=5`,
-`max_len=5`; cadangan `"ocr"` kalau error jelas soal method, atau
-tanpa param numeric kalau error jelas soal parameter; cek saldo
-dulu, saldo 0 = tidak submit; 429 = `SolverRateLimited` + backoff
-v4.3.8; polling `res.php` maks. 120 dtk). Hasil HARUS persis 5 digit
-(`^\d{5}$`) — kalau bukan, gagal. Setelah probe, engine BERHENTI
-dengan status `"PROBE OCR: berhasil — ..."` / `"PROBE OCR: gagal —
-..."` (`blocked`, task `wmrfast-login`); `login_ajax.php` BELUM
-diimplementasikan di ronde ini, jadi klaim nyata tetap belum jalan.
-Nilai kode captcha TIDAK PERNAH ditulis ke log. Probe hanya jalan
-kalau `SOLVER=skipcha` (key `SOLVER_API_KEY`); tanpa solver, perilaku
-lama (MENUNGGU CAPTCHA) tetap berlaku.
+**Docker + Tesseract lokal v4.4.2 (integrasi penuh, menggantikan
+probe v4.4.1):** captcha login di-solve DI SERVER pakai Tesseract
+5.3 lokal — `Dockerfile` di root (python:3.12-slim-bookworm + apt
+`tesseract-ocr` + pip `opencv-python-headless` + `pytesseract`;
+Railway auto-detect memakai Dockerfile di root, docs resmi).
+`solve_captcha_tesseract()` porting persis `solve_captcha` script:
+channel biru → resize 4x INTER_CUBIC → threshold Otsu → padding
+putih 20px → loop PSM (7, 8, 6) whitelist `0123456789`; hasil
+HARUS persis 5 digit (`^\d{5}$`) sebelum POST `login_ajax.php`
+(hash1/hash2/cap/username/password/response="123") + `login.php`;
+gagal baca → captcha baru, maks 5x/siklus login, lalu MENUNGGU
+CAPTCHA. Nilai kode captcha TIDAK PERNAH ditulis ke log —
+diagnostik hanya ukuran byte + dimensi + jumlah digit per PSM.
+Kalau Tesseract tidak tersedia di image, login berhenti di
+MENUNGGU CAPTCHA dengan alasan jelas.
 
 ### Cara kerja per jenis tugas
 
 | Jenis | Alur (porting bot.py) |
 |---|---|
-| **Login** | Kunjungan pra-login GET `https://wmrfast.com/?r=2367798` (kode `2367798`, dari user 8 Des 2026 20:40 WIB) sebelum SETIAP login — gagal tidak memblokir login. Lalu GET `/` (ambil `hash1`/`hash2` + `x-csrf-token1/time1`) → GET `newcaptcha2.php` → **BERHENTI: MENUNGGU CAPTCHA** (lihat batas jujur). Sesi yang masih hidup dipakai ulang lewat GET `/` dulu (`ensure_login`). Login max 5 percobaan seperti script. |
+| **Login** | Kunjungan pra-login GET `https://wmrfast.com/?r=2367798` (kode `2367798`, dari user 8 Des 2026 20:40 WIB) sebelum SETIAP login — gagal tidak memblokir login. Lalu GET `/` (ambil `hash1`/`hash2` + `x-csrf-token1/time1`) → GET `newcaptcha2.php` → **solve OCR lokal Tesseract** (v4.4.2, Docker) → POST `login_ajax.php` → POST `login.php` (atau MENUNGGU OTP kalau subnet baru). Sesi yang masih hidup dipakai ulang lewat GET `/` dulu (`ensure_login`). Login max 5 percobaan seperti script. |
 | **Saldo** | `#osn_money` di HTML beranda (`WmrfastClient.extract_balance`, regex — tanpa BeautifulSoup) + fallback regex mentah. Satuan **RUB desimal** (format Rusia: `12.34`, `1 234,56` — parser `parse_rub`). Saldo tidak terbaca → `None` + log spesifik, klaim jadi UNVERIFIED. |
 | **YouTube** | GET `serfing_ytn.php` → baris `goyt(id, timestamp, 'hash')` + harga/durasi `clickprice` → POST `ajax_vyt.php` `{load_video: 1, id, time, hash, scrt}` → respons `ok\|-\|wait\|-\|vid\|-\|...\|-\|claim_id\|-\|yhash\|-\|yhash2\|-\|tit_time` → tunggu `timer x1,3 + 2` detik (dibatasi 300 detik) → klaim POST `ajax_vyt132.php` `{check_yt_new: 1, id, hash, hash2, time, video, timer, vss: 2, ct, dur}` dengan Referer/Origin `https://bestnetvideo1.blogspot.com/` → `+X руб` = angka kredit, `зачислена` tanpa angka = reward daftar → verifikasi via **delta saldo**. Tanpa nonton video nyata (sesuai script). |
 | **Transitions** | GET `serfingnew.php` → baris `view_sitesnew.php` + atribut `timer` → GET `view_sitesnew.php` (cookie `viewserf = task_id`; hash/sid dari `localStorage.setItem`, fallback query `hh`/`h`) → tunggu `timer + 3` detik (dibatasi 300 detik) → klaim POST `check_serf_new.php` `{hash, sid, mt}` dengan token `mt` = telemetri JSON di-XOR key `'k29as8D!qP'` + Base64 (`generate_mt_token`) → `ok\|earned` = dibayar, `no4` = terlalu cepat → verifikasi via **delta saldo**. |
@@ -515,7 +515,7 @@ lama (MENUNGGU CAPTCHA) tetap berlaku.
   (MENUNGGU CAPTCHA / MENUNGGU OTP).
 - Field **`health`** top-level mempertimbangkan **kelima** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.1"`.
+  SeoFast, ATAU WMRFast. `version` sekarang `"4.4.2"`.
 - Halaman `/status` tambah kartu **ENGINE WMRFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Withdraw/Referral, log WMRFast, tombol Start/Stop — **tanpa formulir
@@ -526,19 +526,19 @@ lama (MENUNGGU CAPTCHA) tetap berlaku.
 
 ### Batas jujur (baca sebelum pakai)
 
-- **MENUNGGU CAPTCHA — login tidak bisa jalan otomatis.** Script
-  SELALU menampilkan captcha angka 5 digit (`newcaptcha2.php`) di
-  setiap login, dan menyelesaikannya secara lokal pakai OpenCV +
-  Tesseract di Windows. Di server TIDAK ADA jalur solver terbukti
-  untuk captcha gambar angka kustom ini: Skipcha/Waryono hanya
-  terbukti untuk Turnstile/Adslab, dan OCR lokal tidak jalan di
-  Railway (tidak ada binary Tesseract / OpenCV) serta akurasinya
-  tidak terbukti. Engine berhenti di `blocked` dengan alasan
-  `MENUNGGU CAPTCHA` sebelum `login_ajax.php` sempat dipanggil —
-  captcha TIDAK PERNAH ditebak. **Klaim nyata WMRFast belum pernah
-  jalan dari server ini** — butuh jalur captcha terbukti dulu.
-  Yang terverifikasi: test mock 45 test WMRFast (login berhenti di
-  captcha, parse saldo `#osn_money`, token `mt`, klaim YouTube +
+- **MENUNGGU CAPTCHA — OCR lokal gagal baca / Tesseract tidak
+  tersedia.** Sejak v4.4.2 login memakai Tesseract lokal (Docker +
+  tesseract-ocr 5.3, porting persis script Termux) — tapi akurasi
+  baca di captcha asli **belum terbukti live** (baru perilaku mock +
+  pipeline yang sama dengan script). Kalau OCR gagal baca 5x,
+  engine berhenti di `blocked` dengan alasan `MENUNGGU CAPTCHA`
+  sebelum `login_ajax.php` sempat dipanggil — captcha TIDAK PERNAH
+  ditebak. Kalau image server tanpa Tesseract (mis. deploy lama
+  Railpack), login berhenti di MENUNGGU CAPTCHA dengan alasan
+  jelas. **Klaim nyata WMRFast belum pernah jalan dari server
+  ini** — butuh bukti live pasca-deploy v4.4.2.
+  Yang terverifikasi: test mock 57 test WMRFast (login OCR lokal,
+  parse saldo `#osn_money`, token `mt`, klaim YouTube +
   Transitions + verifikasi delta).
 - **MENUNGGU OTP — subnet baru.** Kalau IP/subnet server baru, situs
   meminta OTP email (`ajax_user3.php` + `ajax.php check_vhod`,
@@ -737,7 +737,7 @@ Railway dipilih karena **benar-benar tanpa kartu kredit** (Free plan
 $0/bulan, jatah $5 usage tiap bulan, reset tiap cycle, tidak rollover)
 setelah Render ternyata minta kartu saat membuat Blueprint. Deploy-nya
 dari repo GitHub yang sama — tidak ada perubahan kode, hanya file
-konfigurasi tambahan (`Procfile` + `railpack.json`).
+konfigurasi tambahan (`Dockerfile` sejak v4.4.2 + `Procfile`).
 
 ### Jujur soal Railway Free (baca dulu!)
 
@@ -768,10 +768,10 @@ konfigurasi tambahan (`Procfile` + `railpack.json`).
 6. **Tidak ada `railway.json`.** Railway sudah **mendeprekasi Config as
    Code** (`railway.json` / `railway.toml`): service baru tidak bisa
    opt-in, file lama berhenti dibaca 1 Jan 2027 (docs.railway.com).
-   Karena itu repo ini TIDAK memakai `railway.json` — start command
-   diatur lewat tiga jalur yang isinya sama persis (jadi tidak bisa
-   bentrok): `Procfile`, `railpack.json`, dan Custom Start Command di
-   dashboard (langkah 3 di bawah).
+   Karena itu repo ini TIDAK memakai `railway.json` — sejak v4.4.2
+   build memakai `Dockerfile` di root (auto-detect Railway, docs
+   resmi) dan start command ada di `Dockerfile` CMD + `Procfile`
+   (isinya sama persis, jadi tidak bisa bentrok).
 
 ### Langkah 1 — Buat akun Railway (gratis, tanpa kartu)
 
@@ -785,15 +785,17 @@ konfigurasi tambahan (`Procfile` + `railpack.json`).
 
 1. Di dashboard Railway, klik **New Project → Deploy from GitHub repo**.
 2. Pilih repo **`Bangpeegee/Apk-Scrypt-render-server`**.
-3. Railway mendeteksi Python dari `requirements.txt` dan membangun
-   dengan Railpack. Tunggu build selesai (sekitar 2–5 menit).
+3. Railway mendeteksi `Dockerfile` di root repo dan membangun
+   dengan Docker (sejak v4.4.2; sebelumnya Railpack). Tunggu build
+   selesai (sekitar 2–5 menit, build pertama Docker lebih lama).
 4. Railway memberi domain publik otomatis, misal
    `https://satoshion-autoclaim-production.up.railway.app` — catat
    URL ini untuk langkah keep-alive.
 
-> Catatan: Railpack membaca `Procfile` di root repo untuk start
-> command (`web: gunicorn ... --workers 1`). Jangan naikkan workers —
-> klaim ganda = token solver kebakar 2x.
+> Catatan: `Dockerfile` CMD menjalankan gunicorn 1 worker
+> (`--workers 1`). Jangan naikkan workers — klaim ganda = token
+> solver kebakar 2x. `railpack.json` di repo sudah tidak dipakai
+> untuk build (dibiarkan sebagai arsip).
 
 ### Langkah 3 — Isi Environment Variables + Start Command (WAJIB)
 
@@ -924,7 +926,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   **`"aviso"`**, **`"kronaz"`**, **`"seofast"`**, dan **`"wmrfast"`**
   dengan snapshot masing-masing engine (lihat bagian Engine Aviso /
   Engine Kronaz / Engine SeoFast / Engine WMRFast). Field lama
-  tidak berubah; `version` sekarang `"4.4.1"`.
+  tidak berubah; `version` sekarang `"4.4.2"`.
 - Halaman `/status` menampilkan **banner di atas**: merah
   `ADA MASALAH: Wheel BLOCKED — <detail>; Faucet FAILED — <detail>`
   kalau ada issues (termasuk masalah Aviso), atau hijau

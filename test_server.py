@@ -913,7 +913,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.4.1")
+        self.assertEqual(data["version"], "4.4.2")
 
 
 class TestHealth(unittest.TestCase):
@@ -2638,7 +2638,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.1")
+        self.assertEqual(data["version"], "4.4.2")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4363,7 +4363,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.1")
+        self.assertEqual(data["version"], "4.4.2")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5839,7 +5839,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.1")
+        self.assertEqual(data["version"], "4.4.2")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6554,106 +6554,163 @@ class TestWmrfastCaptchaBlocked(unittest.TestCase):
         self.assertNotIn("KIRIM OTP", html.split("ENGINE WMRFAST")[1])
 
 
-class _FakeOcrSolver:
-    """Stub solver OCR untuk test probe WMRFast: hasil / error preset."""
+class _FakeLocalOcr:
+    """Stub OCR lokal untuk test login WMRFast v4.4.2: hasil preset
+    per panggilan + diag palsu (tanpa nilai kode di diag)."""
 
-    def __init__(self, result=None, error=None):
-        self.result = result
-        self.error = error
+    def __init__(self, results):
+        # results: daftar (code|None, available) per panggilan.
+        self.results = list(results)
         self.calls = 0
         self.image_bytes = None
 
-    def solve_ocr(self, image_bytes, emit):
+    def __call__(self, image_bytes, emit):
         self.calls += 1
         self.image_bytes = image_bytes
-        if self.error is not None:
-            raise self.error
-        return self.result
+        code, available = self.results[min(self.calls - 1,
+                                           len(self.results) - 1)]
+        diag = {"available": available, "bytes": len(image_bytes),
+                "shape": [40, 120], "psm_digits": {7: 5, 8: 5, 6: 5}}
+        return code, diag
 
 
-class TestWmrfastProbe(unittest.TestCase):
-    """PROBE v4.4.1: captcha login dikirim ke Skipcha OCR, hasil HARUS
-    5 digit, lalu BERHENTI — login_ajax.php TIDAK PERNAH dipanggil
-    di ronde probe. Nilai kode TIDAK PERNAH muncul di alasan/log."""
+class TestWmrfastLocalOcr(unittest.TestCase):
+    """Login WMRFast v4.4.2: OCR LOKAL Tesseract -> login_ajax.php +
+    login.php DILANJUTKAN (bukan probe). Nilai kode TIDAK PERNAH
+    muncul di alasan/log."""
 
-    def _client(self, handler, solver):
-        return WmrfastClient(lambda m: None,
-                             session=FakeSession(handler), solver=solver)
+    def _client(self, handler, ocr, emitted=None):
+        emit = (emitted.append if emitted is not None
+                else (lambda m: None))
+        return WmrfastClient(emit, session=FakeSession(handler),
+                             ocr=ocr)
 
-    def _handler(self, seen):
+    def _handler(self, seen, ajax="ok", login_page="logged-in"):
         def handler(method, url, **kwargs):
             seen.append(url)
             if url == "https://wmrfast.com/":
                 return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
             if url.startswith("https://wmrfast.com/newcaptcha2.php"):
                 return FakeResponse("", content=b"fake-png-bytes")
+            if url == "https://wmrfast.com/login_ajax.php":
+                return FakeResponse(ajax)
+            if url == "https://wmrfast.com/login.php":
+                if login_page == "logged-in":
+                    return FakeResponse(WMRFAST_HOME_LOGGED_IN)
+                if login_page == "otp":
+                    return FakeResponse(WMRFAST_OTP_PAGE)
+                return FakeResponse("<html><body>gagal</body></html>")
             return FakeResponse("not found", 404)
         return handler
 
-    def test_probe_success_stops_without_login_ajax(self):
+    def test_login_ocr_success_continues_to_login_ajax(self):
         seen = []
-        solver = _FakeOcrSolver(result="48291")
-        client = self._client(self._handler(seen), solver)
-        kind, payload = client.login("user1", "secret")
-        self.assertEqual(kind, "probe")
-        self.assertIn("PROBE OCR: berhasil", payload)
-        self.assertIn("5 digit", payload)
-        # Nilai kode TIDAK PERNAH muncul di alasan.
+        emitted = []
+        ocr = _FakeLocalOcr([("48291", True)])
+        client = self._client(self._handler(seen), ocr, emitted)
+        with mock.patch.object(server.time, "sleep", lambda s: None):
+            kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "ok")
+        self.assertIn("osn_money", payload)
+        self.assertIn("https://wmrfast.com/login_ajax.php", seen)
+        self.assertIn("https://wmrfast.com/login.php", seen)
+        self.assertEqual(ocr.calls, 1)
+        self.assertEqual(ocr.image_bytes, b"fake-png-bytes")
+        # Nilai kode TIDAK PERNAH muncul di log/alasan.
+        self.assertNotIn("48291", "\n".join(emitted))
         self.assertNotIn("48291", payload)
-        self.assertEqual(solver.calls, 1)
-        self.assertEqual(solver.image_bytes, b"fake-png-bytes")
+
+    def test_login_ocr_invalid_result_never_submits(self):
+        seen = []
+        ocr = _FakeLocalOcr([("abc12", True)])
+        client = self._client(self._handler(seen), ocr)
+        kind, payload = client.login("user1", "secret",
+                                     max_attempts=1)
+        self.assertEqual(kind, "captcha")
+        self.assertIn("MENUNGGU CAPTCHA", payload)
         self.assertTrue(all("login_ajax" not in u for u in seen))
         self.assertTrue(all("login.php" not in u for u in seen))
 
-    def test_probe_solver_error(self):
+    def test_login_ocr_empty_retries_then_captcha(self):
         seen = []
-        solver = _FakeOcrSolver(
-            error=SolveError("Submit OCR ditolak (HTTP 400): bad"))
-        client = self._client(self._handler(seen), solver)
-        kind, payload = client.login("user1", "secret")
-        self.assertEqual(kind, "probe")
-        self.assertIn("PROBE OCR: gagal", payload)
+        ocr = _FakeLocalOcr([(None, True), (None, True)])
+        client = self._client(self._handler(seen), ocr)
+        with mock.patch.object(server.time, "sleep", lambda s: None):
+            kind, payload = client.login("user1", "secret",
+                                         max_attempts=2)
+        self.assertEqual(kind, "captcha")
+        self.assertIn("MENUNGGU CAPTCHA", payload)
+        self.assertEqual(ocr.calls, 2)
+        self.assertTrue(all("login_ajax" not in u for u in seen))
 
-    def test_probe_rate_limited(self):
+    def test_login_ocr_unavailable_reports_clear_reason(self):
         seen = []
-        solver = _FakeOcrSolver(
-            error=SolverRateLimited("Submit OCR ditolak (HTTP 429)"))
-        client = self._client(self._handler(seen), solver)
-        kind, payload = client.login("user1", "secret")
-        self.assertEqual(kind, "probe")
-        self.assertIn("PROBE OCR: gagal", payload)
-        self.assertIn("429", payload)
-
-    def test_probe_non_five_digit_rejected(self):
-        seen = []
-        solver = _FakeOcrSolver(result="abc12")
-        client = self._client(self._handler(seen), solver)
-        kind, payload = client.login("user1", "secret")
-        self.assertEqual(kind, "probe")
-        self.assertIn("PROBE OCR: gagal", payload)
-        self.assertIn("bukan 5 digit", payload)
-
-    def test_no_solver_keeps_old_captcha_block(self):
-        seen = []
-        client = self._client(self._handler(seen), None)
+        ocr = _FakeLocalOcr([(None, False)])
+        client = self._client(self._handler(seen), ocr)
         kind, payload = client.login("user1", "secret")
         self.assertEqual(kind, "captcha")
         self.assertIn("MENUNGGU CAPTCHA", payload)
+        self.assertIn("Tesseract", payload)
+        self.assertIn("Docker", payload)
 
-    def test_probe_blocks_engine(self):
-        """Engine: hasil probe -> blocked 'PROBE OCR: berhasil ...',
+    def test_login_noh_retries_with_fresh_captcha(self):
+        seen = []
+        ajax_calls = {"n": 0}
+
+        def handler(method, url, **kwargs):
+            seen.append(url)
+            if url == "https://wmrfast.com/":
+                return FakeResponse(WMRFAST_HOME_LOGGED_OUT)
+            if url.startswith("https://wmrfast.com/newcaptcha2.php"):
+                return FakeResponse("", content=b"fake-png-bytes")
+            if url == "https://wmrfast.com/login_ajax.php":
+                ajax_calls["n"] += 1
+                return FakeResponse(
+                    "noh" if ajax_calls["n"] == 1 else "ok")
+            if url == "https://wmrfast.com/login.php":
+                return FakeResponse(WMRFAST_HOME_LOGGED_IN)
+            return FakeResponse("not found", 404)
+
+        ocr = _FakeLocalOcr([("48291", True), ("48291", True)])
+        client = self._client(handler, ocr)
+        with mock.patch.object(server.time, "sleep", lambda s: None):
+            kind, payload = client.login("user1", "secret",
+                                         max_attempts=2)
+        self.assertEqual(kind, "ok")
+        self.assertEqual(ocr.calls, 2)
+        self.assertEqual(ajax_calls["n"], 2)
+
+    def test_login_otp_detected_after_login_php(self):
+        seen = []
+        ocr = _FakeLocalOcr([("48291", True)])
+        client = self._client(self._handler(seen, login_page="otp"),
+                              ocr)
+        with mock.patch.object(server.time, "sleep", lambda s: None):
+            kind, payload = client.login("user1", "secret")
+        self.assertEqual(kind, "otp")
+        self.assertIn("OTP", payload)
+        self.assertIn("subnet", payload)
+        self.assertIsNotNone(client.pending_otp_params)
+
+    def test_solve_captcha_tesseract_unavailable_without_cv2(self):
+        # cv2 tidak ada -> available False, tanpa exception.
+        with mock.patch.dict(sys.modules, {"cv2": None}):
+            code, diag = server.solve_captcha_tesseract(
+                b"fake-png-bytes", lambda m: None)
+        self.assertIsNone(code)
+        self.assertFalse(diag["available"])
+        self.assertEqual(diag["bytes"], len(b"fake-png-bytes"))
+
+    def test_ocr_fail_blocks_engine(self):
+        """Engine: OCR gagal baca 5x -> blocked MENUNGGU CAPTCHA,
         loop berhenti (seperti captcha di v4.4.0)."""
-        orig_solver = server.Config.solver
-        orig_key = server.Config.solver_key
         orig_user = server.Config.wmrfast_username
         orig_pass = server.Config.wmrfast_password
-        orig_poll = server.SkipchaSolver.OCR_POLL_INTERVAL_S
-        server.Config.solver = "skipcha"
-        server.Config.solver_key = "key-dummy"
         server.Config.wmrfast_username = "user1"
         server.Config.wmrfast_password = "secret"
-        server.SkipchaSolver.OCR_POLL_INTERVAL_S = 0.01
         patcher = None
+        ocr_patcher = None
+        sleep_patcher = None
         eng = None
         try:
             def handler(method, url, **kwargs):
@@ -6664,21 +6721,21 @@ class TestWmrfastProbe(unittest.TestCase):
                 if url.startswith(
                         "https://wmrfast.com/newcaptcha2.php"):
                     return FakeResponse("", content=b"fake-png-bytes")
-                if "api.skipcha.online/balance.php" in url:
-                    return FakeResponse(
-                        '{"status": 1, "balance": "10"}')
-                if "api.skipcha.online/in.php" in url:
-                    return FakeResponse(
-                        '{"status": 1, "request": "req-ocr"}')
-                if "api.skipcha.online/res.php" in url:
-                    return FakeResponse(
-                        '{"status": 1, "request": "48291"}')
                 return FakeResponse("not found", 404)
 
             patcher = mock.patch.object(
                 server.requests, "Session",
                 return_value=FakeSession(handler))
             patcher.start()
+            ocr_patcher = mock.patch.object(
+                server, "solve_captcha_tesseract",
+                return_value=(None, {"available": True,
+                                     "bytes": 14, "shape": [40, 120],
+                                     "psm_digits": {7: 0, 8: 0, 6: 0}}))
+            ocr_patcher.start()
+            sleep_patcher = mock.patch.object(
+                server.time, "sleep", lambda s: None)
+            sleep_patcher.start()
             eng = server.WmrfastEngine()
             eng._sleep_interruptible = lambda s: True
             t = threading.Thread(target=eng.run_loop, daemon=True)
@@ -6688,12 +6745,16 @@ class TestWmrfastProbe(unittest.TestCase):
             while time.time() < deadline and eng.phase != "blocked":
                 time.sleep(0.05)
             self.assertEqual(eng.phase, "blocked")
-            self.assertIn("PROBE OCR: berhasil",
+            self.assertIn("MENUNGGU CAPTCHA",
                           eng.blocked_reason or "")
             self.assertEqual(eng.blocked_task, "wmrfast-login")
             t.join(timeout=3)
             self.assertFalse(t.is_alive())
         finally:
+            if sleep_patcher is not None:
+                sleep_patcher.stop()
+            if ocr_patcher is not None:
+                ocr_patcher.stop()
             if patcher is not None:
                 patcher.stop()
             if eng is not None:
@@ -6701,11 +6762,8 @@ class TestWmrfastProbe(unittest.TestCase):
                     eng.request_stop()
                 except Exception:
                     pass
-            server.Config.solver = orig_solver
-            server.Config.solver_key = orig_key
             server.Config.wmrfast_username = orig_user
             server.Config.wmrfast_password = orig_pass
-            server.SkipchaSolver.OCR_POLL_INTERVAL_S = orig_poll
 
 
 class TestWmrfastEngineControl(unittest.TestCase):
@@ -6842,7 +6900,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.1")
+        self.assertEqual(data["version"], "4.4.2")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -6902,3 +6960,4 @@ class TestWmrfastUnsupported(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

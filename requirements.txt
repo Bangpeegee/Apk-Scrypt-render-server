@@ -1,3 +1,10 @@
 Flask==3.1.0
 requests==2.32.3
 gunicorn==23.0.0
+# v4.4.2 — OCR lokal captcha WMRFast (Docker + Tesseract):
+# opencv-python-headless (tanpa GUI/libGL) + pytesseract.
+# Di-import LAZY di server.py (solve_captcha_tesseract), jadi server
+# tetap jalan kalau paket ini tidak terpasang (OCR dilaporkan tidak
+# tersedia, login berhenti di MENUNGGU CAPTCHA).
+opencv-python-headless==4.10.0.84
+pytesseract==0.3.13

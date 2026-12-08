@@ -121,6 +121,23 @@ Python yang jalan di Render free tier:
     dengan status "PROBE OCR: ..." — login_ajax.php BELUM
     diimplementasikan di ronde ini. Nilai kode captcha TIDAK PERNAH
     ditulis ke log. 429 solver -> SolverRateLimited (backoff v4.3.8).
+  - v4.4.2: Docker + Tesseract LOKAL untuk captcha login WMRFast
+    (integrasi penuh, menggantikan probe v4.4.1). Dockerfile di root
+    (python:3.12-slim-bookworm + apt tesseract-ocr 5.3 + pip
+    opencv-python-headless + pytesseract) — Railway auto-detect
+    memakai Dockerfile di root (docs resmi); railpack.json TIDAK
+    lagi dipakai untuk build ini. solve_captcha_tesseract() porting
+    persis bot.py solve_captcha: channel biru -> resize 4x
+    INTER_CUBIC -> threshold Otsu -> padding putih 20px -> loop PSM
+    (7, 8, 6) whitelist 0123456789; hasil HARUS persis 5 digit
+    sebelum POST login_ajax.php (hash1/hash2/cap/username/password/
+    response="123") + login.php; gagal baca -> captcha baru, maks
+    5x/siklus login, lalu MENUNGGU CAPTCHA. OTP subnet baru tetap
+    berhenti di MENUNGGU OTP (parser ajax_user3.php sudah ada).
+    Nilai kode captcha TIDAK PERNAH ditulis ke log — diagnostik
+    hanya ukuran byte + dimensi + jumlah digit per PSM. Kalau
+    Tesseract tidak tersedia di image, login berhenti di MENUNGGU
+    CAPTCHA dengan alasan jelas (bukan ditebak).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -277,10 +294,11 @@ SEOFAST_REFERRAL_CODE = "3212676"
 # Token mt klaim Transitions: XOR key 'k29as8D!qP' + Base64 (script
 # generate_mt_token) — key ini BUKAN kredensial, melainkan konstanta
 # telemetri dari script; jangan disamakan dengan API key.
-# Captcha login: angka 5 digit (newcaptcha2.php) yang di-solve script
-# secara lokal pakai OpenCV+Tesseract — TIDAK ADA solver terbukti
-# untuk captcha gambar kustom ini di server (Skipcha/Waryono hanya
-# Turnstile/Adslab), jadi login berhenti di MENUNGGU CAPTCHA.
+# Captcha login: angka 5 digit (newcaptcha2.php) yang di-solve
+# script secara lokal pakai OpenCV+Tesseract — v4.4.2: server
+# memakai Tesseract lokal yang sama (Docker + tesseract-ocr 5.3),
+# jadi login lanjut ke login_ajax.php + login.php; gagal baca
+# maks 5x -> MENUNGGU CAPTCHA.
 # OTP email subnet baru: parser parameter ajax_user3.php ada
 # (parse_subnet_otp_params), tapi tidak bisa teramati sebelum
 # captcha teratasi — engine berhenti di MENUNGGU OTP.
@@ -489,12 +507,11 @@ class Config:
     # WMRFast (v4.4.0) — kredensial HANYA lewat env var.
     # WMRFAST_USERNAME / WMRFAST_PASSWORD: akun wmrfast.com user
     # (diisi sendiri di Railway; username disamarkan di log/JSON).
-    # Captcha angka 5 digit login (newcaptcha2.php): PROBE v4.4.1
-    # mengirim captcha ke Skipcha OCR (SOLVER_API_KEY, hanya kalau
-    # SOLVER=skipcha) dan BERHENTI dengan status "PROBE OCR: ..." —
-    # login belum dilanjutkan. OCR lokal script tidak jalan di
-    # Railway; tanpa solver probe, login berhenti di MENUNGGU
-    # CAPTCHA.
+    # Captcha angka 5 digit login (newcaptcha2.php): v4.4.2 solve
+    # LOKAL pakai Tesseract (Docker + tesseract-ocr) — login
+    # dilanjutkan ke login_ajax.php + login.php; gagal baca maks
+    # 5x -> MENUNGGU CAPTCHA. Kalau image server tanpa Tesseract,
+    # login berhenti di MENUNGGU CAPTCHA dengan alasan jelas.
     # WMRFAST_ENABLED: "1" = engine WMRFast jalan otomatis setelah
     # deploy; default "0" = STOPPED (mode aman — start manual lewat
     # POST /wmrfast/control atau tombol di /status).
@@ -2784,15 +2801,73 @@ class SeoFastClient:
 # --------------------------------------------------------------------------
 
 
+def solve_captcha_tesseract(img_bytes, emit):
+    """Solve captcha GAMBAR angka 5 digit (newcaptcha2.php) secara
+    LOKAL pakai OpenCV + Tesseract — porting persis bot.py
+    solve_captcha (script Termux): channel biru -> resize 4x
+    INTER_CUBIC -> threshold Otsu -> padding putih 20px -> loop PSM
+    (7, 8, 6) whitelist 0123456789.
+    -> (code, diag): code = string 5 digit atau None; diag =
+    {"available": bool, "bytes": int, "shape": [h, w] | None,
+    "psm_digits": {7: n, 8: n, 6: n}} — jumlah digit per PSM,
+    BUKAN nilainya (kode TIDAK PERNAH ditulis ke log).
+    Beda dari script: hasil HANYA diterima kalau PERSIS 5 digit
+    (script menerima >= 4 — kode 4 digit pasti ditolak server
+    ("noh"), jadi tidak pernah di-submit).
+    cv2/numpy/pytesseract di-import LAZY di sini (bukan top-level)
+    supaya server tetap jalan di image tanpa Tesseract (Railpack
+    lama): kalau tidak tersedia, kembalikan available=False dan
+    login berhenti di MENUNGGU CAPTCHA dengan alasan jelas."""
+    n_bytes = len(img_bytes or b"")
+    diag = {"available": False, "bytes": n_bytes, "shape": None,
+            "psm_digits": {}}
+    try:
+        import cv2
+        import numpy as np
+        import pytesseract
+    except ImportError:
+        return None, diag
+    diag["available"] = True
+    try:
+        np_arr = np.frombuffer(img_bytes, np.uint8)
+        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None, diag
+        diag["shape"] = [int(img.shape[0]), int(img.shape[1])]
+        blue = img[:, :, 0]
+        scaled = cv2.resize(blue, None, fx=4, fy=4,
+                            interpolation=cv2.INTER_CUBIC)
+        _, thresh = cv2.threshold(scaled, 0, 255,
+                                  cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        padded = cv2.copyMakeBorder(thresh, 20, 20, 20, 20,
+                                    cv2.BORDER_CONSTANT, value=255)
+        for psm in (7, 8, 6):
+            config = (f"--psm {psm} "
+                      "-c tessedit_char_whitelist=0123456789")
+            text = pytesseract.image_to_string(padded, config=config)
+            digits = re.sub(r"\D+", "", text).strip()
+            diag["psm_digits"][psm] = len(digits)
+            if re.fullmatch(r"\d{5}", digits):
+                return digits, diag
+    except Exception as e:
+        emit(f"OCR lokal gagal ({e})")
+        return None, diag
+    return None, diag
+
+
 class WmrfastClient:
-    def __init__(self, emit, session=None, solver=None):
+    def __init__(self, emit, session=None, solver=None, ocr=None):
         # session bisa di-inject (test). solver: SkipchaSolver untuk
-        # PROBE OCR v4.4.1 (None = perilaku lama: berhenti di
-        # MENUNGGU CAPTCHA tanpa solve).
+        # PROBE OCR v4.4.1 — TIDAK LAGI dipakai login sejak v4.4.2
+        # (dibiarkan demi kompatibilitas pemanggil lama).
+        # ocr: callable (img_bytes, emit) -> (code|None, diag);
+        # default solve_captcha_tesseract (Tesseract lokal, Docker).
+        # Di-inject test untuk mock OCR tanpa binary Tesseract.
         self.emit = emit
         self.session = session if session is not None else requests.Session()
         self.session.headers.update({"User-Agent": WMRFAST_UA})
         self.solver = solver
+        self.ocr = ocr if ocr is not None else solve_captcha_tesseract
         # Parameter OTP subnet yang ter-parse dari halaman login.php
         # (handle_subnet_otp di script) — disimpan supaya alur OTP
         # terdokumentasi; TIDAK PERNAH di-submit otomatis (captcha
@@ -2961,15 +3036,14 @@ class WmrfastClient:
 
     # -- login -----------------------------------------------------------
     # Urutan script (login): GET / (hash1/hash2 + csrf) -> GET
-    # newcaptcha2.php -> solve OCR -> POST login_ajax.php -> POST
-    # login.php (atau OTP subnet). PROBE v4.4.1: captcha yang berhasil
-    # diunduh dikirim ke Skipcha OCR (SkipchaSolver.solve_ocr);
-    # hasilnya HARUS 5 digit, lalu engine BERHENTI dengan status
-    # "PROBE OCR: ..." — login_ajax.php / login.php BELUM
-    # diimplementasikan (tidak bisa tercapai tanpa kode captcha yang
-    # terbukti). Tanpa solver: perilaku lama, berhenti di MENUNGGU
-    # CAPTCHA. Kode captcha TIDAK PERNAH ditebak dan TIDAK PERNAH
-    # ditulis ke log. Alur OTP hanya di-parse
+    # newcaptcha2.php -> solve OCR LOKAL (Tesseract, v4.4.2) -> POST
+    # login_ajax.php -> POST login.php (atau OTP subnet). Hasil OCR
+    # HARUS persis 5 digit sebelum di-submit; gagal baca -> captcha
+    # baru di percobaan berikutnya (maks 5x). Kode captcha TIDAK
+    # PERNAH ditebak dan TIDAK PERNAH ditulis ke log — diagnostik
+    # hanya ukuran byte + dimensi + jumlah digit per PSM. Kalau
+    # Tesseract tidak tersedia di image, login berhenti di MENUNGGU
+    # CAPTCHA dengan alasan jelas. Alur OTP hanya di-parse
     # (lihat parse_subnet_otp_params).
 
     def login(self, username, password,
@@ -2999,11 +3073,11 @@ class WmrfastClient:
                                    "situs berubah")
                 continue
             # Captcha angka 5 digit SELALU diminta script di titik
-            # ini. PROBE v4.4.1: kalau solver OCR tersedia, kirim
-            # captcha ke Skipcha OCR dan laporkan hasilnya — lalu
-            # BERHENTI (login_ajax.php BELUM diimplementasikan di
-            # ronde ini). Tanpa solver: perilaku lama (MENUNGGU
-            # CAPTCHA, bukan ditebak).
+            # ini. v4.4.2: solve LOKAL pakai Tesseract (Docker +
+            # tesseract-ocr) — porting solve_captcha script persis.
+            # Hasil HARUS persis 5 digit sebelum di-submit (kode 4
+            # digit pasti ditolak server "noh"); gagal baca -> ambil
+            # captcha baru di percobaan berikutnya (maks 5x).
             try:
                 ms = int(time.time() * 1000) % 1000
                 cap = self.session.get(
@@ -3017,42 +3091,127 @@ class WmrfastClient:
                     return ("err", "captcha login tidak bisa diambil "
                                    "(respons kosong / HTTP gagal)")
                 continue
-            if self.solver is not None:
-                return self._probe_ocr(cap_bytes)
-            return ("captcha",
-                    "MENUNGGU CAPTCHA — login WMRFast menampilkan "
-                    "captcha angka 5 digit (newcaptcha2.php) yang "
-                    "harus di-solve sebelum login_ajax.php. Solver "
-                    "server (Skipcha/Waryono) hanya terbukti untuk "
-                    "Turnstile/Adslab, bukan captcha gambar angka "
-                    "kustom; OCR lokal OpenCV+Tesseract ala script "
-                    "tidak jalan di Railway dan akurasinya tidak "
-                    "terbukti. Captcha TIDAK PERNAH ditebak.")
-
-    def _probe_ocr(self, cap_bytes):
-        """PROBE v4.4.1 (bukan integrasi penuh): kirim captcha login
-        ke Skipcha OCR, validasi 5 digit, lalu BERHENTI — login TIDAK
-        dilanjutkan (login_ajax.php belum diimplementasikan).
-        -> ("probe", alasan). Nilai kode captcha TIDAK PERNAH
-        ditulis ke log (hanya berhasil/gagal + waktu solve)."""
-        t0 = time.time()
-        try:
-            code = self.solver.solve_ocr(cap_bytes, self.emit)
-        except SolverRateLimited:
-            return ("probe", "PROBE OCR: gagal — solver rate-limited "
-                             "(HTTP 429). Coba lagi nanti setelah "
-                             "backoff; bukan salah kredensial.")
-        except SolveError as e:
-            return ("probe", f"PROBE OCR: gagal — {e}")
-        dt = int(time.time() - t0)
-        if not re.fullmatch(r"\d{5}", code or ""):
-            return ("probe", "PROBE OCR: gagal — hasil bukan 5 digit.")
-        return ("probe", "PROBE OCR: berhasil — captcha ter-solve "
-                         f"5 digit dalam {dt} detik. Login belum "
-                         "dilanjutkan (login_ajax.php belum "
-                         "diimplementasikan di ronde probe ini).")
+            code, diag = self._solve_captcha_local(cap_bytes)
+            if not diag.get("available"):
+                return ("captcha",
+                        "MENUNGGU CAPTCHA — OCR lokal (Tesseract) "
+                        "tidak tersedia di image server ini. Butuh "
+                        "deploy Docker + tesseract-ocr (v4.4.2); "
+                        "captcha angka 5 digit TIDAK PERNAH ditebak.")
+            shape = diag.get("shape")
+            shape_s = (f"{shape[0]}x{shape[1]}" if shape
+                       else "?")
+            self.emit(f"WMRFast: OCR captcha {diag['bytes']} byte, "
+                      f"gambar {shape_s}, digit per PSM: "
+                      f"{diag['psm_digits']}.")
+            # Validasi PERSIS 5 digit SEBELUM submit (defense in
+            # depth — OCR sendiri juga memvalidasi; kode bukan 5
+            # digit diperlakukan seperti gagal baca, bukan ditebak).
+            if not code or not re.fullmatch(r"\d{5}", code):
+                if attempt >= max_attempts:
+                    return ("captcha",
+                            "MENUNGGU CAPTCHA — OCR lokal gagal "
+                            "membaca captcha angka 5 digit setelah "
+                            f"{max_attempts}x coba. Login manual dulu "
+                            "di browser, lalu nyalakan lagi.")
+                time.sleep(2)
+                continue
+            # --- submit login_ajax.php (porting login() script) ---
+            csrf_t_m = re.search(
+                r"'x-csrf-token1'\s*:\s*'([^']+)'", home_text)
+            csrf_tm_m = re.search(
+                r"'x-csrf-time1'\s*:\s*'([^']+)'", home_text)
+            ajax_headers = {
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"{WMRFAST_HOST}/",
+                "Origin": WMRFAST_HOST,
+            }
+            if csrf_t_m:
+                ajax_headers["x-csrf-token1"] = csrf_t_m.group(1)
+            if csrf_tm_m:
+                ajax_headers["x-csrf-time1"] = csrf_tm_m.group(1)
+            time.sleep(2)
+            ajax_payload = {
+                "hash1": h1_m.group(1),
+                "hash2": h2_m.group(1),
+                "cap": code,
+                "username": username,
+                "password": password,
+                "response": "123",
+            }
+            try:
+                ajax_resp = self.session.post(
+                    f"{WMRFAST_HOST}/login_ajax.php",
+                    data=ajax_payload, headers=ajax_headers,
+                    timeout=30)
+                ajax_text = (ajax_resp.text if 200 <=
+                             ajax_resp.status_code < 300 else "")
+            except requests.RequestException:
+                ajax_text = ""
+            ajax_clean = strip_ws(strip_tags(ajax_text))
+            # 'noh' = captcha/hash salah; skip login.php, coba baru.
+            if ajax_clean.lower() == "noh":
+                if attempt >= max_attempts:
+                    return ("err", "login gagal: captcha ditolak "
+                                   "server (noh) setelah "
+                                   f"{max_attempts}x coba")
+                time.sleep(2)
+                continue
+            form_payload = {
+                "username": username,
+                "password": password,
+                "logsuccess": "",
+            }
+            try:
+                resp = self.session.post(
+                    f"{WMRFAST_HOST}/login.php", data=form_payload,
+                    headers=self._headers(), timeout=30)
+                login_text = (resp.text
+                              if 200 <= resp.status_code < 300 else "")
+            except requests.RequestException as e:
+                return ("err", f"gagal POST login.php: {e}")
+            if self.is_logged(login_text):
+                return ("ok", login_text)
+            if self.detect_subnet_otp(login_text):
+                self.pending_otp_params = (
+                    self.parse_subnet_otp_params(login_text))
+                return ("otp", "login WMRFast meminta kode OTP email "
+                               "subnet baru — isi kode dari email lalu "
+                               "nyalakan lagi (OTP tidak di-submit "
+                               "otomatis).")
+            # Fallback script: GET / baru (JS/meta redirect).
+            try:
+                home_check = self.session.get(
+                    f"{WMRFAST_HOST}/", headers=self._headers(),
+                    timeout=30)
+                home_check_text = (home_check.text if 200 <=
+                                   home_check.status_code < 300 else "")
+            except requests.RequestException:
+                home_check_text = ""
+            if self.is_logged(home_check_text):
+                return ("ok", home_check_text)
+            csrf_state = ("ok" if (csrf_t_m and csrf_tm_m)
+                          else "missing")
+            self.emit(f"WMRFast: login gagal (csrf={csrf_state}, "
+                      f"ajax='{ajax_clean[:40]}').")
+            if attempt >= max_attempts:
+                return ("err", "login gagal setelah "
+                               f"{max_attempts} percobaan")
+            time.sleep(2)
         return ("err", "login gagal setelah "
                        f"{max_attempts} percobaan")
+
+    def _solve_captcha_local(self, cap_bytes):
+        """OCR lokal via self.ocr (default: solve_captcha_tesseract).
+        -> (code_atau_None, diag). Error di OCR -> (None, diag
+        available=False) + pesan log (tanpa nilai kode)."""
+        try:
+            return self.ocr(cap_bytes, self.emit)
+        except Exception as e:
+            self.emit(f"OCR lokal gagal ({e})")
+            return None, {"available": False,
+                          "bytes": len(cap_bytes or b""),
+                          "shape": None, "psm_digits": {}}
 
     def ensure_login(self, username, password):
         """GET / dulu (sesi mungkin masih hidup), kalau belum login
@@ -8847,9 +9006,7 @@ class WmrfastEngine:
         Satu siklus: login (atau pakai sesi hidup) -> YouTube ->
         Transitions -> cooldown 1-1,5 jam -> ulang. Sesi mati ->
         login ulang. Captcha login / OTP subnet baru -> BLOCKED,
-        loop berhenti (bukan spam, bukan retry-loop). PROBE v4.4.1:
-        hasil probe OCR juga BLOCKED dengan status "PROBE OCR: ..."
-        (login TIDAK dilanjutkan di ronde probe). Gagal login biasa
+        loop berhenti (bukan spam, bukan retry-loop). Gagal login biasa
         -> backoff setelah 5x beruntun."""
         self._refresh_config()
         if not self.configured:
@@ -8858,16 +9015,9 @@ class WmrfastEngine:
                       "WMRFAST_PASSWORD di Environment Variables "
                       "Railway, lalu tekan Start.")
             return
-        # PROBE v4.4.1: solver OCR HANYA Skipcha — SOLVER_API_KEY
-        # adalah key solver yang dipilih di Config; kalau SOLVER =
-        # waryono, key itu bukan key Skipcha dan probe tidak jalan.
-        ocr_solver = None
-        if Config.solver == "skipcha" and Config.solver_key:
-            ocr_solver = SkipchaSolver(
-                Config.solver_key, requests.Session(),
-                poll_interval=Config.poll_interval,
-                timeout=Config.solve_timeout)
-        self.client = WmrfastClient(self.emit, solver=ocr_solver)
+        # v4.4.2: OCR captcha lokal (Tesseract, Docker) — TIDAK
+        # pakai solver Skipcha/Waryono lagi untuk WMRFast.
+        self.client = WmrfastClient(self.emit)
         self.running = True
         self._set_phase("running")
         self.emit(f"Engine WMRFast dimulai (username: "
@@ -9104,7 +9254,7 @@ def health():
     snap["wmrfast"] = wmrfast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.4.1",
+        "version": "4.4.2",
         **snap,
     })
 
