@@ -25,7 +25,7 @@ body persis `'0'`.
 | Unit test (mock penuh, tanpa klaim sungguhan) | **250/250 PASS** (4,5–5,5 dtk) — naik dari 199 (v4.2); **51 test baru** |
 | Live run lokal (server beneran, kredensial dummy) | **PASS** — server jalan v4.3.0, SeoFast STOPPED default, start/stop + PIN 400, Satoshion + Aviso + Kronaz tidak regresi, PIN/key tidak muncul di log; login dummy ke situs nyata: respons kosong HTTP 200 setelah ~25 detik (tarpit — timeout login di-set 45 detik) |
 | Klaim sungguhan SeoFast | **BELUM** — butuh kredensial asli + deploy v4.3 + tekan Start (tanpa PIN; captcha SmartCaptcha kalau muncul = blocked) |
-| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server` (commit hash di bawah); Railway auto-deploy jalan; engine tetap STOPPED |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit `ae7173f3444dda6848e4e21820913008270cabba` ("Server v4.3.0: Engine SeoFast bot #4 ..."), diverifikasi remote (`server.py` berisi `"4.3.0"` + `SeoFastEngine` + `SeoFastClient`); Railway auto-deploy jalan; engine tetap STOPPED |
 
 ### Yang dibangun (file: `server.py`, `test_server.py`, `README.md`)
 
