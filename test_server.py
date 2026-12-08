@@ -158,6 +158,19 @@ class TestRewardVerifier(unittest.TestCase):
                          "FAILED")
         self.assertEqual(verify_reward(0.07, 2.2396, 2.3096, "unknown"), "FAILED")
 
+    def test_kopeck_quantized_subkopeck_reward(self):
+        # v4.3.5 — sama seperti Crane Kronaz: reward mikro-RUB
+        # dikredit sebagai kopeck utuh.
+        self.assertEqual(
+            verify_reward(0.020028, 0.31, 0.33, "done", decimals=2),
+            "VERIFIED")
+        self.assertEqual(
+            verify_reward(0.020028, 0.31, 0.32, "done", decimals=2),
+            "UNVERIFIED")
+        self.assertEqual(
+            verify_reward(0.020028, 0.31, 0.31, "done", decimals=2),
+            "UNVERIFIED")
+
 
 class TestBackoff(unittest.TestCase):
     def test_backoff_sequence(self):
@@ -480,12 +493,12 @@ class TestEndpoints(unittest.TestCase):
             r = client.get(path)
             self.assertEqual(r.status_code, 404)
 
-    def test_health_json_version_4_3(self):
+    def test_health_json_version_4_3_5(self):
         client = server.app.test_client()
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.3.4")
+        self.assertEqual(data["version"], "4.3.5")
 
 
 class TestHealth(unittest.TestCase):
@@ -679,6 +692,64 @@ class TestVerifyTaskReward(unittest.TestCase):
         self.assertEqual(verify_task_reward(None, 2.2396, 2.2396),
                          (0.0, "UNVERIFIED"))
 
+    # --- v4.3.5: kuantisasi kopeck (Kronaz/Aviso, decimals=2) ---------
+    # Bukti live 8 Des 2026 16:51 WIB: Crane reward 0,020028 RUB,
+    # saldo 0,31 -> 0,33 (delta 0,02 = 2 kopeck yang dikredit situs),
+    # tapi verifier float menuntut delta >= 0,020027999 -> UNVERIFIED.
+
+    def test_kronaz_crane_subkopeck_reward_verified(self):
+        self.assertEqual(
+            verify_task_reward(0.020028, 0.31, 0.33, decimals=2),
+            (0.020028, "VERIFIED"))
+        # Tanpa kuantisasi (jalur lama) kasus yang sama tetap gagal —
+        # ini bug yang diperbaiki, bukan perubahan aturan Satoshion.
+        self.assertEqual(
+            verify_task_reward(0.020028, 0.31, 0.33),
+            (0.020028, "UNVERIFIED"))
+
+    def test_kronaz_crane_no_credit_stays_unverified(self):
+        self.assertEqual(
+            verify_task_reward(0.020028, 0.31, 0.31, decimals=2),
+            (0.020028, "UNVERIFIED"))
+        self.assertEqual(
+            verify_task_reward(0.020028, 0.31, None, decimals=2),
+            (0.020028, "UNVERIFIED"))
+
+    def test_kronaz_crane_partial_kopeck_stays_unverified(self):
+        # Hanya 1 dari 2 kopeck masuk -> tetap UNVERIFIED.
+        self.assertEqual(
+            verify_task_reward(0.020028, 0.31, 0.32, decimals=2),
+            (0.020028, "UNVERIFIED"))
+
+    def test_kopeck_floor_not_round_half_up(self):
+        # Situs membulatkan KE BAWAH: reward 0,025xxx dikredit 0,02,
+        # bukan 0,03 — jadi delta 2 kopeck sudah cukup.
+        self.assertEqual(
+            verify_task_reward(0.025, 0.31, 0.33, decimals=2),
+            (0.025, "VERIFIED"))
+        self.assertEqual(
+            verify_task_reward(0.025, 0.31, 0.32, decimals=2),
+            (0.025, "UNVERIFIED"))
+
+    def test_sub_unit_reward_still_needs_one_unit_delta(self):
+        # reported < 1 kopeck (floor = 0) tetap wajib ada delta
+        # >= 1 kopeck — delta 0 tidak boleh lolos.
+        self.assertEqual(
+            verify_task_reward(0.005, 0.31, 0.31, decimals=2),
+            (0.005, "UNVERIFIED"))
+        self.assertEqual(
+            verify_task_reward(0.005, 0.31, 0.32, decimals=2),
+            (0.005, "VERIFIED"))
+
+    def test_kopeck_reported_none_uses_delta_units(self):
+        reported, verification = verify_task_reward(
+            None, 0.31, 0.33, decimals=2)
+        self.assertAlmostEqual(reported, 0.02)
+        self.assertEqual(verification, "VERIFIED")
+        self.assertEqual(
+            verify_task_reward(None, 0.31, 0.31, decimals=2),
+            (0.0, "UNVERIFIED"))
+
 
 class TestBalanceReread(unittest.TestCase):
     """v4.3.1 — baca-ulang saldo verifikasi: bacaan pertama sesudah
@@ -766,6 +837,22 @@ class TestBalanceReread(unittest.TestCase):
             read, 2.2396, 0.0, lambda s: True)
         self.assertEqual(rereads, 0)
         self.assertEqual(calls["n"], 1)
+
+    def test_reread_breaks_on_fresh_kopeck_delta(self):
+        # v4.3.5 — kasus Crane Kronaz 8 Des 2026 16:51 WIB: bacaan
+        # pertama 0,31 (basi), bacaan kedua 0,33 (delta 2 kopeck).
+        # Dengan kuantisasi, reread BERHENTI setelah 1 baca-ulang
+        # (dulu: 2 baca-ulang habis tapi tetap UNVERIFIED karena
+        # ambang float 0,020027999 tidak pernah tercapai).
+        reads = iter([0.31, 0.33])
+        after, rereads = reread_balance_after(
+            lambda: next(reads), 0.31, 0.020028, lambda s: True,
+            decimals=2)
+        self.assertEqual(after, 0.33)
+        self.assertEqual(rereads, 1)
+        self.assertEqual(
+            verify_task_reward(0.020028, 0.31, after,
+                               decimals=2)[1], "VERIFIED")
 
 
 # ---------------------------------------------------------------------------
@@ -2136,7 +2223,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.4")
+        self.assertEqual(data["version"], "4.3.5")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -3861,7 +3948,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.4")
+        self.assertEqual(data["version"], "4.3.5")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5224,7 +5311,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.3.4")
+        self.assertEqual(data["version"], "4.3.5")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")

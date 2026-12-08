@@ -113,6 +113,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -3500,7 +3501,34 @@ class KronazClient:
         return 0
 
 
-def verify_reward(reported, balance_before, balance_after, raw_status):
+def _delta_sufficient_quantized(reported, balance_before, balance_after,
+                                decimals):
+    """Bandingkan delta saldo dalam satuan bulat presisi saldo.
+
+    Saldo Kronaz/Aviso berpresisi kopeck (decimals=2) sementara reward
+    bisa berpresisi mikro-RUB (mis. Crane 0,020028 RUB): situs
+    mengkredit reward itu sebagai kopeck utuh (0,02), jadi ambang
+    float `reported - 1e-9` mustahil tercapai dan klaim yang masuk
+    divonis UNVERIFIED (bukti live 8 Des 2026 16:51 WIB: delta 0,02
+    vs ambang 0,020027999). floor() pada reported: situs terbukti
+    membulatkan KE BAWAH ke kopeck (0,020028 -> 0,02, bukan 0,03 —
+    round-half-up salah karena menuntut 0,03 untuk reward 0,025xxx
+    padahal situs bisa mengkredit 0,02). `+ 1e-9` di dalam floor
+    hanya menetralkan galat float (0,29*100 = 28,999999999999996).
+    max(..., 1): reported < 1 satuan tetap wajib ada delta >= 1
+    satuan — tanpa guard ini delta 0 lolos untuk reward sub-satuan.
+    -> True kalau delta mencukupi."""
+    unit = 10 ** decimals
+    delta_units = (round(balance_after * unit)
+                   - round(balance_before * unit))
+    if reported is None:
+        return delta_units > 0
+    reported_units = math.floor(reported * unit + 1e-9)
+    return delta_units >= max(reported_units, 1) and delta_units > 0
+
+
+def verify_reward(reported, balance_before, balance_after, raw_status,
+                  decimals=None):
     """-> "VERIFIED" | "ZERO_REWARD" | "UNVERIFIED" | "FAILED".
 
     1. rawStatus mengandung "fail" / diawali "unknown" / "timeout" -> FAILED.
@@ -3509,6 +3537,13 @@ def verify_reward(reported, balance_before, balance_after, raw_status):
        -> VERIFIED.
     4. Selain itu -> UNVERIFIED (status "done" saja TIDAK PERNAH dihitung
        sebagai pemasukan — perbaikan bug kritis APK v1.4.0).
+
+    decimals: presisi saldo dalam desimal (mis. 2 untuk Kronaz/Aviso
+    yang saldonya kopeck). Kalau diisi, perbandingan memakai
+    _delta_sufficient_quantized (aritmetika integer satuan saldo)
+    karena reward mikro-RUB dikredit situs sebagai kopeck utuh.
+    None (default) = perbandingan float lama — dipakai Satoshion
+    (saldo sats 4 desimal) dan SeoFast; JANGAN isi 2 untuk mereka.
     """
     status = (raw_status or "").strip().lower()
     if "fail" in status or status.startswith("unknown") or status.startswith("timeout"):
@@ -3517,12 +3552,18 @@ def verify_reward(reported, balance_before, balance_after, raw_status):
         return "ZERO_REWARD"
     if balance_before is None or balance_after is None:
         return "UNVERIFIED"
+    if decimals is not None:
+        if _delta_sufficient_quantized(reported, balance_before,
+                                       balance_after, decimals):
+            return "VERIFIED"
+        return "UNVERIFIED"
     if balance_after - balance_before >= reported - EPSILON:
         return "VERIFIED"
     return "UNVERIFIED"
 
 
-def verify_task_reward(reported, balance_before, balance_after):
+def verify_task_reward(reported, balance_before, balance_after,
+                       decimals=None):
     """Verifikasi reward task (Wheel/Hack/Faucet) dari DELTA SALDO —
     porting ClaimEngine.kt verifyTaskReward (aturan SAMA PERSIS dengan
     APK v2.0.4). Task tidak punya endpoint status terpisah seperti
@@ -3536,12 +3577,22 @@ def verify_task_reward(reported, balance_before, balance_after):
       delta > epsilon (reported = delta, angka dari saldo itu sendiri),
       kalau tidak UNVERIFIED.
     - Saldo tidak terbaca -> UNVERIFIED (kecuali reported <= 0).
+
+    decimals: lihat verify_reward — isi 2 untuk Kronaz/Aviso
+    (saldo kopeck, reward bisa mikro-RUB); None (default) untuk
+    Satoshion (sats 4 desimal) dan SeoFast.
     """
     if reported is not None and reported <= 0.0:
         return (0.0, "ZERO_REWARD")
     if balance_before is None or balance_after is None:
         return (reported if reported is not None else 0.0, "UNVERIFIED")
     delta = balance_after - balance_before
+    if decimals is not None:
+        if _delta_sufficient_quantized(reported, balance_before,
+                                       balance_after, decimals):
+            return (reported if reported is not None else delta,
+                    "VERIFIED")
+        return (reported if reported is not None else 0.0, "UNVERIFIED")
     if reported is not None:
         if delta >= reported - EPSILON:
             return (reported, "VERIFIED")
@@ -3551,14 +3602,19 @@ def verify_task_reward(reported, balance_before, balance_after):
     return (0.0, "UNVERIFIED")
 
 
-def _balance_delta_sufficient(balance_after, balance_before, reported):
+def _balance_delta_sufficient(balance_after, balance_before, reported,
+                              decimals=None):
     """Apakah delta saldo sudah cukup untuk memverifikasi reward?
     reported <= 0 -> delta tidak dibutuhkan (ZERO_REWARD).
-    Saldo tidak terbaca -> tidak cukup (layak dibaca ulang)."""
+    Saldo tidak terbaca -> tidak cukup (layak dibaca ulang).
+    decimals: lihat verify_reward — isi 2 untuk Kronaz/Aviso."""
     if balance_after is None or balance_before is None:
         return False
     if reported is not None and reported <= 0:
         return True
+    if decimals is not None:
+        return _delta_sufficient_quantized(reported, balance_before,
+                                           balance_after, decimals)
     delta = balance_after - balance_before
     if reported is not None:
         return delta >= reported - EPSILON
@@ -3566,7 +3622,7 @@ def _balance_delta_sufficient(balance_after, balance_before, reported):
 
 
 def reread_balance_after(read_fn, balance_before, reported,
-                         sleep_fn=None):
+                         sleep_fn=None, decimals=None):
     """Baca saldo sesudah klaim, dengan baca-ulang kalau bacaan pertama
     belum menunjukkan delta reward (saldo basi — lihat konstanta
     BALANCE_VERIFY_* di atas).
@@ -3575,6 +3631,8 @@ def reread_balance_after(read_fn, balance_before, reported,
     nilai cache). Kalau balance_before None, tidak ada yang bisa
     dibandingkan — kembalikan bacaan pertama apa adanya.
     sleep_fn(detik) -> False = berhenti (stop diminta).
+    decimals: presisi saldo (2 untuk Kronaz/Aviso) — diteruskan ke
+    _balance_delta_sufficient; None = perbandingan float lama.
     -> (balance_after, jumlah_baca_ulang). Kalau semua bacaan tetap
     tanpa delta, kembalikan bacaan terakhir (pemanggil tetap
     UNVERIFIED — tidak ada VERIFIED palsu)."""
@@ -3584,7 +3642,7 @@ def reread_balance_after(read_fn, balance_before, reported,
     rereads = 0
     while rereads < BALANCE_VERIFY_REREADS:
         if _balance_delta_sufficient(balance_after, balance_before,
-                                     reported):
+                                     reported, decimals):
             break
         if sleep_fn is not None and not sleep_fn(BALANCE_VERIFY_DELAY_S):
             break
@@ -4391,10 +4449,11 @@ class AvisoEngine:
     def _verify_balance_after(self, balance_before, reported):
         """Saldo sesudah klaim + baca-ulang kalau bacaan pertama basi
         (lihat reread_balance_after). GET / baru tiap bacaan.
-        -> balance_after (atau None)."""
+        Saldo Aviso RUB 2 desimal -> decimals=2 (kuantisasi kopeck,
+        v4.3.5). -> balance_after (atau None)."""
         balance_after, rereads = reread_balance_after(
             self.client.fetch_balance, balance_before, reported,
-            self._sleep_interruptible)
+            self._sleep_interruptible, decimals=2)
         self._set_balance(balance_after)
         if rereads:
             self.emit(f"Saldo sesudah klaim dibaca ulang {rereads}x "
@@ -4602,7 +4661,7 @@ class AvisoEngine:
                 balance_after = self._verify_balance_after(
                     balance_before, reported)
                 rep, ver = verify_task_reward(reported, balance_before,
-                                              balance_after)
+                                              balance_after, decimals=2)
                 self._record_task("surf", rep, balance_before,
                                   balance_after, ver, f"surf: {msg[:120]}",
                                   None if ver == "VERIFIED"
@@ -4650,7 +4709,7 @@ class AvisoEngine:
                 balance_after = self._verify_balance_after(
                     balance_before, reported)
                 rep, ver = verify_task_reward(reported, balance_before,
-                                              balance_after)
+                                              balance_after, decimals=2)
                 self._record_task("youtube", rep, balance_before,
                                   balance_after, ver,
                                   f"youtube: {msg[:120]}",
@@ -5256,10 +5315,12 @@ class KronazEngine:
     def _verify_balance_after(self, balance_before, reported):
         """Saldo sesudah klaim + baca-ulang kalau bacaan pertama basi
         (lihat reread_balance_after). GET /api/me baru tiap bacaan.
-        -> balance_after (atau None)."""
+        Saldo Kronaz RUB 2 desimal -> decimals=2 (kuantisasi kopeck,
+        v4.3.5). -> balance_after (atau None)."""
         balance_after, rereads = reread_balance_after(
             lambda: KronazClient.balance_rub(self.client.me()),
-            balance_before, reported, self._sleep_interruptible)
+            balance_before, reported, self._sleep_interruptible,
+            decimals=2)
         self._set_balance(balance_after)
         if rereads:
             self.emit(f"Saldo sesudah klaim dibaca ulang {rereads}x "
@@ -5476,7 +5537,7 @@ class KronazEngine:
         done = bool(st and (st["reward_rub"] or 0) > 0)
         rep = st["reward_rub"] if st else reported
         ver_reported, ver = verify_task_reward(rep, balance_before,
-                                               balance_after)
+                                               balance_after, decimals=2)
         if finish_error is None and done and ver == "VERIFIED":
             self.waiting_reason = None
             self._record_task("crane", ver_reported, balance_before,
@@ -5576,7 +5637,7 @@ class KronazEngine:
         balance_after = self._verify_balance_after(balance_before,
                                                    reported)
         ver_reported, ver = verify_task_reward(reported, balance_before,
-                                               balance_after)
+                                               balance_after, decimals=2)
         if ver == "VERIFIED":
             self._record_task("surfing", ver_reported, balance_before,
                               balance_after, ver,
@@ -5678,7 +5739,7 @@ class KronazEngine:
                 return (False, "stop")
         balance_after = self._verify_balance_after(balance_before, None)
         ver_reported, ver = verify_task_reward(None, balance_before,
-                                               balance_after)
+                                               balance_after, decimals=2)
         if ver == "VERIFIED":
             self._record_task("youtube", ver_reported, balance_before,
                               balance_after, ver,
@@ -7303,7 +7364,7 @@ def health():
     snap["seofast"] = seofast_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.3.4",
+        "version": "4.3.5",
         **snap,
     })
 

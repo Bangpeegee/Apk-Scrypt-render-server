@@ -4,6 +4,32 @@ Tanggal: 8 Des 2026. Lokasi: `~/workspace/satoshion-server-render/`.
 Perintah: `python3 -m unittest test_server -v`
 (python 3.12.3, venv Flask 3.1.0 / requests 2.32.3 / gunicorn 23.0.0).
 
+## v4.3.5 — Perbaikan verifier Kronaz: reward mikro-RUB dikuantisasi ke kopeck (8 Des 2026, ~17:00 WIB)
+
+| Bagian | Hasil |
+|---|---|
+| Unit test (mock penuh, tanpa klaim sungguhan) | **302/302 PASS** (~19 dtk) — naik dari 294 (v4.3.4) setelah **8 test baru** (1 `TestRewardVerifier` + 6 `TestVerifyTaskReward` + 1 `TestBalanceReread`); 4 test pengunci versi diperbarui `"4.3.4"` → `"4.3.5"`; Satoshion/Aviso/Kronaz/SeoFast tidak regresi |
+| Penyebab | **TERBUKTI dari kode + angka live** — klaim Crane 16:51:55 WIB: reward 0,020028 RUB (mikro, 6 desimal), saldo 0,31 → 0,33, delta 0,02. Verifier lama: `delta >= reported - EPSILON` (`EPSILON = 1e-9`) → ambang 0,020027999; 0,02 < ambang → UNVERIFIED. Kekurangan 0,000028 RUB = 28.000× EPSILON. Akar: reward berpresisi mikro-RUB (`micro_to_rub`, `KRONAZ_MICRO = 1.000.000`), saldo berpresisi kopeck (`balance_rub`, /100). Situs mengkredit 0,020028 sebagai 2 kopeck utuh (0,02). **BUKAN timing:** reread sudah menghabiskan 2 baca-ulang dan bacaan akhir 0,33 tetap gagal pada tes yang sama — menambah reread/delay tidak akan pernah memperbaiki ini |
+| Push / deploy | **DILAKUKAN** — push ke repo `Bangpeegee/Apk-Scrypt-render-server`, commit (lihat bawah); Railway auto-deploy jalan; engine tetap STOPPED |
+
+### Yang diubah (`server.py`)
+
+- **Helper baru `_delta_sufficient_quantized(reported, balance_before, balance_after, decimals)`**: bandingkan dalam satuan bulat presisi saldo (aritmetika integer). `reported_units = floor(reported * unit + 1e-9)` — floor karena situs terbukti membulatkan KE BAWAH ke kopeck (0,020028 → 0,02, bukan 0,03; round-half-up salah karena menuntut 0,03 untuk reward 0,025xxx padahal situs bisa mengkredit 0,02); `+ 1e-9` hanya menetralkan galat float (0,29*100 = 28,999999999999996). `delta_units = round(after*unit) - round(before*unit)`. `verified = delta_units >= max(reported_units, 1) and delta_units > 0` — guard `max(..., 1)`: reported < 1 satuan tetap wajib ada delta >= 1 satuan, tanpa guard ini delta 0 lolos untuk reward sub-satuan.
+- **`verify_reward(..., decimals=None)`**, **`verify_task_reward(..., decimals=None)`**, **`_balance_delta_sufficient(..., decimals=None)`**, **`reread_balance_after(..., decimals=None)`**: parameter presisi per-bot. `decimals=None` (default) = perbandingan float lama; `decimals=2` = kuantisasi kopeck.
+- **Batas (sengaja): kuantisasi HANYA untuk jalur saldo 2 desimal — Kronaz + Aviso (`decimals=2`)**: `KronazEngine._verify_balance_after` + `verify_task_reward` di `run_crane_once`, Surfing, YouTube; `AvisoEngine._verify_balance_after` + `verify_task_reward` di Surf dan YouTube. **Satoshion (saldo sats 4 desimal) dan SeoFast TIDAK diubah** — tetap `decimals=None`, aturan float lama.
+- **Versi:** `"4.3.4"` → `"4.3.5"` (`server.py` endpoint `GET /`, `README.md`, `test_server.py`).
+
+### Test baru (8)
+
+- `TestVerifyTaskReward` (6): `test_kronaz_crane_subkopeck_reward_verified` — `verify_task_reward(0.020028, 0.31, 0.33, decimals=2)` → VERIFIED (jalur lama tanpa decimals tetap UNVERIFIED — mendokumentasikan bug); `test_kronaz_crane_no_credit_stays_unverified` — (0.31→0.31) dan (0.31→None) tetap UNVERIFIED; `test_kronaz_crane_partial_kopeck_stays_unverified` — 0.31→0.32 (1 dari 2 kopeck) tetap UNVERIFIED; `test_kopeck_floor_not_round_half_up` — reward 0,025 + delta 2 kop → VERIFIED, delta 1 kop → UNVERIFIED; `test_sub_unit_reward_still_needs_one_unit_delta` — reward 0,005 + delta 0 → UNVERIFIED, delta 1 kop → VERIFIED; `test_kopeck_reported_none_uses_delta_units` — reported None + delta 2 kop → VERIFIED (reported = 0,02).
+- `TestRewardVerifier` (1): `test_kopeck_quantized_subkopeck_reward` — `verify_reward(0.020028, 0.31, 0.33, "done", decimals=2)` → VERIFIED; 0.32/0.31 → UNVERIFIED.
+- `TestBalanceReread` (1): `test_reread_breaks_on_fresh_kopeck_delta` — bacaan [0.31, 0.33] dengan `decimals=2` → after 0,33, **rereads 1** (dulu 2 dan tetap UNVERIFIED), lalu `verify_task_reward` → VERIFIED.
+
+### Yang masih belum terverifikasi live
+
+- Klaim Crane nyata sesudah deploy v4.3.5 harus tercatat VERIFIED (bukan `(failed)` "reward tidak terverifikasi dari saldo") — butuh deploy + tekan Start Kronaz dan amati log/riwayat; engine tetap STOPPED saat push.
+- Catatan follow-up (bukan ronde ini): cek inline Mining Claim Kronaz (`delta >= expected_rub - EPSILON`, `server.py` ~baris 5823) — `expected_rub` di sana sudah kopeck utuh (`expected_kopeck / 100.0`) jadi tidak kena bug sub-kopeck, tapi kalau suatu hari ekspektasi jadi mikro-RUB, pakai helper yang sama.
+
 ## v4.3.4 — Dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR (8 Des 2026, ~16:25 WIB)
 
 | Bagian | Hasil |

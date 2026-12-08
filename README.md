@@ -303,7 +303,7 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 - Field **`health`** top-level mempertimbangkan **ketiga** engine
   (saat v4.2; sejak v4.3 **keempat** engine — tambah SeoFast):
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, ATAU
-  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.4"`,
+  Kronaz. `version` saat v4.2 adalah `"4.2.0"` (sekarang `"4.3.5"`,
   lihat bagian Engine SeoFast dan perbaikan Crane v4.3.1 di atas).
 - Halaman `/status` tambah kartu **ENGINE KRONAZ** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
@@ -333,6 +333,15 @@ jenis tidak menghentikan jenis lain dan tidak menambah
 - **Mining Collect tidak menambah RUB langsung** — RUB masuk saat
   settlement ronde (00:00/12:00 MSK). Jangan salah baca angka blok
   sebagai RUB.
+- **Verifier kopeck (v4.3.5)** — klaim Crane 8 Des 2026 16:51 WIB
+  (reward 0,020028 RUB, saldo 0,31 → 0,33) sempat divonis UNVERIFIED
+  karena verifier lama menuntut delta >= 0,020027999 (ambang float
+  `reported - 1e-9`), padahal situs mengkredit reward mikro-RUB
+  sebagai kopeck utuh (0,02). Sejak v4.3.5, Kronaz + Aviso
+  memverifikasi dalam kopeck bulat (`floor(reported*100)` vs
+  delta kopeck, minimal 1 kopeck) lewat parameter `decimals=2` di
+  `verify_reward` / `verify_task_reward` / `_balance_delta_sufficient` /
+  `reread_balance_after`. Satoshion (sats 4 desimal) tidak diubah.
 
 ## Engine SeoFast — bot #4 (Surfing + Surat + Transitions + YouTube) — v4.3.0, 8 Des 2026
 
@@ -411,7 +420,7 @@ menambah `consecutive_fails` utama (hanya login yang menambahnya).
   `status` bisa `"blocked"` (Yandex SmartCaptcha).
 - Field **`health`** top-level mempertimbangkan **keempat** engine:
   `"degraded"` kalau ada blocked/failed di Satoshion, Aviso, Kronaz,
-  ATAU SeoFast. `version` sekarang `"4.3.4"`.
+  ATAU SeoFast. `version` sekarang `"4.3.5"`.
 - Halaman `/status` tambah kartu **ENGINE SEOFAST** (status, saldo RUB,
   klaim, rincian per jenis tugas + baris TIDAK DIDUKUNG untuk
   Tests/Tasks/VK-Telegram-TikTok, log SeoFast, tombol Start/Stop
@@ -832,7 +841,7 @@ Supaya error langsung ketahuan tanpa membaca log panjang:
   (engine Aviso), v4.2.0 (engine Kronaz, bot #3), dan v4.3.0 (engine
   SeoFast, bot #4) + v4.3.1 (perbaikan Crane Kronaz) + v4.3.2
   (kunjungan pra-login SeoFast) + v4.3.3 (perbaikan baca saldo
-  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR).** Sisi APK (Aviso
+  SeoFast + penolakan start Surfing dilaporkan apa adanya) + v4.3.4 (dead-task SeoFast + jeda panjang pass mati; S1 saldo BLOKIR) + v4.3.5 (perbaikan verifier Kronaz/Aviso: reward mikro-RUB dikuantisasi ke kopeck — klaim Crane 0,020028 RUB yang masuk tidak lagi divonis UNVERIFIED).** Sisi APK (Aviso
   sebagai bot #2, v2.1.0) masih dibangun terpisah; bot kelima dan
   seterusnya menunggu script dari user.
 
