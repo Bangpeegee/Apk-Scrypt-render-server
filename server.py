@@ -185,6 +185,22 @@ Python yang jalan di Render free tier:
     kontrol POST /rollercoin/control (start/stop/request_code/code/
     set_games/toggle) + tombol di /status. TIDAK ADA auto-beli
     miner / auto-withdraw / referral.
+  - v4.5.1: perbaikan proxy Tab Web (laporan "Gk merespon" 9 Des
+    2026 18:06 WIB — login tampil kunci i18n mentah, tombol
+    CONTINUE spinner, halaman NOTFOUND): route origin /api/*,
+    /locales/*, /fav/*, /pwa/*, /_next/*, /manifest.json dan
+    /static/* (via before_request — route /static bawaan Flask
+    membayangi route buatan) meneruskan request origin-relatif
+    WebView ke rollercoin.com; POST meneruskan RAW body + Content-
+    Type (JSON email-auth tidak lagi jadi body kosong); Cookie
+    diteruskan dan Set-Cookie diteruskan dengan Domain= dibuang;
+    respons teks JS/CSS/JSON ditulis ulang (URL absolut
+    rollercoin.com -> /rollercoin/web/__host__/...); route
+    /rollercoin/web/ (trailing slash) eksplisit; rewrite HTML
+    juga untuk atribut content=. Akar masalah terverifikasi live
+    dengan curl: /api/auth/captcha-status via proxy root = 404
+    Flask, via /rollercoin/web/api/... = 400 (jawaban RollerCoin
+    sendiri).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -228,7 +244,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin
 
 import requests
-from flask import Flask, jsonify, redirect, request
+from flask import Flask, Response, jsonify, redirect, request
 
 # --------------------------------------------------------------------------
 # Konstanta
@@ -9356,9 +9372,12 @@ ROLLERCOIN_UNVERIFIED = [
                "user-power-data; endpoint refresh khusus belum "
                "terverifikasi."},
     {"key": "web-proxy-spa",
-     "reason": "Proxy Tab Web (/rollercoin/web) meneruskan halaman "
-               "awal + navigasi dasar; interaksi penuh SPA (mis. "
-               "drag-and-drop tata letak miner) belum terverifikasi."},
+     "reason": "Proxy Tab Web (/rollercoin/web + route origin /api, "
+               "/locales, /static, /fav, /pwa, /_next) meneruskan "
+               "halaman + API + locale + aset dengan body JSON, "
+               "cookie (Domain= dibuang), dan rewrite JS/CSS; "
+               "interaksi penuh SPA (mis. drag-and-drop tata letak "
+               "miner) dan WebSocket game belum terverifikasi."},
 ]
 _POWER_UNITS = {"gh/s": 1.0, "th/s": 1e3, "ph/s": 1e6, "eh/s": 1e9}
 
@@ -10242,7 +10261,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.0",
+        "version": "4.5.1",
         **snap,
     })
 
@@ -10571,6 +10590,13 @@ def _rollercoin_rewrite_html(html):
                   r"\1" + base + "/", html)
     html = re.sub(r"((?:href|src|action)\s*=\s*')/(?!/|rollercoin/web)",
                   r"\1" + base + "/", html)
+    # (3b) Root-relative content="..." (og:image, dll.) — bukan
+    # href/src/action, jadi lolos dari rewrite (3) dan nyasar ke
+    # Flask 404 (temuan Tab Web 9 Des 2026).
+    html = re.sub(r'((?:content)\s*=\s*")/(?!/|rollercoin/web)',
+                  r"\1" + base + "/", html)
+    html = re.sub(r"((?:content)\s*=\s*')/(?!/|rollercoin/web)",
+                  r"\1" + base + "/", html)
     # (4) JSON-LD RollerCoin sendiri kadang berisi URL cacat
     # "https://rollercoin.comhttps://productionassets..." (ditemukan
     # live 9 Des 2026, 7x di homepage) — gabungkan prefix ganda.
@@ -10578,18 +10604,207 @@ def _rollercoin_rewrite_html(html):
     return html
 
 
+def _rollercoin_rewrite_text(text):
+    """Tulis ulang URL absolut rollercoin.com di teks non-HTML
+    (JS/CSS/JSON): host utama -> /rollercoin/web, subdomain ->
+    /rollercoin/web/__host__/<host>. JS sebelumnya dilewat mentah,
+    jadi URL absolut di JS (static.*, captcha.*, productionassets.*)
+    dimuat langsung dari HP (IP bocor ke CDN/captcha) dan widget
+    captcha tidak lewat proxy. wss:// sengaja TIDAK diubah
+    (WebSocket tidak bisa lewat proxy HTTP Flask ini)."""
+    base = "/rollercoin/web"
+    text = text.replace("https://rollercoin.com", base)
+    text = text.replace("http://rollercoin.com", base)
+    text = text.replace("//rollercoin.com", base)
+    text = re.sub(
+        r'https?://([a-z0-9-]+\.)+rollercoin\.com',
+        lambda m: base + "/__host__/" + m.group(0).split("://", 1)[1],
+        text)
+    text = re.sub(
+        r'//([a-z0-9-]+\.)+rollercoin\.com',
+        lambda m: base + "/__host__/" + m.group(0)[2:],
+        text)
+    text = re.sub(r"(/rollercoin/web){2,}", base, text)
+    return text
+
+
+def _rollercoin_strip_cookie_domain(set_cookie):
+    """Buang atribut Domain= dari Set-Cookie RollerCoin: cookie itu
+    diterbitkan untuk .rollercoin.com, tapi WebView membukanya dari
+    origin Railway — cookie ber-Domain asing ditolak browser, jadi
+    sesi Tab Web tidak pernah tersimpan. Tanpa Domain=, cookie jadi
+    host-only untuk origin proxy (Railway) dan tersimpan normal."""
+    parts = [p.strip() for p in str(set_cookie).split(";")]
+    kept = [p for p in parts if not p.lower().startswith("domain=")]
+    return "; ".join(kept)
+
+
+def _rollercoin_rewrite_location(location):
+    """Location dari RollerCoin -> lokasi yang sama lewat proxy:
+    absolut rollercoin.com -> /rollercoin/web/..., relatif /...
+    -> /rollercoin/web/... (relatif dihitung dari root
+    rollercoin.com, BUKAN dari root Railway)."""
+    if not location:
+        return location
+    base = "/rollercoin/web"
+    if location.startswith("https://rollercoin.com"):
+        return base + location[len("https://rollercoin.com"):]
+    if location.startswith("http://rollercoin.com"):
+        return base + location[len("http://rollercoin.com"):]
+    m = re.match(r'https?://([a-z0-9-]+\.)+rollercoin\.com(/.*)?$',
+                 location)
+    if m:
+        rest = location.split("://", 1)[1]
+        host, _, tail = rest.partition("/")
+        return base + "/__host__/" + host + ("/" + tail if tail else "")
+    if location.startswith("/") and not location.startswith(base):
+        return base + location
+    return location
+
+
+def _rollercoin_proxy_request(target_url):
+    """Teruskan satu request WebView ke RollerCoin dan kembalikan
+    respons Flask. Dipakai /rollercoin/web/* dan route origin
+    (/api/*, /locales/*, ...). Perbedaan dari proxy v4.5.0:
+    - POST/PUT meneruskan RAW body + Content-Type (sebelumnya
+      request.form.to_dict() — POST JSON email-auth jadi body
+      kosong).
+    - Cookie request diteruskan; Set-Cookie respons diteruskan
+      dengan Domain= dibuang (lihat helper di atas).
+    - Location + Cache-Control diteruskan (Location ditulis ulang
+      ke proxy).
+    - Respons teks (HTML/JS/CSS/JSON) ditulis ulang supaya URL
+      absolut rollercoin.com lewat proxy; biner (gambar/font)
+      dilewat apa adanya."""
+    if not _status_authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    client = rollercoin_engine._get_client()
+    headers = {}
+    ua = request.headers.get("User-Agent")
+    if ua:
+        headers["User-Agent"] = ua
+    accept = request.headers.get("Accept")
+    if accept:
+        headers["Accept"] = accept
+    lang = request.headers.get("Accept-Language")
+    if lang:
+        headers["Accept-Language"] = lang
+    cookie = request.headers.get("Cookie")
+    if cookie:
+        headers["Cookie"] = cookie
+    body = request.get_data() or None
+    ctype_in = request.headers.get("Content-Type")
+    if body is not None and ctype_in:
+        headers["Content-Type"] = ctype_in
+    try:
+        if request.method == "POST":
+            resp = client.session.post(target_url, data=body,
+                                       headers=headers, timeout=30)
+        else:
+            resp = client.session.get(target_url, headers=headers,
+                                      timeout=30)
+    except Exception as exc:
+        return jsonify({"error": f"proxy ke RollerCoin gagal: {exc}"}), 502
+    raw_headers = getattr(resp, "headers", {}) or {}
+    ctype = (raw_headers.get("Content-Type", "")
+             if hasattr(raw_headers, "get") else "")
+    raw = resp.content if hasattr(resp, "content") else b""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    text_like = ("text/html" in ctype or "javascript" in ctype
+                 or "text/css" in ctype or "json" in ctype
+                 or "text/plain" in ctype or "xml" in ctype)
+    if text_like:
+        try:
+            text = raw.decode("utf-8")
+        except Exception:
+            text = raw.decode("utf-8", "replace")
+        if "text/html" in ctype:
+            text = _rollercoin_rewrite_html(text)
+        else:
+            text = _rollercoin_rewrite_text(text)
+        raw = text.encode("utf-8")
+    out = Response(raw, status=resp.status_code)
+    out.headers["Content-Type"] = ctype or "application/octet-stream"
+    cookies = []
+    try:
+        if hasattr(raw_headers, "getlist"):
+            cookies = raw_headers.getlist("Set-Cookie")
+    except Exception:
+        cookies = []
+    if not cookies:
+        single = (raw_headers.get("Set-Cookie")
+                  if hasattr(raw_headers, "get") else None)
+        cookies = [single] if single else []
+    for c in cookies:
+        out.headers.add("Set-Cookie",
+                        _rollercoin_strip_cookie_domain(c))
+    loc = (raw_headers.get("Location")
+           if hasattr(raw_headers, "get") else None)
+    if loc:
+        out.headers["Location"] = _rollercoin_rewrite_location(loc)
+    cc = (raw_headers.get("Cache-Control")
+          if hasattr(raw_headers, "get") else None)
+    if cc:
+        out.headers["Cache-Control"] = cc
+    return out
+
+
+@app.before_request
+def _rollercoin_static_before_request():
+    """Route /static bawaan Flask membayangi route /static buatan
+    (terverifikasi 9 Des 2026: selalu 404), jadi request /static/*
+    dari WebView (mis. /static/img/icon/hamster.svg) dicegat di sini
+    dan di-proxy ke rollercoin.com. Server ini tidak punya file
+    statis sendiri (tidak ada folder static/), jadi tidak ada yang
+    tertimpa."""
+    if request.path == "/static" or request.path.startswith("/static/"):
+        if not _status_authorized():
+            return jsonify({"error": "unauthorized"}), 401
+        target = ROLLERCOIN_HOST + request.path
+        if request.query_string:
+            target += ("?" + request.query_string.decode("utf-8",
+                                                          "replace"))
+        return _rollercoin_proxy_request(target)
+    return None
+
+
+@app.route("/api/<path:subpath>", methods=["GET", "POST"])
+@app.route("/locales/<path:subpath>", methods=["GET", "POST"])
+@app.route("/fav/<path:subpath>", methods=["GET", "POST"])
+@app.route("/pwa/<path:subpath>", methods=["GET", "POST"])
+@app.route("/_next/<path:subpath>", methods=["GET", "POST"])
+@app.route("/manifest.json", methods=["GET"])
+def rollercoin_origin_proxy(subpath=""):
+    """Request origin-relatif dari WebView Tab Web: JS RollerCoin
+    memanggil /api/* (captcha-status, email-auth, ...),
+    /locales/* (file terjemahan i18n), /fav/*, /pwa/*, /_next/*
+    secara relatif terhadap origin — origin WebView adalah host
+    Railway, jadi tanpa route ini semuanya 404 di Flask: tombol
+    CONTINUE spinner selamanya, kunci i18n mentah (LOGIN.ROLLER-
+    COINLOGIN, signUp.email, ...), gambar rusak. Diteruskan apa
+    adanya ke rollercoin.com (host yang sama)."""
+    target = ROLLERCOIN_HOST + request.path
+    if request.query_string:
+        target += "?" + request.query_string.decode("utf-8", "replace")
+    return _rollercoin_proxy_request(target)
+
+
 @app.route("/rollercoin/web", methods=["GET", "POST"])
+@app.route("/rollercoin/web/", methods=["GET", "POST"])
 @app.route("/rollercoin/web/<path:subpath>", methods=["GET", "POST"])
 def rollercoin_web(subpath=""):
-    """Proxy Tab Web RollerCoin lewat server (v4.5.0): APK menampilkan
+    """Proxy Tab Web RollerCoin lewat server (v4.5.1): APK menampilkan
     halaman ini DI DALAM APK — bukan browser HP, bukan WebView
     langsung ke rollercoin.com. RollerCoin hanya melihat IP server.
     Sesi login server dipakai (cookie dari engine). Dilindungi
     STATUS_TOKEN kalau di-set.
-    BATAS JUJUR: halaman awal + navigasi dasar; interaksi penuh SPA
-    (mis. drag-and-drop tata letak miner) belum terverifikasi."""
-    if not _status_authorized():
-        return jsonify({"error": "unauthorized"}), 401
+    Route /rollercoin/web/ (trailing slash) eksplisit: converter
+    <path:> tidak cocok string kosong, jadi tanpa route ini Flask
+    menjawab 404 (temuan Tab Web 9 Des 2026).
+    BATAS JUJUR: halaman awal + navigasi dasar + API/locale lewat
+    route origin di atas; interaksi penuh SPA (mis. drag-and-drop
+    tata letak miner) dan WebSocket game belum terverifikasi."""
     # Subdomain via __host__: /rollercoin/web/__host__/<host>/<path>.
     # HANYA host *.rollercoin.com — bukan open proxy.
     target_host = ROLLERCOIN_HOST
@@ -10604,23 +10819,8 @@ def rollercoin_web(subpath=""):
         path = "/" + tail
     if request.query_string:
         path += "?" + request.query_string.decode("utf-8", "replace")
-    client = rollercoin_engine._get_client()
-    url = target_host + path
-    try:
-        if request.method == "POST":
-            resp = client.session.post(
-                url, data=request.form.to_dict(), timeout=30)
-        else:
-            resp = client.session.get(url, timeout=30)
-    except Exception as exc:
-        return jsonify({"error": f"proxy ke RollerCoin gagal: {exc}"}), 502
-    ctype = resp.headers.get("Content-Type", "") if hasattr(
-        resp, "headers") else ""
-    if "text/html" in ctype:
-        return (_rollercoin_rewrite_html(resp.text), resp.status_code,
-                {"Content-Type": "text/html; charset=utf-8"})
-    return (resp.content, resp.status_code,
-            {"Content-Type": ctype or "application/octet-stream"})
+    return _rollercoin_proxy_request(target_host + path)
+
 
 
 STATUS_HTML = """<!DOCTYPE html>

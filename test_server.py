@@ -917,7 +917,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.0")
+        self.assertEqual(data["version"], "4.5.1")
 
 
 class TestHealth(unittest.TestCase):
@@ -2642,7 +2642,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.0")
+        self.assertEqual(data["version"], "4.5.1")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4367,7 +4367,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.0")
+        self.assertEqual(data["version"], "4.5.1")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5843,7 +5843,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.0")
+        self.assertEqual(data["version"], "4.5.1")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6904,7 +6904,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.0")
+        self.assertEqual(data["version"], "4.5.1")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7261,7 +7261,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.0")
+        self.assertEqual(data["version"], "4.5.1")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -7326,6 +7326,179 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         client = server.app.test_client()
         r = client.get("/rollercoin/web/__host__/evil.example.com/x")
         self.assertEqual(r.status_code, 400)
+
+    def _stub_proxy_engine(self, handler):
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None, session=FakeSession(handler))
+        server.rollercoin_engine = eng
+        return eng
+
+    def test_origin_api_proxy_forwards_to_rollercoin(self):
+        # Tab Web "Gk merespon" 9 Des 2026: JS memanggil /api/*
+        # relatif terhadap origin WebView (host Railway) — tanpa
+        # route ini Flask menjawab 404 dan tombol CONTINUE spinner
+        # selamanya (live: /api/auth/captcha-status via proxy root
+        # = 404, via /rollercoin/web/api/... = 400 RollerCoin).
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen["method"] = method
+            seen["url"] = url
+            return FakeResponse('{"success":true,"data":{}}',
+                                headers={"Content-Type":
+                                         "application/json"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/api/auth/captcha-status"
+                       "?fingerprint=abc&action=auth")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("success", r.data.decode())
+        self.assertEqual(seen["method"], "GET")
+        self.assertEqual(
+            seen["url"],
+            "https://rollercoin.com/api/auth/captcha-status"
+            "?fingerprint=abc&action=auth")
+
+    def test_origin_locales_proxy_forwards(self):
+        # Kunci i18n mentah (LOGIN.ROLLERCOINLOGIN, signUp.email):
+        # file terjemahan di-fetch /locales/* relatif terhadap
+        # origin — tanpa route ini Flask 404.
+        def handler(method, url, **kwargs):
+            return FakeResponse('{"signUp.email":"Email"}',
+                                headers={"Content-Type":
+                                         "application/json"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/locales/auth/en.json?v=abc123")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("signUp.email", r.data.decode())
+
+    def test_origin_next_data_and_fav_proxy(self):
+        def handler(method, url, **kwargs):
+            return FakeResponse('{"pageProps":{}}',
+                                headers={"Content-Type":
+                                         "application/json"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/_next/data/abc123/en/sign-in.json")
+        self.assertEqual(r.status_code, 200)
+        r = client.get("/fav/rollercoin_favicon.ico")
+        self.assertEqual(r.status_code, 200)
+
+    def test_static_origin_proxy_via_before_request(self):
+        # Route /static bawaan Flask membayangi route buatan
+        # (terverifikasi: selalu 404) — /static/* dicegat di
+        # before_request. Gambar hamster.svg relatif jadi rusak
+        # di Tab Web tanpa ini.
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen["url"] = url
+            return FakeResponse(
+                "<svg></svg>",
+                headers={"Content-Type": "image/svg+xml"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/static/img/icon/hamster.svg?v=1.0.6")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            seen["url"],
+            "https://rollercoin.com/static/img/icon/hamster.svg"
+            "?v=1.0.6")
+
+    def test_web_proxy_trailing_slash_200(self):
+        # /rollercoin/web/ (trailing slash) sebelumnya Flask 404:
+        # converter <path:> tidak cocok string kosong.
+        def handler(method, url, **kwargs):
+            return FakeResponse("<html></html>",
+                                headers={"Content-Type": "text/html"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/rollercoin/web/")
+        self.assertEqual(r.status_code, 200)
+
+    def test_web_proxy_post_json_body_forwarded(self):
+        # POST proxy v4.5.0 memakai request.form.to_dict() —
+        # POST JSON email-auth jadi body kosong. Sekarang raw body
+        # + Content-Type diteruskan apa adanya.
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen["data"] = kwargs.get("data")
+            seen["ctype"] = kwargs.get("headers", {}).get("Content-Type")
+            return FakeResponse('{"success":true,"data":{}}',
+                                headers={"Content-Type":
+                                         "application/json"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        payload = {"mail": "a@b.c", "action": "auth"}
+        r = client.post("/rollercoin/web/api/auth/email-auth",
+                        json=payload)
+        self.assertEqual(r.status_code, 200)
+        # Flask test client mengurutkan key JSON (sort_keys), jadi
+        # bandingkan isi yang di-parse, bukan byte-per-byte.
+        self.assertEqual(json.loads(seen["data"].decode()), payload)
+        self.assertEqual(seen["ctype"], "application/json")
+
+    def test_web_proxy_forwards_set_cookie_without_domain(self):
+        # Set-Cookie ber-Domain=.rollercoin.com ditolak WebView
+        # (origin-nya Railway) — sesi Tab Web tidak pernah
+        # tersimpan. Domain= harus dibuang.
+        def handler(method, url, **kwargs):
+            return FakeResponse(
+                "<html></html>",
+                headers={"Content-Type": "text/html",
+                         "Set-Cookie": ("sess=abc; Domain=.rollercoin"
+                                        ".com; Path=/; Secure")})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/rollercoin/web/sign-in")
+        self.assertEqual(r.status_code, 200)
+        cookies = r.headers.getlist("Set-Cookie")
+        self.assertEqual(len(cookies), 1)
+        self.assertIn("sess=abc", cookies[0])
+        self.assertNotIn("Domain=", cookies[0])
+
+    def test_web_proxy_rewrites_js_absolute_hosts(self):
+        # JS sebelumnya dilewat mentah: URL absolut static.* /
+        # captcha.* di JS dimuat langsung dari HP (IP bocor) dan
+        # widget captcha tidak lewat proxy.
+        js = ('const a="https://static.rollercoin.com/img/x.gif";'
+              'const b="https://captcha.rollercoin.com/api";'
+              'const c="https://rollercoin.com/api/auth/x";'
+              'const d="wss://relay.walletconnect.org/1";')
+        out = server._rollercoin_rewrite_text(js)
+        self.assertIn("/rollercoin/web/__host__/static.rollercoin.com/"
+                      "img/x.gif", out)
+        self.assertIn("/rollercoin/web/__host__/captcha.rollercoin.com/"
+                      "api", out)
+        self.assertIn("/rollercoin/web/api/auth/x", out)
+        self.assertNotIn("https://static.rollercoin.com", out)
+        self.assertNotIn("https://captcha.rollercoin.com", out)
+        self.assertNotIn("https://rollercoin.com", out)
+        self.assertIn("wss://relay.walletconnect.org/1", out)
+
+    def test_web_proxy_rewrite_html_content_attr(self):
+        html = ('<meta property="og:image" content="/fav/x.svg">'
+                '<meta property="og:image" '
+                'content="https://rollercoin.com/img.png">')
+        out = server._rollercoin_rewrite_html(html)
+        self.assertIn('content="/rollercoin/web/fav/x.svg"', out)
+        self.assertIn('content="/rollercoin/web/img.png"', out)
+
+    def test_web_proxy_host_captcha_allowed(self):
+        # Widget captcha di captcha.rollercoin.com harus lewat
+        # proxy __host__ (bukan diblokir sebagai host asing).
+        def handler(method, url, **kwargs):
+            return FakeResponse('{"ok":true}',
+                                headers={"Content-Type":
+                                         "application/json"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/rollercoin/web/__host__/captcha.rollercoin.com"
+                       "/api")
+        self.assertEqual(r.status_code, 200)
 
     def test_snapshot_unsupported_and_health_ok(self):
         eng = server.RollerCoinEngine()

@@ -1655,3 +1655,122 @@ kartu ENGINE ROLLERCOIN di `/status`. Env var baru:
 - Env var yang sudah disetel user di Railway: `ROLLERCOIN_EMAIL`
   (dan variabel lain); `ROLLERCOIN_ENABLED` biarkan `0` (start
   manual dari APK / `/status`).
+
+## v4.5.1 — Perbaikan proxy Tab Web "Gk merespon" (9 Des 2026)
+
+Laporan NealZz 18:06 WIB, 3 screenshot Tab Web via Railway:
+halaman login tampil kunci i18n mentah (`LOGIN.ROLLERCOINLOGIN`,
+`signUp.email`, `SIGNUP.CONTINUEWITHEMAIL`, `auth.logInWithGoogle`,
+`common.authBannerAlt`), tombol CONTINUE WITH EMAIL kadang cuma
+spinner dan tidak merespon, satu screenshot halaman
+`NOTFOUND.SUBTI` / `notFound.description` RollerCoin.
+
+### Akar masalah (terverifikasi live dengan curl, bukan tebakan)
+
+- JS RollerCoin (main-app `a8e03e97…`, chunk sign-in) memanggil API
+  secara RELATIF: `GET /api/auth/captcha-status?...`,
+  `POST /api/auth/email-auth` (body JSON), dan memuat terjemahan
+  dari `/locales/{{ns}}/{{lng}}.json` (i18next-http-backend).
+  Origin WebView adalah host Railway, jadi request itu mendarat di
+  Flask — yang tidak punya route `/api/*` / `/locales/*` — dan
+  dijawab 404. Bukti: `/api/auth/captcha-status` via proxy root =
+  404 Flask; via `/rollercoin/web/api/...` = 400 (jawaban RollerCoin
+  sendiri, artinya sampai ke RollerCoin). Akibat: captcha-status
+  tidak pernah sukses -> CONTINUE spinner selamanya; file i18n 404
+  -> kunci mentah; gambar relatif `/static/img/icon/hamster.svg`
+  404 -> gambar rusak.
+- POST proxy v4.5.0 memakai `request.form.to_dict()` — POST JSON
+  email-auth jadi body kosong.
+- Proxy membuang semua header request/respons: Cookie tidak
+  diteruskan, `Set-Cookie` tidak diteruskan (sesi WebView tidak
+  pernah tersimpan).
+- JS/CSS dilewat mentah tanpa rewrite: URL absolut `static.*`,
+  `captcha.*`, `productionassets.*` di JS dimuat langsung dari HP
+  (IP bocor) dan widget captcha tidak lewat proxy.
+- `/rollercoin/web/` (trailing slash) -> Flask 404 (converter
+  `<path:>` tidak cocok string kosong).
+
+### Perbaikan (`server.py`, versi `4.5.0` -> `4.5.1`)
+
+- Route origin baru: `/api/<path>`, `/locales/<path>`,
+  `/fav/<path>`, `/pwa/<path>`, `/_next/<path>`, `/manifest.json`
+  -> diteruskan ke `rollercoin.com` (path yang sama).
+- `/static/*` dicegat di `@app.before_request` (route `/static`
+  bawaan Flask membayangi route buatan — terverifikasi selalu 404).
+- `_rollercoin_proxy_request()` (dipakai semua route proxy):
+  meneruskan RAW body + Content-Type untuk POST, meneruskan
+  Cookie/Accept/Accept-Language/User-Agent, meneruskan `Set-Cookie`
+  dengan atribut `Domain=` dibuang (cookie `.rollercoin.com`
+  ditolak WebView yang origin-nya Railway), meneruskan
+  `Location` (ditulis ulang ke proxy) + `Cache-Control`, menulis
+  ulang respons teks (HTML via `_rollercoin_rewrite_html` yang
+  kini juga menangani atribut `content=`, JS/CSS/JSON via
+  `_rollercoin_rewrite_text` baru: URL absolut rollercoin.com ->
+  `/rollercoin/web/__host__/…`; `wss://` sengaja tidak diubah).
+- Route `/rollercoin/web/` (trailing slash) eksplisit.
+- `ROLLERCOIN_UNVERIFIED` entri `web-proxy-spa` diperbarui.
+
+### Test: 425/425 PASS (`python3 -m unittest test_server`, venv)
+
+- 10 test proxy baru (route origin /api + /locales + /_next +
+  /fav, /static via before_request, trailing slash 200, POST JSON
+  body diteruskan utuh, Set-Cookie tanpa Domain=, rewrite JS host
+  absolut + `wss://` tidak diubah, rewrite `content=`,
+  `captcha.rollercoin.com` diizinkan di `__host__`) + 5 asersi
+  versi lama di-update ke `4.5.1`.
+- 1 kegagalan saat pengerjaan (urutan key JSON di asersi test —
+  Flask test client mengurutkan key; asersi diubah ke parsed JSON).
+
+### Verifikasi live lokal (gunicorn, sebelum push)
+
+- `GET /` -> `version: 4.5.1`, key `rollercoin` ada, status `stopped`.
+- `GET /rollercoin/web/` (trailing slash) -> **200** (sebelumnya
+  Flask 404).
+- `GET /api/auth/captcha-status?fingerprint=…&action=auth` via
+  route origin baru -> **200 JSON asli RollerCoin**:
+  `{"success":true,"data":{"is_captcha_required":true,"challenge":
+  "8730c08a…","width":300,"height":300,"max_dots":5}}` — ini
+  panggilan pertama tombol CONTINUE; sebelumnya Flask 404.
+- `POST /api/auth/email-auth` (JSON, mail dummy `.invalid`) via
+  route origin -> **400** (jawaban validasi RollerCoin sendiri —
+  body JSON sampai ke RollerCoin; satu percobaan sempat 502
+  `ProxyError/RemoteDisconnected` sesaat, ulangan langsung 400 —
+  gangguan jaringan sesaat, bukan kode).
+- `GET /static/img/icon/hamster.svg` -> **200** (via
+  `before_request`).
+- `GET /rollercoin/web/sign-in` -> **200**.
+- JS `app-CqwYlGkp.js` via proxy: **0** URL absolut
+  `https://*.rollercoin.com` tersisa, **266** referensi
+  `/rollercoin/web/__host__/…`, `wss://relay.walletconnect.org`
+  tidak diubah.
+- `GET /locales/auth/en.json` via proxy -> **404** (sama seperti
+  langsung ke `rollercoin.com` — lihat "BELUM terverifikasi"
+  di bawah).
+
+### Deploy
+
+- Push file-file ini ke repo GitHub
+  `Bangpeegee/Apk-Scrypt-render-server` branch `main` (Railway
+  auto-deploy). Setelah deploy, cek `GET
+  https://web-production-0d1f2cb9.up.railway.app/` — harus ada key
+  `rollercoin` dan `"version": "4.5.1"`, dan
+  `/api/auth/captcha-status?fingerprint=x&action=auth` via proxy
+  root harus menjawab 400 (RollerCoin), bukan 404 Flask.
+
+### BELUM terverifikasi — jujur
+
+- File locale `/locales/auth/en.json` (dan semua varian ns yang
+  dicoba: `common`, `translation`, `login`, `signup`, `game`,
+  `home`, `profile`, `wallet`, `market`, `sign-in`) mengembalikan
+  404 dari `rollercoin.com` LANGSUNG (curl, dengan/tanpa cookie,
+  UA browser, header lengkap) — jadi lokasi persis file terjemahan
+  belum ditemukan dari luar. Route `/locales/*` di proxy
+  meneruskan request WebView apa adanya ke rollercoin.com, persis
+  seperti yang dilakukan browser langsung; verifikasi definitif
+  adalah Tab Web di HP (WebView dengan header + cookie browser
+  asli). Kalau di HP teks tetap mentah setelah deploy, berarti
+  RollerCoin memang tidak melayani locale lewat path itu dan perlu
+  trace jaringan dari WebView.
+- Login sungguhan lewat Tab Web (captcha -> kirim kode -> kode ->
+  power terbaca) dan submit skor game (`play_game()` masih
+  BLOCKED, encode belum di-reverse) tetap belum terverifikasi.

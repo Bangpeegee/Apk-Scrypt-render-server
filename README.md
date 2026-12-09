@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.0, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.1, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -622,6 +622,21 @@ resmi (tidak ada API publik):**
   `https://rollercoin.comhttps://productionassets…` yang ditemukan
   live). CSS lewat proxy HTTP 200. Host selain `*.rollercoin.com`
   ditolak (bukan open proxy).
+- **v4.5.1 — perbaikan proxy Tab Web** (laporan "Gk merespon"
+  9 Des 2026 18:06 WIB): route origin `/api/*`, `/locales/*`,
+  `/fav/*`, `/pwa/*`, `/_next/*`, `/manifest.json`, `/static/*`
+  (via `before_request` — route `/static` bawaan Flask membayangi
+  route buatan) meneruskan request origin-relatif WebView ke
+  rollercoin.com; POST meneruskan RAW body + Content-Type; Cookie
+  diteruskan dan `Set-Cookie` diteruskan dengan `Domain=` dibuang;
+  respons teks JS/CSS/JSON ditulis ulang (URL absolut
+  `rollercoin.com` -> `/rollercoin/web/__host__/…`); route
+  `/rollercoin/web/` (trailing slash) eksplisit. Akar masalah
+  terverifikasi live: `/api/auth/captcha-status` via proxy root =
+  404 Flask, via `/rollercoin/web/api/...` = 400 (jawaban
+  RollerCoin sendiri) — JS memanggil `/api/*` relatif terhadap
+  origin WebView (host Railway), jadi tanpa route origin tombol
+  CONTINUE spinner selamanya dan file i18n `/locales/*` 404.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**
