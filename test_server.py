@@ -116,6 +116,25 @@ class TestDecimalParsing(unittest.TestCase):
         self.assertIsNone(parse_decimal_lenient(None))
         self.assertIsNone(parse_decimal_lenient(True))
 
+    def test_parse_power_value(self):
+        # Angka polos = Gh/s (sama seperti tabel reward Lv1).
+        self.assertEqual(server.parse_power_value(1200), 1200.0)
+        self.assertEqual(server.parse_power_value(0), 0.0)
+        self.assertEqual(server.parse_power_value("1200"), 1200.0)
+        # String berformat (bukti live v4.5.7: total tidak terbaca
+        # padahal respons success) — koma, spasi, satuan, suffix.
+        self.assertEqual(server.parse_power_value("1,200"), 1200.0)
+        self.assertEqual(server.parse_power_value("1,200 Gh/s"), 1200.0)
+        self.assertEqual(server.parse_power_value("1.2K"), 1200.0)
+        self.assertEqual(server.parse_power_value("2.5 TH/s"), 2500.0)
+        self.assertAlmostEqual(
+            server.parse_power_value("1,200,000 H/s"), 0.0012)
+        self.assertEqual(server.parse_power_value({"power": "3,000"}),
+                         3000.0)
+        self.assertIsNone(server.parse_power_value(None))
+        self.assertIsNone(server.parse_power_value("abc"))
+        self.assertIsNone(server.parse_power_value({"weird": 1}))
+
     def test_json_number_field(self):
         self.assertEqual(json_number_field('{"balance": 2.2396}', "balance"), 2.2396)
         self.assertEqual(json_number_field('{"balance": "9554.1"}', "balance"), 9554.1)
@@ -917,7 +936,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.6")
+        self.assertEqual(data["version"], "4.5.7")
 
 
 class TestHealth(unittest.TestCase):
@@ -2642,7 +2661,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.6")
+        self.assertEqual(data["version"], "4.5.7")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4367,7 +4386,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.6")
+        self.assertEqual(data["version"], "4.5.7")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5843,7 +5862,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.6")
+        self.assertEqual(data["version"], "4.5.7")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6904,7 +6923,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.6")
+        self.assertEqual(data["version"], "4.5.7")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7119,6 +7138,98 @@ class TestRollerCoinClient(unittest.TestCase):
         self.assertIsNone(power)
         self.assertIsNone(balance)
         self.assertFalse(client.logged_in)
+
+    def test_fetch_power_parses_formatted_string_total(self):
+        # v4.5.7: total sebagai string berformat tetap terbaca.
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"games": "1,200", "miners": 0,
+                             "total": "1,200 Gh/s", "bonus": 0,
+                             "power": "1,200", "current_power": "1,200"}})
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        power, balance = client.fetch_power()
+        self.assertEqual(power, 1200.0)
+        self.assertEqual(client.last_games_power, 1200.0)
+        self.assertEqual(client.last_total_power, 1200.0)
+        self.assertTrue(client.logged_in)
+
+    def test_fetch_power_falls_back_to_games_when_total_missing(self):
+        # total null tapi games ada -> power tetap terbaca dari games.
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"games": 6552, "miners": 0, "total": None,
+                             "bonus": 0, "power": None,
+                             "current_power": None}})
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        power, _balance = client.fetch_power()
+        self.assertEqual(power, 6552.0)
+        self.assertEqual(client.last_games_power, 6552.0)
+        self.assertTrue(client.logged_in)
+
+    def test_fetch_power_logs_shape_when_total_and_games_unreadable(self):
+        # success=True tapi total/games tidak terbaca -> satu baris
+        # diagnostik bentuk respons (bukan sekadar None diam-diam).
+        msgs = []
+
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"total": {"weird": 1}, "games": None}})
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = server.RollerCoinClient(
+            lambda m: msgs.append(m), session=FakeSession(handler))
+        power, _balance = client.fetch_power()
+        self.assertIsNone(power)
+        self.assertTrue(client.logged_in)
+        shape = [m for m in msgs if "tidak terbaca" in m]
+        self.assertEqual(len(shape), 1)
+        self.assertIn("total", shape[0])
+        client.fetch_power()
+        self.assertEqual(len([m for m in msgs if "tidak terbaca" in m]),
+                         1)
+
+    def test_fetch_power_refreshes_token_on_401_then_retries(self):
+        # v4.5.7: access_token kedaluwarsa -> POST /api/auth/refresh
+        # -> ulangi user-power-data dengan token baru.
+        calls = {"power": 0}
+
+        def handler(method, url, **kwargs):
+            if "auth/refresh" in url:
+                self.assertEqual(
+                    kwargs.get("json", {}).get("refresh_token"), "r" * 30)
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"access_token": "new-access-token-1234567890",
+                             "refresh_token": "new-refresh-token-1234567890"}})
+            if "user-power-data" in url:
+                calls["power"] += 1
+                if calls["power"] == 1:
+                    return _rollercoin_api_json(
+                        {"success": False, "error": "unauthorized"},
+                        status_code=401)
+                return _rollercoin_api_json(ROLLERCOIN_POWER_OK)
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        client.access_token = "old-access-token-1234567890"
+        client.refresh_token = "r" * 30
+        power, _balance = client.fetch_power()
+        self.assertEqual(power, 1200.0)
+        self.assertTrue(client.logged_in)
+        self.assertEqual(client.access_token, "new-access-token-1234567890")
+        self.assertEqual(client.refresh_token,
+                         "new-refresh-token-1234567890")
+        self.assertEqual(calls["power"], 2)
 
     def test_api_sends_bearer_and_csrf_headers_when_token_set(self):
         # REGRESI v4.5.5: _api WAJIB mengirim Authorization Bearer +
@@ -7506,10 +7617,62 @@ class TestRollerCoinEngineControl(unittest.TestCase):
                         json={"action": "set_games", "games": []})
         self.assertEqual(r.status_code, 400)
 
+    def _engine_with_stub_client(self, reads):
+        """Engine + client stub: reads = daftar (total, games) yang
+        dikembalikan fetch_power() secara berurutan; play_game
+        selalu 'ok' (submit diterima)."""
+
+        class StubClient:
+            def __init__(self, reads):
+                self._reads = list(reads)
+                self.last_total_power = None
+                self.last_games_power = None
+                self.logged_in = True
+
+            def fetch_power(self):
+                total, games = self._reads.pop(0)
+                self.last_total_power = total
+                self.last_games_power = games
+                return (total, 0.0)
+
+            def play_game(self, game_id, stop_fn=None):
+                return ("ok", "diterima")
+
+        eng = server.RollerCoinEngine()
+        eng.client = StubClient(reads)
+        return eng
+
+    def test_play_one_game_verifies_from_games_power_delta(self):
+        # v4.5.7: games 0 -> 1200 = VERIFIED (metrik games, bukan total).
+        eng = self._engine_with_stub_client([(0.0, 0.0), (1200.0, 1200.0)])
+        self.assertEqual(eng._play_one_game(1), "ok")
+        self.assertEqual(eng.total_verified_games, 1)
+        info = eng.last_tasks["1"]
+        self.assertEqual(info["outcome"], "verified")
+        self.assertEqual(info["power_metric"], "games")
+        self.assertEqual(info["power_before"], 0.0)
+        self.assertEqual(info["power_after"], 1200.0)
+
+    def test_play_one_game_unit_mismatch_is_not_verified(self):
+        # Delta 1.2e12 untuk reward 1200 = satuan tidak cocok
+        # (mis. mentah H/s vs Gh/s) -> UNVERIFIED, bukan VERIFIED palsu.
+        eng = self._engine_with_stub_client(
+            [(0.0, 0.0), (1200000000000.0, 1200000000000.0)])
+        self.assertEqual(eng._play_one_game(1), "unverified")
+        self.assertEqual(eng.total_verified_games, 0)
+        self.assertIn("satuan", eng.last_tasks["1"]["detail"])
+
+    def test_play_one_game_unreadable_power_says_so(self):
+        # Submit diterima tapi power tidak terbaca -> UNVERIFIED
+        # dengan alasan yang jelas (bukan "tidak naik").
+        eng = self._engine_with_stub_client([(None, None), (None, None)])
+        self.assertEqual(eng._play_one_game(1), "unverified")
+        self.assertIn("tidak terbaca", eng.last_tasks["1"]["detail"])
+
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.6")
+        self.assertEqual(data["version"], "4.5.7")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")

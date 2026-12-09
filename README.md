@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.6, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.7, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -735,6 +735,26 @@ resmi (tidak ada API publik):**
   kalau power benar naik sebesar reward Lv1). Dependensi baru:
   `pycryptodome` + `websocket-client`. Coin Click dites live
   dulu sebagai proof, baru 14 game lain satu per satu.
+- **v4.5.7 — perbaikan verifikasi power game** (laporan "Masih
+  unverif" 9 Des 2026 20:54 WIB). Bukti live: submit game 1–3
+  DITERIMA RollerCoin (`game_finished_accepted`) tapi
+  power_before/power_after sama-sama None — `fetch_power` lama
+  hanya membaca `data.total` lewat `parse_decimal_lenient`,
+  yang mengembalikan None untuk string berformat / field
+  bersarang, padahal respons `success=True` (`logged_in: True`).
+  Perbaikan: `parse_power_value` (angka, string "1,200" /
+  "1.2K" / "1,200 Gh/s", dict bersarang) untuk total/games/
+  power/current_power; verifikasi memakai delta power GAMES
+  dulu (hanya berubah saat main game), fallback delta TOTAL;
+  pengaman satuan — delta >100x reward = UNVERIFIED "satuan
+  tidak cocok", bukan VERIFIED palsu; refresh token sungguhan
+  `POST /api/auth/refresh {refresh_token, platform: "web"}`
+  (cara client web di bundle live) — `fetch_power` otomatis
+  refresh + ulangi saat 401; diagnostik bentuk respons
+  `user-power-data` ditulis ke log kalau total/games tidak
+  terbaca. Backoff 5-gagal-beruntun → 10 menit tetap ada (by
+  design); yang diperbaiki adalah penyebab gagalnya, bukan
+  backoff-nya.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

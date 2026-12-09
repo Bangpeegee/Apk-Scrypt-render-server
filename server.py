@@ -314,6 +314,23 @@ Python yang jalan di Render free tier:
     VERIFIED/UNVERIFIED-nya sendiri. Dependensi baru:
     pycryptodome + websocket-client (WS game ke
     wss://ws.rollercoin.com/cmd?token=<access_token>).
+  - v4.5.7: perbaikan verifikasi power game RollerCoin (laporan
+    "Masih unverif" 9 Des 2026 20:54 WIB). Bukti live: submit
+    game 1-3 DITERIMA RollerCoin (game_finished_accepted) tapi
+    power_before/power_after sama-sama None — fetch_power lama
+    hanya membaca data.total lewat parse_decimal_lenient, yang
+    mengembalikan None untuk string berformat / field bersarang,
+    padahal respons success=True (logged_in True). Perbaikan:
+    parse_power_value (angka, string "1,200"/"1.2K"/"1,200 Gh/s",
+    dict bersarang) untuk total/games/power/current_power;
+    verifikasi memakai delta power GAMES dulu (hanya berubah
+    saat main game), fallback delta TOTAL; pengaman satuan —
+    delta >100x reward = UNVERIFIED "satuan tidak cocok", bukan
+    VERIFIED palsu; refresh token sungguhan POST /api/auth/refresh
+    (bundle live: refreshTokens() client web) — fetch_power
+    otomatis refresh + ulangi saat 401; diagnostik bentuk
+    respons user-power-data ditulis ke log kalau total/games
+    tidak terbaca.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -969,6 +986,65 @@ def parse_decimal_lenient(value):
     if isinstance(value, str):
         try:
             return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+_POWER_UNIT_TO_GHS = {
+    "eh/s": 1e9, "eh": 1e9,
+    "ph/s": 1e6, "ph": 1e6,
+    "th/s": 1e3, "th": 1e3,
+    "gh/s": 1.0, "gh": 1.0,
+    "mh/s": 1e-3, "mh": 1e-3,
+    "kh/s": 1e-6, "kh": 1e-6,
+    "h/s": 1e-9, "h": 1e-9,
+}
+
+
+def parse_power_value(value):
+    """Parse nilai power RollerCoin -> float Gh/s, atau None.
+
+    Endpoint /api/profile/user-power-data mengembalikan total/games/
+    power sebagai angka (defaultData bundle live: total:0, games:0,
+    ...), tapi frontend mengoersi nilainya dengan +n — di respons
+    live nilainya bisa berupa string berformat ("1,200",
+    "1.2K", "1,200 Gh/s"). Angka polos dianggap Gh/s, sama seperti
+    satuan tabel reward Lv1. Bukti perlunya parser ini (v4.5.7):
+    submit game 1-3 sudah diterima RollerCoin (game_finished_
+    accepted) tapi power_before/power_after sama-sama None —
+    fetch_power lama hanya memakai parse_decimal_lenient(total),
+    yang mengembalikan None untuk string berformat / field
+    bersarang, padahal responsnya success=True (logged_in True)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        for key in ("power", "value", "total", "amount"):
+            if value.get(key) is not None:
+                return parse_power_value(value.get(key))
+        return None
+    if isinstance(value, str):
+        text = value.strip().replace(",", "").replace(" ", "").replace("_", "")
+        if not text:
+            return None
+        low = text.lower()
+        scale = 1.0
+        for suffix in ("eh/s", "ph/s", "th/s", "gh/s", "mh/s", "kh/s",
+                       "h/s", "eh", "ph", "th", "gh", "mh", "kh", "h"):
+            if low.endswith(suffix):
+                scale = _POWER_UNIT_TO_GHS[suffix]
+                low = low[: -len(suffix)]
+                break
+        if low and low[-1] in ("k", "m", "b", "t"):
+            mult = {"k": 1e3, "m": 1e6, "b": 1e9, "t": 1e12}[low[-1]]
+            try:
+                return float(low[:-1]) * mult * scale
+            except ValueError:
+                return None
+        try:
+            return float(low) * scale
         except ValueError:
             return None
     return None
@@ -9672,6 +9748,12 @@ class RollerCoinClient:
         self.refresh_token = None
         self.csrf_token = None
         self.logged_in = False
+        # Bacaan power terakhir (v4.5.7): total + games dipisah karena
+        # verifikasi game memakai delta power GAMES (hanya berubah
+        # saat main game), sedangkan total = games+miners+bonus.
+        self.last_total_power = None
+        self.last_games_power = None
+        self._power_shape_logged = False
 
     # -- HTTP dasar ------------------------------------------------------
     def _api(self, method, path, json_body=None, timeout=25):
@@ -9844,14 +9926,49 @@ class RollerCoinClient:
         low = (html_text or "").lower()
         return "my power" in low or "log out" in low or "logout" in low
 
+    def refresh_access_token(self):
+        """Perbarui access_token lewat POST /api/auth/refresh
+        {refresh_token, platform:"web"} — persis cara client web
+        (bundle live, chunk SyVtWYJNJEuipNG7znBey.js: refreshTokens()
+        memakai endpoint ini dan menyimpan access_token +
+        refresh_token baru ke localStorage). Engine v4.5.6 TIDAK
+        punya ini: refresh_session() hanya membaca ulang power,
+        jadi begitu access_token kedaluwarsa (JWT exp) semua
+        panggilan 401 dan engine jatuh ke waiting_captcha.
+        -> True kalau token baru didapat."""
+        if not self.refresh_token:
+            return False
+        _st, payload = self._api("POST", "/api/auth/refresh", {
+            "refresh_token": self.refresh_token, "platform": "web"})
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return False
+        data = payload.get("data") or {}
+        new_access = data.get("access_token")
+        if not new_access:
+            return False
+        self.access_token = new_access
+        if data.get("refresh_token"):
+            self.refresh_token = data["refresh_token"]
+        return True
+
     # -- profil / power --------------------------------------------------
-    def fetch_power(self):
+    def fetch_power(self, _retried=False):
         """-> (power_total_Gh/s, balance) — masing-masing None kalau
-        tidak terbaca. Mengatur self.logged_in."""
+        tidak terbaca. Mengatur self.logged_in. Juga mengisi
+        last_total_power / last_games_power.
+
+        Kalau 401/403 atau success False: coba refresh token sekali
+        (POST /api/auth/refresh) lalu ulangi — token impor Web bisa
+        kedaluwarsa di tengah loop. Kalau respons success tapi
+        total DAN games tidak terbaca, emit SATU baris diagnostik
+        berisi bentuk respons (keys + tipe nilai) supaya akar
+        masalahnya terlihat di log, bukan sekadar None."""
         status, payload = self._api(
             "GET", "/api/profile/user-power-data")
         if status in (401, 403) or (
                 isinstance(payload, dict) and not payload.get("success")):
+            if not _retried and self.refresh_access_token():
+                return self.fetch_power(_retried=True)
             self.logged_in = False
             return (None, None)
         if not isinstance(payload, dict):
@@ -9859,7 +9976,30 @@ class RollerCoinClient:
             return (None, None)
         data = payload.get("data") or {}
         self.logged_in = True
-        power = parse_decimal_lenient(data.get("total"))
+        if not isinstance(data, dict):
+            self.last_total_power = None
+            self.last_games_power = None
+            return (None, None)
+        total = parse_power_value(data.get("total"))
+        games = parse_power_value(data.get("games"))
+        power_field = parse_power_value(data.get("power"))
+        current = parse_power_value(data.get("current_power"))
+        self.last_total_power = total
+        self.last_games_power = games
+        if total is None and games is None and not self._power_shape_logged:
+            self._power_shape_logged = True
+            self.emit("RollerCoin: user-power-data sukses tapi "
+                      "total/games tidak terbaca — keys="
+                      f"{sorted(data.keys())}, total="
+                      f"{str(data.get('total'))[:80]!r}, games="
+                      f"{str(data.get('games'))[:80]!r}")
+        power = total
+        if power is None:
+            power = power_field
+        if power is None:
+            power = current
+        if power is None:
+            power = games
         balance = None
         _st, prof = self._api("GET", "/api/profile/user-profile-data")
         if isinstance(prof, dict):
@@ -10521,11 +10661,28 @@ class RollerCoinEngine:
 
     def _play_one_game(self, game_id):
         """Mainkan 1 game + verifikasi delta power.
-        -> "ok" | "unverified" | "failed" | "blocked"."""
+        -> "ok" | "unverified" | "failed" | "blocked".
+
+        Metrik verifikasi (v4.5.7): delta power GAMES dulu
+        (last_games_power dari user-power-data — hanya berubah saat
+        main game), fallback ke delta TOTAL kalau games tidak
+        terbaca. Alasan: total = games+miners+bonus; delta total
+        tetap benar, tapi games lebih bersih. Kalau delta jauh
+        lebih besar dari reward (>100x), itu pertanda satuan power
+        tidak cocok (mis. mentah H/s vs reward Gh/s) — JANGAN
+        klaim VERIFIED, laporkan sebagai UNVERIFIED dengan alasan
+        satuan."""
         name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
         client = self._get_client()
         reported = ROLLERCOIN_REWARD_LV1[game_id]
         power_before, _bal = client.fetch_power()
+        games_before = client.last_games_power
+        if games_before is not None:
+            metric_before = games_before
+            metric_name = "games"
+        else:
+            metric_before = power_before
+            metric_name = "total"
         kind, detail = client.play_game(
             game_id, stop_fn=lambda: self.stop_event.is_set())
         if kind == "blocked":
@@ -10541,14 +10698,27 @@ class RollerCoinEngine:
         # Sukses submit (baru mungkin setelah live trace membuktikan
         # endpointnya): verifikasi lewat delta power, baca-ulang
         # kalau bacaan pertama belum menunjukkan delta.
+        def _read_metric():
+            total, _b = client.fetch_power()
+            games = client.last_games_power
+            return games if games is not None else total
+
         power_after, _rereads = reread_balance_after(
-            lambda: client.fetch_power()[0], power_before, reported,
+            _read_metric, metric_before, reported,
             sleep_fn=lambda s: self._sleep_interruptible(s))
-        verification = verify_reward(reported, power_before, power_after,
+        verification = verify_reward(reported, metric_before, power_after,
                                      "ok")
+        delta = None
+        if metric_before is not None and power_after is not None:
+            delta = power_after - metric_before
+            if (verification == "VERIFIED"
+                    and delta > reported * 100):
+                verification = "UNVERIFIED"
         extra = {"reported_power": reported,
-                 "power_before": power_before,
+                 "power_before": metric_before,
                  "power_after": power_after,
+                 "power_metric": metric_name,
+                 "power_delta": delta,
                  "verification": verification}
         if verification == "VERIFIED":
             self.total_verified_games += 1
@@ -10562,9 +10732,20 @@ class RollerCoinEngine:
             return "ok"
         self.total_failed += 1
         self.consecutive_fails += 1
-        self._set_last_game(game_id, "unverified",
-                            f"{name}: power tidak naik sebesar {reported} "
-                            f"({verification})", extra)
+        if metric_before is None or power_after is None:
+            reason = (f"{name}: power tidak terbaca "
+                      f"(metrik {metric_name}: sebelum={metric_before}, "
+                      f"sesudah={power_after}) — hasil game diterima "
+                      "RollerCoin tapi tidak bisa diverifikasi")
+        elif verification == "UNVERIFIED" and delta is not None \
+                and delta > reported * 100:
+            reason = (f"{name}: delta power {metric_name} {delta} jauh "
+                      f"di atas reward {reported} — satuan power "
+                      "tidak cocok, butuh kalibrasi")
+        else:
+            reason = (f"{name}: power {metric_name} tidak naik sebesar "
+                      f"{reported} ({verification})")
+        self._set_last_game(game_id, "unverified", reason, extra)
         return "unverified"
 
     def run_loop(self):
@@ -10772,7 +10953,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.6",
+        "version": "4.5.7",
         **snap,
     })
 
