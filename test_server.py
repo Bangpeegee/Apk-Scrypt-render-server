@@ -936,7 +936,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.8")
+        self.assertEqual(data["version"], "4.5.9")
 
 
 class TestHealth(unittest.TestCase):
@@ -2661,7 +2661,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.8")
+        self.assertEqual(data["version"], "4.5.9")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4386,7 +4386,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.8")
+        self.assertEqual(data["version"], "4.5.9")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5862,7 +5862,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.8")
+        self.assertEqual(data["version"], "4.5.9")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6923,7 +6923,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.8")
+        self.assertEqual(data["version"], "4.5.9")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7128,6 +7128,73 @@ class TestRollerCoinClient(unittest.TestCase):
         self.assertEqual(power, 1200.0)
         self.assertEqual(balance, 0.0)
         self.assertTrue(client.logged_in)
+        # v4.5.9: fixture membawa miners: 0 — terbaca sebagai 0,
+        # bukan None (akun tanpa miner memang 0, bukan "belum terbaca").
+        self.assertEqual(client.last_miners_power, 0.0)
+        self.assertEqual(client.last_games_power, 1200.0)
+
+    def test_fetch_power_parses_miners_field(self):
+        # v4.5.9: field `miners` eksplisit dipakai langsung.
+        # Bukti live 22:02 WIB: total 1.357.081.044 GH/s, kamar penuh
+        # miner — miners JAUH lebih besar dari games (~56 ribu).
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"games": 56000, "miners": 1357021044,
+                             "total": 1357081044, "bonus": 0,
+                             "power": 1357081044,
+                             "current_power": 1357081044}})
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        power, _balance = client.fetch_power()
+        self.assertEqual(power, 1357081044.0)
+        self.assertEqual(client.last_games_power, 56000.0)
+        self.assertEqual(client.last_miners_power, 1357021044.0)
+
+    def test_fetch_power_derives_miners_when_field_missing(self):
+        # v4.5.9: tanpa field miners -> total - games - bonus.
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"games": 1200, "total": 7000, "bonus": 300,
+                             "power": 7000, "current_power": 7000}})
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        power, _balance = client.fetch_power()
+        self.assertEqual(power, 7000.0)
+        self.assertEqual(client.last_miners_power, 5500.0)
+
+    def test_fetch_power_derived_miners_clamped_at_zero(self):
+        # Data aneh (total < games) -> miners 0, bukan negatif.
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"games": 1200, "total": 1000, "bonus": 0,
+                             "power": 1000, "current_power": 1000}})
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        client.fetch_power()
+        self.assertEqual(client.last_miners_power, 0.0)
+
+    def test_fetch_power_miners_unreadable_when_total_and_games_missing(self):
+        # total/games tidak terbaca -> miners None (bukan 0).
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"total": None, "games": None, "miners": None}})
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        power, _balance = client.fetch_power()
+        self.assertIsNone(power)
+        self.assertIsNone(client.last_miners_power)
 
     def test_fetch_power_unauthorized_means_logged_out(self):
         client = self._client(
@@ -7940,12 +8007,20 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.8")
+        self.assertEqual(data["version"], "4.5.9")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
         self.assertEqual(snap["status"], "stopped")
         self.assertEqual(snap["loop_count"], 0)  # v4.5.8: hitungan loop
+        # v4.5.9: breakdown power selalu ada di snapshot (None kalau
+        # belum login / belum terbaca — bukan kunci yang hilang).
+        self.assertIn("total_power", snap)
+        self.assertIn("games_power", snap)
+        self.assertIn("miners_power", snap)
+        self.assertIsNone(snap["total_power"])
+        self.assertIsNone(snap["games_power"])
+        self.assertIsNone(snap["miners_power"])
         self.assertEqual(len(snap["games"]), 15)
         self.assertIn("withdraw", snap["unsupported"])
         self.assertIn("buy_miner", snap["unsupported"])
@@ -7954,6 +8029,93 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         # Engine lain tidak berubah.
         self.assertIn("wmrfast", data)
         self.assertIn("aviso", data)
+
+    def test_snapshot_refreshes_power_live_when_logged_in(self):
+        # v4.5.9 auto-update: snapshot() membaca ulang user-power-data
+        # (bukan cache engine) selama engine sudah login — miner baru
+        # langsung kebaca. Throttle 10 dtk: snapshot kedua langsung
+        # tidak fetch lagi; setelah 11 dtk fetch lagi.
+        import time as _time
+
+        class LiveStub:
+            def __init__(self):
+                self.logged_in = True
+                self.calls = 0
+                self.last_games_power = 56000.0
+                self.last_miners_power = 1357021044.0
+
+            def fetch_power(self):
+                self.calls += 1
+                return (1357081044.0, 0.12)
+
+        eng = server.RollerCoinEngine()
+        stub = LiveStub()
+        eng.client = stub
+        eng.power = 1000.0  # bacaan lama (stale)
+        snap = eng.snapshot()
+        self.assertEqual(stub.calls, 1)
+        self.assertEqual(snap["power_ghs"], 1357081044.0)
+        self.assertEqual(snap["miners_power"], 1357021044.0)
+        self.assertEqual(snap["games_power"], 56000.0)
+        stub.last_miners_power = 9999999999.0
+        snap2 = eng.snapshot()
+        self.assertEqual(stub.calls, 1)  # throttle: belum 10 dtk
+        self.assertEqual(snap2["miners_power"], 1357021044.0)
+        eng._last_power_refresh_at = _time.time() - 11
+        snap3 = eng.snapshot()
+        self.assertEqual(stub.calls, 2)
+        self.assertEqual(snap3["miners_power"], 9999999999.0)
+
+    def test_snapshot_no_refresh_when_not_logged_in(self):
+        # Belum login: snapshot() TIDAK memanggil fetch_power (tidak
+        # ada sesi yang bisa dibaca) dan tidak crash.
+        class LoggedOutStub:
+            logged_in = False
+
+            def fetch_power(self):
+                raise AssertionError("fetch_power tidak boleh dipanggil")
+
+        eng = server.RollerCoinEngine()
+        eng.client = LoggedOutStub()
+        snap = eng.snapshot()
+        self.assertIsNone(snap["power_ghs"])
+        self.assertIsNone(snap["miners_power"])
+
+    def test_snapshot_survives_refresh_failure(self):
+        # fetch_power melempar (mis. stub tes kehabisan bacaan):
+        # snapshot() tetap jalan dengan bacaan terakhir, bukan 500.
+        class RaisingStub:
+            logged_in = True
+            last_games_power = None
+            last_miners_power = None
+
+            def fetch_power(self):
+                raise RuntimeError("jaringan putus")
+
+        eng = server.RollerCoinEngine()
+        eng.client = RaisingStub()
+        eng.power = 1234.0
+        snap = eng.snapshot()
+        self.assertEqual(snap["power_ghs"], 1234.0)
+
+    def test_snapshot_carries_power_breakdown(self):
+        # v4.5.9: snapshot membawa total/games/miners power; power_ghs
+        # dipertahankan (APK lama) dan total_power == power_ghs.
+        eng = server.RollerCoinEngine()
+        eng.power = 1357081044.0
+        eng.games_power = 56000.0
+        eng.miners_power = 1357021044.0
+        snap = eng.snapshot()
+        self.assertEqual(snap["power_ghs"], 1357081044.0)
+        self.assertEqual(snap["total_power"], 1357081044.0)
+        self.assertEqual(snap["games_power"], 56000.0)
+        self.assertEqual(snap["miners_power"], 1357021044.0)
+        # Engine baru (belum login): breakdown None, bukan 0.
+        fresh = server.RollerCoinEngine().snapshot()
+        self.assertIsNone(fresh["power_ghs"])
+        self.assertIsNone(fresh["total_power"])
+        self.assertIsNone(fresh["games_power"])
+        self.assertIsNone(fresh["miners_power"])
 
     def test_status_page_shows_rollercoin_card(self):
         client = server.app.test_client()

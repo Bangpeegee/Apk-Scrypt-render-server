@@ -331,6 +331,37 @@ Python yang jalan di Render free tier:
     otomatis refresh + ulangi saat 401; diagnostik bentuk
     respons user-power-data ditulis ke log kalau total/games
     tidak terbaca.
+  - v4.5.9: breakdown Power Miner terpisah (permintaan NealZz
+    9 Des 2026 22:01 WIB: "Nnti gnti jadi power miner ny bisa gk?")
+    + KOREKSI SATUAN power (bukti screenshot Tab Web NealZz
+    22:02 WIB: "MY POWER Total: 1.357 Eh/s | Bonus: +78.99%",
+    saldo 0.120000 RLT, kamar penuh miner; server saat itu
+    power_ghs = 1.357.081.044). Jadi power_ghs SATUANNYA GH/s,
+    BUKAN H/s: 1.357.081.044 GH/s = 1,357 EH/s. Tampilan APK lama
+    "284,14 MH/s" SALAH konversi 1 miliar kali (282.869.221 GH/s
+    yang benar = 282,87 PH/s). fetch_power() kini juga membaca
+    field `miners` (+ `bonus`) dari /api/profile/user-power-data:
+    kalau field miners ada dipakai langsung, kalau tidak ada
+    diturunkan dari total - games - bonus (total =
+    games+miners+bonus; hasil < 0 dijepit ke 0), kalau total/games
+    tidak terbaca -> miners None (bukan 0). Snapshot GET / kini
+    membawa total_power (= power_ghs, dipertahankan untuk APK
+    lama), games_power (sementara, dari main game) dan miners_power
+    (permanen, dari miner yang dimiliki). VERIFIKASI game TIDAK
+    BERUBAH: tetap delta power GAMES dulu, fallback delta TOTAL
+    (lihat _play_one_game) — miners_power hanya tampilan, tidak
+    dipakai verifikasi. /status menampilkan "Miner: X (permanen)
+    · Game: Y (sementara)". Di akun ini Power Miner JAUH lebih
+    besar dari Power Game (kamar penuh miner, power game
+    terverifikasi cuma ~56 ribu) — itu NORMAL, bukan bug.
+    Auto-update (tambahan NealZz 22:04 WIB: "total power sama miner
+    hrus auto update klo ad miner baru"): snapshot() membaca ulang
+    user-power-data tiap poll APK (throttle 10 detik, seirama poll
+    status APK) selama engine sudah login — engine.power sebelumnya
+    hanya diperbarui tiap iterasi loop (dan tidak pernah saat
+    STOPPED), jadi miner baru tidak tampil sampai loop berikutnya.
+    APK sendiri sudah poll status tiap 10 detik + ada tombol
+    refresh manual di Dashboard sebagai cadangan.
   - v4.5.8: perbaikan loop macet di game 4-8 (laporan "Gmna?"
     9 Des 2026 21:24 WIB — game 1-3 VERIFIED, game 4/5/7/8
     gagal "tidak ada game_finished_accepted", game 6 "belum
@@ -9524,6 +9555,13 @@ class WmrfastEngine:
 
 ROLLERCOIN_HOST = "https://rollercoin.com"
 ROLLERCOIN_AUTO_REFRESH_MIN = 15  # dari konstanta AUTO_REFRESH_MIN script
+# v4.5.9 (auto-update miner baru, permintaan NealZz 22:04 WIB):
+# jeda minimum antar baca-ulang power live di snapshot() — APK poll
+# status tiap 10 detik, jadi tiap poll GET / membaca ulang
+# user-power-data (bukan cache engine) supaya miner baru yang
+# dipasang/dibeli lewat Tab Web langsung tampil di Dashboard tanpa
+# restart APK. 10 detik = seirama poll APK, tidak lebih sering.
+ROLLERCOIN_POWER_REFRESH_MIN_S = 10
 ROLLERCOIN_SESSION_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "rollercoin_session.json")
 # Satuan reward (lihat batas jujur di atas): diasumsikan Gh/s, sama
@@ -9776,6 +9814,12 @@ class RollerCoinClient:
         # saat main game), sedangkan total = games+miners+bonus.
         self.last_total_power = None
         self.last_games_power = None
+        # v4.5.9: breakdown miner vs game (permintaan NealZz 22:01 WIB).
+        # user-power-data membawa field `miners` (+ `bonus`) — total =
+        # games+miners+bonus. miners_power HANYA tampilan; verifikasi
+        # game tetap pakai delta GAMES (lihat _play_one_game).
+        self.last_miners_power = None
+        self.last_bonus_power = None
         self._power_shape_logged = False
 
     # -- HTTP dasar ------------------------------------------------------
@@ -9978,7 +10022,12 @@ class RollerCoinClient:
     def fetch_power(self, _retried=False):
         """-> (power_total_Gh/s, balance) — masing-masing None kalau
         tidak terbaca. Mengatur self.logged_in. Juga mengisi
-        last_total_power / last_games_power.
+        last_total_power / last_games_power / last_miners_power /
+        last_bonus_power (v4.5.9: breakdown Miner vs Game).
+
+        SATUAN (koreksi v4.5.9, bukti screenshot Tab Web 22:02 WIB:
+        "Total: 1.357 Eh/s" saat power_ghs = 1.357.081.044): angka
+        mentah user-power-data adalah GH/s, BUKAN H/s.
 
         Kalau 401/403 atau success False: coba refresh token sekali
         (POST /api/auth/refresh) lalu ulangi — token impor Web bisa
@@ -10014,20 +10063,36 @@ class RollerCoinClient:
         if not isinstance(data, dict):
             self.last_total_power = None
             self.last_games_power = None
+            self.last_miners_power = None
+            self.last_bonus_power = None
             return (None, None)
         total = parse_power_value(data.get("total"))
         games = parse_power_value(data.get("games"))
         power_field = parse_power_value(data.get("power"))
         current = parse_power_value(data.get("current_power"))
+        # v4.5.9: miners — pakai field `miners` kalau ada; kalau tidak
+        # ada, turunkan dari total - games - bonus (total =
+        # games+miners+bonus); hasil negatif dijepit ke 0 (data
+        # aneh, bukan miner negatif). Kalau total/games tidak
+        # terbaca -> None, bukan 0 (belum terbaca != tidak punya).
+        miners = parse_power_value(data.get("miners"))
+        bonus = parse_power_value(data.get("bonus"))
+        if miners is None and total is not None and games is not None:
+            miners = total - games - (bonus or 0.0)
+            if miners < 0:
+                miners = 0.0
         self.last_total_power = total
         self.last_games_power = games
+        self.last_miners_power = miners
+        self.last_bonus_power = bonus
         if total is None and games is None and not self._power_shape_logged:
             self._power_shape_logged = True
             self.emit("RollerCoin: user-power-data sukses tapi "
                       "total/games tidak terbaca — keys="
                       f"{sorted(data.keys())}, total="
                       f"{str(data.get('total'))[:80]!r}, games="
-                      f"{str(data.get('games'))[:80]!r}")
+                      f"{str(data.get('games'))[:80]!r}, miners="
+                      f"{str(data.get('miners'))[:80]!r}")
         power = total
         if power is None:
             power = power_field
@@ -10390,6 +10455,11 @@ class RollerCoinEngine:
                              if Config.rollercoin_email else "-")
         self.power = None
         self.balance = None
+        # v4.5.9: breakdown power (GH/s mentah, sama seperti power):
+        # games_power = sementara (main game, habis ±24 jam),
+        # miners_power = permanen (miner yang dimiliki).
+        self.games_power = None
+        self.miners_power = None
         self.total_verified_games = 0
         self.total_verified_power = 0.0
         self.total_failed = 0
@@ -10407,6 +10477,8 @@ class RollerCoinEngine:
         self.blocked_task = None
         self.current_game = None
         self.last_refresh_at = None
+        self._last_power_refresh_at = None  # v4.5.9: throttle baca-ulang
+        # power live di snapshot() (auto-update miner baru).
         self.loop_count = 0  # putaran penuh 1-15 yang selesai (v4.5.8:
         # APK menampilkan Loop: 0 selamanya karena server tidak
         # mengirim hitungan loop — "data pada nol" 9 Des 2026 21:26)
@@ -10426,12 +10498,52 @@ class RollerCoinEngine:
         with self.lock:
             self.phase = phase
 
-    def _set_power(self, power, balance):
+    def _set_power(self, power, balance, games_power=None,
+                   miners_power=None):
         with self.lock:
             if power is not None:
                 self.power = power
             if balance is not None:
                 self.balance = balance
+            # v4.5.9: breakdown hanya ditimpa kalau terbaca (bukan
+            # None) — bacaan gagal tidak menghapus breakdown terakhir.
+            if games_power is not None:
+                self.games_power = games_power
+            if miners_power is not None:
+                self.miners_power = miners_power
+
+    def _refresh_power_for_snapshot(self):
+        """Baca-ulang power live untuk snapshot() — v4.5.9, auto-update
+        miner baru (permintaan NealZz 22:04 WIB: "total power sama
+        miner hrus auto update klo ad miner baru").
+
+        Alasan: engine.power sebelumnya HANYA diperbarui _ensure_login
+        (tiap iterasi loop — satu putaran 15 game bisa belasan menit —
+        dan TIDAK PERNAH saat engine STOPPED). Jadi miner baru yang
+        dipasang lewat Tab Web tidak akan tampil di Dashboard sampai
+        loop berikutnya. Sekarang snapshot() — yang dibaca APK tiap
+        10 detik — membaca ulang user-power-data (throttle 10 detik,
+        seirama poll APK) selama engine sudah login, jadi Total Power
+        + Power Miner berubah sendiri tanpa restart APK / tombol
+        refresh. Gagal baca = diam (pakai bacaan terakhir); TIDAK
+        PERNAH melempar ke pemanggil snapshot()."""
+        client = self.client
+        if client is None or not getattr(client, "logged_in", False):
+            return
+        now = time.time()
+        if (self._last_power_refresh_at is not None
+                and now - self._last_power_refresh_at
+                < ROLLERCOIN_POWER_REFRESH_MIN_S):
+            return
+        self._last_power_refresh_at = now
+        try:
+            power, balance = client.fetch_power()
+        except Exception:
+            return
+        if getattr(client, "logged_in", False):
+            self._set_power(power, balance,
+                            getattr(client, "last_games_power", None),
+                            getattr(client, "last_miners_power", None))
 
     def _set_last_game(self, game_id, outcome, detail, extra=None):
         with self.lock:
@@ -10711,7 +10823,8 @@ class RollerCoinEngine:
         client = self._get_client()
         power, balance = client.fetch_power()
         if client.logged_in:
-            self._set_power(power, balance)
+            self._set_power(power, balance, client.last_games_power,
+                            client.last_miners_power)
             return True
         kind, msg = client.request_code(Config.rollercoin_email)
         if kind == "needs_captcha":
@@ -10741,7 +10854,8 @@ class RollerCoinEngine:
             return False
         power, balance = client.fetch_power()
         if client.logged_in:
-            self._set_power(power, balance)
+            self._set_power(power, balance, client.last_games_power,
+                            client.last_miners_power)
             self._save_session()
             return True
         self.blocked_reason = ("Kode belum diterima / sesi belum "
@@ -10950,6 +11064,10 @@ class RollerCoinEngine:
         return health, issues
 
     def snapshot(self):
+        # v4.5.9: baca-ulang power live dulu (throttle 10 dtk) supaya
+        # Total Power + Power Miner di snapshot selalu segar — miner
+        # baru langsung kebaca tanpa menunggu putaran loop.
+        self._refresh_power_for_snapshot()
         with self.lock:
             health, issues = self._health_issues()
             games = {}
@@ -10976,6 +11094,12 @@ class RollerCoinEngine:
                 "configured": self.configured,
                 "email": self.email_masked,
                 "power_ghs": self.power,
+                # v4.5.9: breakdown Miner vs Game (GH/s mentah, sama
+                # seperti power_ghs). power_ghs dipertahankan untuk
+                # APK lama; total_power = power_ghs.
+                "total_power": self.power,
+                "games_power": self.games_power,
+                "miners_power": self.miners_power,
                 "balance": self.balance,
                 "current_game": self.current_game,
                 "loop_count": self.loop_count,
@@ -11082,7 +11206,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.8",
+        "version": "4.5.9",
         **snap,
     })
 
@@ -12162,6 +12286,12 @@ def _rollercoin_card_html(snap, token_qs):
         "blocked", "waiting_code", "waiting_captcha") else "stopped"
     power = snap.get("power_ghs")
     power_txt = f"{power:.4f} Gh/s" if power is not None else "-"
+    # v4.5.9: breakdown Miner (permanen) vs Game (sementara) — satuan
+    # GH/s mentah, sama seperti power_txt di atas.
+    miners = snap.get("miners_power")
+    games_p = snap.get("games_power")
+    miners_txt = f"{miners:.4f} Gh/s" if miners is not None else "-"
+    games_txt = f"{games_p:.4f} Gh/s" if games_p is not None else "-"
     bal = snap.get("balance")
     bal_txt = f"{bal}" if bal is not None else "-"
     rows = ""
@@ -12203,6 +12333,7 @@ def _rollercoin_card_html(snap, token_qs):
     log_html = _esc("\n".join(snap.get("recent_log") or []) or "(log kosong)")
     return f"""<p><span class="pill {phase_class}">{_esc(phase.upper())}</span>
 <span class="note">Power: <b>{_esc(power_txt)}</b> &middot; Saldo: <b>{_esc(bal_txt)}</b>
+&middot; Miner: <b>{_esc(miners_txt)}</b> (permanen) &middot; Game: <b>{_esc(games_txt)}</b> (sementara)
 &middot; Game aktif: <b>{len(snap.get('games_enabled') or [])}/15</b>
 &middot; Terverifikasi: <b>{snap.get('total_verified_games', 0)}</b>
 &middot; Email: {_esc(snap.get('email', '-'))}</span></p>
