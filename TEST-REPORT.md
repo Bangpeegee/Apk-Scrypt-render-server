@@ -2216,9 +2216,35 @@ Perintah: diagnosa + perbaiki loop RollerCoin yang macet di game 4–8 (laporan 
 - Preview HTML ikut diperbarui: fungsi `formatPowerScaled` + widget menampilkan power terkonversi saat simulasi jalan, Loop awal "—", label versi ws-keepalive. JS preview lolos `node --check`, div seimbang 91/91.
 - Test APK: **112/112 PASS** (109 + 3 baru: `formatPowerScaledConvertsHashRate`, `verifiedPowerShownScaled`/`hugePowerShownScaledNotRaw`, `fetchStatusParsesLoopCountAndVerifiedGames`).
 
-### Deploy — (diisi setelah push; pola ronde sebelumnya)
-- Push via konektor GitHub `push-files` (tanpa `gh auth`/PAT) ke `Bangpeegee/Apk-Scrypt-render-server` main.
-- Railway auto-deploy: `GET /` -> `"version": "4.5.8"`.
+### Deploy — TER-DEPLOY & TERVERIFIKASI LIVE (9 Des 2026 21:39 WIB)
+- Push via konektor GitHub `push-files` (tanpa `gh auth`/PAT) ke `Bangpeegee/Apk-Scrypt-render-server` main, commit **`a3f6f7a4c6be93297d5a8dc2f079929a36acf8de`** ("RollerCoin module v4.5.8", 4 file). Head sebelum push `27d481fc…` (v4.5.7) cocok dengan sync record, tidak ada divergensi. Sync record 48 entri.
+- Railway auto-deploy: `GET /` -> **`"version": "4.5.8"`**, key `rollercoin` ada.
 - Status live setelah deploy: redeploy membuat container baru sehingga sesi engine hilang (pola yang sama seperti ronde sebelumnya) — user harus tekan Start/PLAY lagi di APK lalu impor ulang sesi Web ("✓ Pakai Login Ini") sebelum loop main game 4+. Backoff 10 menit dari 14:22:56 sudah lewat saat deploy, jadi loop langsung lanjut begitu login.
 - Live test yang diharapkan: game 4 Cryptonoid (60 dtk) dan game 5 Coin Match (70 dtk) harus VERIFIED dengan delta power games (+6768 / +2160) — kalau masih "tidak ada game_finished_accepted", tersangka berikutnya adalah RollerCoin membatasi submit berurutan / cool_down per game, dan jeda antar game perlu ditambah.
-- APK baru: (diisi setelah rebuild — ukuran + SHA-256).
+- APK baru: **814.799 byte, SHA-256 `c4c80905ddeda3822ffe48649e1da49ff54b6e538cbd04a3236ef939bd00c55f`**, package `id.retjeh.rollercoin.bot` v1.0.0, test 113/113 PASS, label "1.0.0 • ws-keepalive (9 Des 2026)".
+
+## v4.5.10 — Perbaikan token kedaluwarsa di tengah loop (9 Des 2026)
+
+Perintah: perbaiki token kedaluwarsa di tengah loop (pertanyaan NealZz 9 Des 2026 23:27 WIB "Knpa ad game yg tidak verif?").
+
+### Bukti live (bukan tebakan)
+- `GET /` live 23:23 WIB: version 4.5.9, status `waiting_captcha`, `running: true`, `logged_in: false`, verified 10, verified_power 36282.
+- VERIFIED: game 1-7 (Coin Click 15:20:50 +1200, Token Blaster 15:21:45 +6552, Flappy Rocket 15:22:40 +2376, Cryptonoid 15:23:59 +6768, Coin Match 15:25:24 +2160, Crypto Hamster 15:26:19 +6090, 2048 Coin 15:27:37 +1008).
+- GAGAL: 8 Coin Flip 15:28:46 "encode-data ditolak: Not authorized to access this resource"; 9 Dr. Hamster, 10 Token Surfer, 11 Lambo Rider, 12 Hamster Climber "belum login — login dulu dengan kode dari email"; 13-15 belum jalan.
+- Breakdown power sudah jalan: total 10,89 EH/s, miner 5,79 EH/s, game 823.640 GH/s.
+- Akar masalah (bukti bundle live, chunk 8548 `refreshTokens()`): (1) `refresh_access_token()` lama MENGIRIM `Authorization: Bearer` token yang SUDAH kedaluwarsa + `platform: "web"` — sedangkan client web mengirim refresh TANPA header auth sama sekali, body `{"refresh_token": ...}` saja; refresh lama diam-diam gagal (return False tanpa alasan). (2) Refresh hanya reaktif saat `fetch_power` 401 — `encode-data` di finish adalah panggilan pertama yang kena 401 (token mati SELAMA durasi game 40-70 detik, setelah start lolos), dan tidak pernah memicu refresh. Token impor 15:16 WIB mati ~15:28 WIB (umur ~12 menit, konsisten dengan access token ~15 menit).
+
+### Perbaikan server (`server.py`, versi `4.5.9` -> `4.5.10`)
+- `_api(..., auth=True)`: parameter baru — `auth=False` tidak mengirim header Authorization/CSRF sama sekali; dipakai HANYA untuk POST `/api/auth/refresh`.
+- `refresh_access_token()`: persis client web — header Accept + Content-Type saja, body hanya `{"refresh_token": ...}`; kegagalan kini ditulis ke log (tanpa token) beserta alasannya; guard `data` bukan dict; `token_obtained_at` dicatat tiap token baru didapat.
+- Baru: `access_token_expires_in()` (decode klaim JWT `exp`, cara client web) + `ensure_fresh_token()` (refresh PROAKTIF: JWT sisa < 5 menit, atau token opaque > 600 detik sejak didapat; umur tidak diketahui -> jangan menebak, biarkan jalur reaktif).
+- `play_game()`: `ensure_fresh_token()` sebelum start DAN sebelum finish (reconnect WS dengan token baru kalau token berubah selama tunggu durasi); start/finish yang ditolak "Not authorized" di-retry sekali setelah refresh + WS baru.
+- `RollerCoinEngine._play_one_game()`: retry juga untuk "Not authorized" (sebelumnya hanya "belum login"); token hasil refresh disimpan ke file sesi (`_save_session()`).
+- Test baru (5, total 469): `test_refresh_sends_no_auth_headers_and_only_refresh_token`, `test_ensure_fresh_token_refreshes_expiring_jwt`, `test_ensure_fresh_token_refreshes_old_opaque_token`, `test_play_game_retries_finish_after_not_authorized`, `test_play_one_game_retries_on_encode_not_authorized` + 6 asersi versi di-update ke `4.5.10`.
+- Verifikasi lokal: `python3 -m unittest test_server` -> **469/469 PASS**. Gunicorn lokal: `GET /` -> version 4.5.10 (dicek sebelum push).
+
+### Deploy — (diisi setelah push)
+- Push via konektor GitHub `push-files` (tanpa `gh auth`/PAT) ke `Bangpeegee/Apk-Scrypt-render-server` main.
+- Railway auto-deploy: `GET /` -> `"version": "4.5.10"`.
+- Status live setelah deploy: redeploy membuat container baru sehingga sesi engine hilang (pola yang sama seperti ronde sebelumnya) — user harus impor ulang sesi Web (Tab Web -> "✓ Pakai Login Ini") lalu Start lagi; loop harus melewati game 8 tanpa "belum login" sebagai bukti perbaikan. APK tidak berubah (tidak ada APK baru dari ronde ini).
+- Catatan: entri TEST-REPORT v4.5.9 tidak pernah tertulis di file ini (pola ronde sebelumnya: edit deploy ditulis setelah push dan tidak ikut ter-push) — detail v4.5.9 ada di README.md.

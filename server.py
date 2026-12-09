@@ -362,6 +362,29 @@ Python yang jalan di Render free tier:
     STOPPED), jadi miner baru tidak tampil sampai loop berikutnya.
     APK sendiri sudah poll status tiap 10 detik + ada tombol
     refresh manual di Dashboard sebagai cadangan.
+  - v4.5.10: perbaikan token kedaluwarsa di tengah loop
+    (pertanyaan NealZz 9 Des 2026 23:27 WIB: "Knpa ad game yg
+    tidak verif?" — game 1-7 VERIFIED 15:20-15:27 WIB, game 8
+    Coin Flip 15:28:46 WIB "encode-data ditolak: Not authorized",
+    game 9-12 "belum login", game 13-15 belum jalan). Akar
+    masalah: (1) refresh_access_token() lama MENGIRIM
+    Authorization: Bearer token yang SUDAH kedaluwarsa +
+    platform "web" — bukti bundle live (chunk 8548,
+    refreshTokens()): refresh dikirim TANPA header auth sama
+    sekali, body {"refresh_token": ...} saja; refresh lama
+    diam-diam gagal (return False tanpa alasan). (2) Refresh
+    hanya reaktif saat fetch_power 401 — encode-data yang
+    pertama kali kena 401 (di finish, setelah token mati
+    SELAMA durasi game 40-70 detik) tidak pernah memicu
+    refresh. Perbaikan: _api(auth=False) untuk refresh;
+    ensure_fresh_token() proaktif sebelum tiap game DAN sebelum
+    finish (JWT exp < 5 menit, atau token opaque > 600 detik
+    sejak didapat — access token hidup ~15 menit); start/finish
+    yang ditolak "Not authorized" di-retry sekali setelah
+    refresh + reconnect WS dengan token baru; _play_one_game
+    juga retry "Not authorized"; kegagalan refresh kini ditulis
+    ke log (tanpa token); token hasil refresh disimpan ke file
+    sesi (_save_session) supaya selamat dari restart engine.
   - v4.5.8: perbaikan loop macet di game 4-8 (laporan "Gmna?"
     9 Des 2026 21:24 WIB — game 1-3 VERIFIED, game 4/5/7/8
     gagal "tidak ada game_finished_accepted", game 6 "belum
@@ -9809,6 +9832,12 @@ class RollerCoinClient:
         self.refresh_token = None
         self.csrf_token = None
         self.logged_in = False
+        # v4.5.10: kapan access_token terakhir didapat / di-refresh
+        # (epoch detik). Dipakai ensure_fresh_token() untuk token
+        # opaque (exp JWT tidak terbaca) — access token RollerCoin
+        # hidup ~15 menit (bukti live 23:23 WIB: impor 15:16, mati
+        # di game 8 jam 15:28).
+        self.token_obtained_at = None
         # Bacaan power terakhir (v4.5.7): total + games dipisah karena
         # verifikasi game memakai delta power GAMES (hanya berubah
         # saat main game), sedangkan total = games+miners+bonus.
@@ -9823,7 +9852,7 @@ class RollerCoinClient:
         self._power_shape_logged = False
 
     # -- HTTP dasar ------------------------------------------------------
-    def _api(self, method, path, json_body=None, timeout=25):
+    def _api(self, method, path, json_body=None, timeout=25, auth=True):
         """-> (status_code, dict_atau_None). None kalau jaringan gagal
         atau respons bukan JSON.
 
@@ -9833,12 +9862,24 @@ class RollerCoinClient:
         RollerCoin (ditemukan di bundle live). Tanpa ini, sesi yang
         diimpor dari Tab Web (token localStorage, tanpa cookie
         session) selalu 401 di fetch_power dan engine tidak pernah
-        mengaku login."""
+        mengaku login.
+
+        auth=False (v4.5.10): JANGAN kirim header auth sama sekali —
+        dipakai HANYA untuk POST /api/auth/refresh. Bukti bundle
+        live (chunk 8548, refreshTokens()): refresh dikirim dengan
+        header Accept + Content-Type SAJA dan body
+        {"refresh_token": ...} — tanpa Authorization, tanpa
+        CSRF-Token, tanpa platform. Versi lama mengirim Bearer
+        token yang SUDAH kedaluwarsa di refresh — kemungkinan
+        besar itu yang membuat refresh ditolak RollerCoin sebelum
+        handler refresh sempat membaca body (game 8, 15:28:46 WIB:
+        encode-data "Not authorized", lalu game 9+ "belum login")."""
         headers = {}
-        if self.access_token:
-            headers["Authorization"] = "Bearer " + self.access_token
-        if self.csrf_token:
-            headers["CSRF-Token"] = self.csrf_token
+        if auth:
+            if self.access_token:
+                headers["Authorization"] = "Bearer " + self.access_token
+            if self.csrf_token:
+                headers["CSRF-Token"] = self.csrf_token
         try:
             if method == "GET":
                 resp = self.session.get(ROLLERCOIN_HOST + path,
@@ -9955,6 +9996,7 @@ class RollerCoinClient:
         for key in ("access_token", "refresh_token", "csrf_token"):
             if data.get(key):
                 setattr(self, key, data[key])
+        self.token_obtained_at = time.time()
         return ("ok", "kode diterima — login RollerCoin berhasil.")
 
     def import_web_session(self, access_token, refresh_token,
@@ -9976,6 +10018,7 @@ class RollerCoinClient:
         self.refresh_token = refresh_token
         if csrf_token:
             self.csrf_token = (csrf_token or "").strip() or None
+        self.token_obtained_at = time.time()
         self.logged_in = False
         power, _balance = self.fetch_power()
         if not self.logged_in:
@@ -9994,29 +10037,90 @@ class RollerCoinClient:
         return "my power" in low or "log out" in low or "logout" in low
 
     def refresh_access_token(self):
-        """Perbarui access_token lewat POST /api/auth/refresh
-        {refresh_token, platform:"web"} — persis cara client web
-        (bundle live, chunk SyVtWYJNJEuipNG7znBey.js: refreshTokens()
-        memakai endpoint ini dan menyimpan access_token +
-        refresh_token baru ke localStorage). Engine v4.5.6 TIDAK
-        punya ini: refresh_session() hanya membaca ulang power,
-        jadi begitu access_token kedaluwarsa (JWT exp) semua
-        panggilan 401 dan engine jatuh ke waiting_captcha.
-        -> True kalau token baru didapat."""
+        """Perbarui access_token lewat POST /api/auth/refresh —
+        PERSIS cara client web (bundle live, chunk 8548,
+        refreshTokens()): header Accept + Content-Type SAJA, body
+        {"refresh_token": ...} — TANPA Authorization Bearer,
+        TANPA CSRF-Token, TANPA platform. Versi lama (v4.5.7-4.5.9)
+        mengirim Bearer token yang sudah kedaluwarsa + platform
+        "web" — refresh diam-diam gagal (return False tanpa alasan),
+        lalu encode-data game 8 ditolak "Not authorized" dan game
+        9+ jatuh ke "belum login" (23:23 WIB).
+        -> True kalau token baru didapat. Gagalnya ditulis ke log
+        (tanpa token) supaya tidak diam-diam lagi."""
         if not self.refresh_token:
             return False
         _st, payload = self._api("POST", "/api/auth/refresh", {
-            "refresh_token": self.refresh_token, "platform": "web"})
+            "refresh_token": self.refresh_token}, auth=False)
         if not isinstance(payload, dict) or not payload.get("success"):
+            self.emit("RollerCoin: refresh token gagal: "
+                      + self._api_error(payload))
             return False
         data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            self.emit("RollerCoin: refresh token gagal: respons "
+                      "refresh bukan dict.")
+            return False
         new_access = data.get("access_token")
         if not new_access:
+            self.emit("RollerCoin: refresh token gagal: respons "
+                      "tidak membawa access_token baru.")
             return False
         self.access_token = new_access
         if data.get("refresh_token"):
             self.refresh_token = data["refresh_token"]
+        self.token_obtained_at = time.time()
         return True
+
+    def access_token_expires_in(self):
+        """Sisa umur access_token (detik) kalau token-nya JWT dengan
+        klaim exp — persis cara client web mengeceknya (chunk 8548:
+        1e3*exp < Date.now() = kedaluwarsa). None kalau token
+        opaque / exp tidak terbaca."""
+        token = self.access_token or ""
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        try:
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload = json.loads(
+                base64.urlsafe_b64decode(padded).decode("utf-8"))
+            exp = payload.get("exp")
+            if exp is None:
+                return None
+            return float(exp) - time.time()
+        except Exception:
+            return None
+
+    def ensure_fresh_token(self, margin_s=300):
+        """Pastikan access_token masih berlaku SEBELUM dipakai —
+        seperti getAccessToken() di client web yang refresh
+        proaktif kalau JWT kedaluwarsa, bukan menunggu 401.
+        JWT: refresh kalau sisa < margin_s (default 5 menit).
+        Token opaque: refresh kalau sudah dipakai > 600 detik
+        sejak didapat/di-refresh. Kalau umur token tidak diketahui
+        sama sekali (mis. sesi dimuat dari file lama tanpa
+        token_obtained_at), JANGAN menebak — kembalikan True dan
+        biarkan jalur reaktif (401 -> refresh) yang bekerja,
+        supaya token yang sebenarnya masih hidup tidak dibuang.
+        -> True kalau token bisa dipakai, False kalau refresh
+        gagal / tidak ada refresh_token."""
+        if not self.access_token:
+            return False
+        remaining = self.access_token_expires_in()
+        if remaining is not None:
+            if remaining > margin_s:
+                return True
+        elif self.token_obtained_at is not None:
+            if time.time() - self.token_obtained_at < 600:
+                return True
+        else:
+            return True
+        if self.refresh_access_token():
+            self.emit("RollerCoin: access_token diperbarui proaktif "
+                      "(sebelum kedaluwarsa di tengah game).")
+            return True
+        return False
 
     # -- profil / power --------------------------------------------------
     def fetch_power(self, _retried=False):
@@ -10333,6 +10437,14 @@ class RollerCoinClient:
             if not recovered:
                 return ("error", f"{name}: belum login — login dulu "
                                  "dengan kode dari email.")
+        # v4.5.10: refresh PROAKTIF sebelum game dimulai — jangan
+        # menunggu 401 di tengah game. Token impor Web hidup ~15
+        # menit; satu game 40-70 detik + jeda antar game, jadi
+        # token yang masih hidup di awal game bisa mati sebelum
+        # finish (game 8 Coin Flip, 15:28:46 WIB).
+        if not self.ensure_fresh_token():
+            return ("error", f"{name}: belum login — login dulu "
+                             "dengan kode dari email.")
         if game_id not in ROLLERCOIN_GAME_NAMES:
             return ("error", f"Tidak ada game {game_id}.")
         uid = self.get_uid()
@@ -10363,7 +10475,24 @@ class RollerCoinClient:
             started = self._game_start(ws, uid, game_id)
             if isinstance(started, tuple) and len(started) == 2 and \
                     started[0] in ("error", "blocked"):
-                return started
+                if started[0] == "error" and \
+                        "Not authorized" in str(started[1]) and \
+                        self.refresh_access_token():
+                    # v4.5.10: token mati persis saat start — refresh
+                    # + WS baru (token baru) + start ulang sekali.
+                    self.emit(f"RollerCoin: start {name} ditolak "
+                              "(token kedaluwarsa) — refresh + coba lagi.")
+                    ws2 = self._ws_game_connect()
+                    if ws2 is not None:
+                        try:
+                            ws.close()
+                        except Exception:
+                            pass
+                        ws = ws2
+                        started = self._game_start(ws, uid, game_id)
+                if isinstance(started, tuple) and len(started) == 2 and \
+                        started[0] in ("error", "blocked"):
+                    return started
             user_game_id, lvl = started
             score = ROLLERCOIN_SCORE_MAX[game_id].get(lvl) or \
                 ROLLERCOIN_SCORE_MAX[game_id][1]
@@ -10408,8 +10537,44 @@ class RollerCoinClient:
                         ws.ping()
                     except Exception:
                         pass
+            # v4.5.10: token bisa kedaluwarsa SELAMA menunggu durasi
+            # game (40-70 detik) — refresh proaktif SEBELUM finish,
+            # dan sambung ulang WS dengan token baru kalau token
+            # berubah (WS lama dibuka dengan token lama).
+            token_before_finish = self.access_token
+            if not self.ensure_fresh_token():
+                return ("error", f"{name}: belum login — login dulu "
+                                 "dengan kode dari email.")
+            if self.access_token != token_before_finish:
+                ws2 = self._ws_game_connect()
+                if ws2 is None:
+                    return ("error", f"{name}: WS game putus setelah "
+                                     "refresh token dan reconnect gagal.")
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+                ws = ws2
             kind, result = self._game_finish(ws, uid, game_id,
                                              user_game_id, score, 3)
+            if kind != "ok" and "Not authorized" in str(result):
+                # v4.5.10: finish ditolak 401 padahal start lolos
+                # (game 8 Coin Flip, 15:28:46 WIB) — refresh +
+                # WS baru + finish ulang sekali (encode ulang,
+                # user_game_id sama).
+                if self.refresh_access_token():
+                    ws2 = self._ws_game_connect()
+                    if ws2 is not None:
+                        try:
+                            ws.close()
+                        except Exception:
+                            pass
+                        ws = ws2
+                        self.emit(f"RollerCoin: finish {name} ditolak "
+                                  "(token kedaluwarsa) — refresh + "
+                                  "coba lagi lewat WS baru.")
+                        kind, result = self._game_finish(
+                            ws, uid, game_id, user_game_id, score, 3)
             if kind != "ok" and \
                     "tidak ada game_finished_accepted" in str(result):
                 # v4.5.8: finish tidak terjawab kemungkinan WS mati
@@ -10903,17 +11068,26 @@ class RollerCoinEngine:
             metric_name = "total"
         kind, detail = client.play_game(
             game_id, stop_fn=lambda: self.stop_event.is_set())
-        if kind == "error" and "belum login" in detail:
+        if kind == "error" and ("belum login" in detail or
+                                "Not authorized" in detail):
             # v4.5.8: gagal "belum login" di tengah loop sering hanya
             # token yang kedaluwarsa / satu request jaringan yang
             # putus (game 6) — refresh + coba sekali lagi sebelum
             # dihitung gagal (supaya tidak memicu backoff 5-gagal).
+            # v4.5.10: "Not authorized" juga masuk sini — encode-data
+            # game 8 ditolak 401 padahal start lolos, dan play_game
+            # sendiri sudah mencoba refresh+retry, tapi kalau masih
+            # gagal di sini, satu percobaan terakhir di level engine.
             if client.refresh_access_token():
                 client.fetch_power()
                 if client.logged_in:
                     kind, detail = client.play_game(
                         game_id,
                         stop_fn=lambda: self.stop_event.is_set())
+                    # Token hasil refresh (termasuk refresh_token
+                    # yang dirotasi) disimpan supaya selamat dari
+                    # restart engine dalam satu container.
+                    self._save_session()
         if kind == "blocked":
             self._set_last_game(game_id, "blocked", detail)
             self.blocked_reason = detail
@@ -11206,7 +11380,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.9",
+        "version": "4.5.10",
         **snap,
     })
 

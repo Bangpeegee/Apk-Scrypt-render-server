@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.9, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.10, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -809,6 +809,25 @@ resmi (tidak ada API publik):**
   (commit `c8b13b04`), snapshot membawa kunci breakdown — nilai
   masih None sampai NealZz login ulang (redeploy menghapus sesi
   engine; Tab Web → "✓ Pakai Login Ini").
+- **v4.5.10 — perbaikan token kedaluwarsa di tengah loop**
+  (pertanyaan NealZz 23:27 WIB "Knpa ad game yg tidak verif?" —
+  game 1–7 VERIFIED, game 8 Coin Flip 15:28:46 WIB "encode-data
+  ditolak: Not authorized", game 9–12 "belum login"). Akar masalah:
+  (1) refresh lama mengirim `Authorization: Bearer` token yang
+  sudah kedaluwarsa + `platform: "web"` — bukti bundle live
+  (chunk 8548, `refreshTokens()`): client web mengirim refresh
+  TANPA header auth sama sekali, body `{"refresh_token": ...}`
+  saja; refresh lama diam-diam gagal tanpa alasan. (2) Refresh
+  hanya reaktif saat `fetch_power` 401 — `encode-data` di finish
+  adalah panggilan pertama yang kena 401 (token mati SELAMA
+  durasi game). Perbaikan: `_api(auth=False)` untuk refresh;
+  `ensure_fresh_token()` proaktif sebelum tiap game DAN sebelum
+  finish (JWT exp < 5 menit, atau token opaque > 600 detik sejak
+  didapat — access token hidup ~15 menit); start/finish yang
+  ditolak "Not authorized" di-retry sekali setelah refresh +
+  reconnect WS dengan token baru; `_play_one_game` juga retry
+  "Not authorized"; kegagalan refresh kini ditulis ke log; token
+  hasil refresh disimpan ke file sesi. Test server 469/469 PASS.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**
