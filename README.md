@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.5, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.6, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -709,6 +709,32 @@ resmi (tidak ada API publik):**
   tombol "✓ Pakai Login Ini" + "Pakai login Web ini untuk bot",
   dan toast "Login dulu" diganti teks status di dalam kartu
   (tidak lagi menutupi tombol Simpan).
+- **v4.5.6 — fungsi encode skor DI-REVERSE + `play_game()` jalan**
+  (perintah "Ayo" + "Smua game nya agar verif" 9 Des 2026 20:35
+  WIB). Dari JS bundle live (chunk game `uqUrvJeCbN39...` +
+  `DaLam0TySYd5KhxLOZ933.js`): finish game memanggil
+  `la(result, uid)` → `POST /api/game/encode-data/<uid> {data}` →
+  WS `wss://ws.rollercoin.com/cmd {cmd: "game_end_request",
+  cmdval: <data>}`; start game sama polanya
+  (`qe({game_number}, uid)` → `POST
+  /api/game/encode-start-game-data/<uid>?seccode=` → WS
+  `game_start_request` → `game_start_response {user_game_id,
+  level, cool_down}`). `la`/`qe` = AES-256-CBC, key =
+  utf8(MD5hex turunan UID: digit UID diurutkan + awalan UID +
+  jumlah digit), IV utf8(`dYQ9R99bkKLsLHad`), PKCS7, output
+  base64 — implementasi Python (pycryptodome) terverifikasi
+  offline sepakat byte-for-byte dengan referensi Node dari kode
+  JS asli (5 test vector). Payload finish:
+  `{power: skor, time: Date.now(), user_game_id, win_status: 3}`;
+  skor maks per level dari tabel `Se` bundle (Lv1 Coin Click =
+  6000) dan power yang diberikan = skor/5 (Se/5 = reward Lv1 di
+  semua 15 game). `play_game()` kini: WS connect
+  (`?token=<access_token>`) → `games_data_request` → start →
+  tunggu durasi game → finish → tunggu `game_finished_accepted`;
+  engine tetap memverifikasi lewat DELTA POWER (VERIFIED hanya
+  kalau power benar naik sebesar reward Lv1). Dependensi baru:
+  `pycryptodome` + `websocket-client`. Coin Click dites live
+  dulu sebagai proof, baru 14 game lain satu per satu.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**
@@ -722,12 +748,13 @@ resmi (tidak ada API publik):**
   Kalau `captcha-status` bilang captcha diwajibkan, engine berhenti
   di `MENUNGGU CAPTCHA` — selesaikan captcha lewat Tab Web (proxy
   server), lalu tekan "Kirim Kode" lagi.
-- **Submit skor game BELUM BISA.** Mekanisme diketahui dari JS
-  bundle: `POST /api/game/encode-data/<uid>` + WebSocket
-  `{cmd: "game_end_request"}` — tapi fungsi encode hasil game belum
-  di-reverse dan uid sesi game belum diketahui cara memperolehnya.
-  `play_game()` selalu BLOCKED "butuh live trace". Coin Click
-  (game 1) adalah proof pertama; 14 game lain UNVERIFIED.
+- **Submit skor game SUDAH BISA (v4.5.6).** Fungsi encode
+  di-reverse dari JS bundle live (AES-CBC, kunci MD5 turunan UID)
+  dan `play_game()` memainkan game sungguhan (start → tunggu
+  durasi → finish → WS accepted). VERIFIED per game HANYA dari
+  delta power live — Coin Click (game 1) adalah proof pertama;
+  14 game lain dites satu per satu dan dicatat
+  VERIFIED/UNVERIFIED-nya sendiri.
 - Reward Lv1 dari `REWARD_TABLE` script bot ter-decode (kedua file
   sepakat; Coin Click Lv1 = 1200 … Mission Hampossible Lv1 = 7000).
   VERIFIED hanya dari delta power; satuan reward diasumsikan sama

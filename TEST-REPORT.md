@@ -2119,4 +2119,34 @@ Sesi login TIDAK tersimpan setelah kode diverifikasi.
 - `play_game()` server tetap BLOCKED (encode skor belum di-reverse). APK tetap NOT TESTED di HP.
 
 ### Deploy v4.5.5 (terverifikasi live)
-- (diisi setelah push + verifikasi Railway)
+- Push: commit `5e6808aef2af0855b5e9624453cb4f7e3409e60c` ("RollerCoin module v4.5.5", 4 file). Head sebelum push terkonfirmasi `bd1b2202…` (v4.5.4) = sync record terakhir, tanpa divergensi. Sync record 45 entri. Catatan: edit TEST-REPORT ini (bagian deploy) ditulis SETELAH push dan belum di-push lagi — ikut push berikutnya.
+- Railway auto-deploy: `GET /` -> `"version": "4.5.5"`, key `rollercoin` ada, status `stopped`, `logged_in: false`, uptime 0 detik (deploy segar).
+- Verifikasi live: `/rollercoin/web/` -> 200, `/game` -> 200, `/api/auth/captcha-status` -> 200 JSON asli (`is_captcha_required: true`, challenge baru). `POST /rollercoin/control action=set_session` token palsu -> HTTP 400 ditolak dengan benar (bukan login palsu).
+- Bukti final hanya bisa dari HP NealZz: install APK web-sync -> Tab Web sudah login -> tekan "✓ Pakai Login Ini" -> Pengaturan "Sudah login (sesi Web dipakai untuk bot)" -> PLAY tidak diblokir toast.
+
+## v4.5.6 — Fungsi encode skor di-reverse + play_game() jalan (9 Des 2026)
+
+Perintah NealZz 9 Des 2026 20:35 WIB: "Ayo" + "Smua game nya agar verif" — setelah sinkronisasi login v4.5.5 berhasil (`logged_in: true`, sesi Web dipakai engine 13:33 WIB), loop Start malah backoff 20 menit karena `play_game()` masih BLOCKED "fungsi encode belum di-reverse".
+
+### Bukti dari bundle JS live (bukan tebakan)
+- Chunk game `uqUrvJeCbN39-DmhjZ4Qc.js` (481.704 byte, dari `main-app/a8e03e97.../assets/js/`): `gameFinishCallback` memanggil `la(s, uid)` lalu `POST /api/game/encode-data/<uid> {data: o}` lalu `Et.send({cmd: "game_end_request", cmdval: n.data})`. `la` = `e as la` dari `DaLam0TySYd5KhxLOZ933.js`.
+- `DaLam0TySYd5KhxLOZ933.js`: `qe = (n,a) => new Pe($e(a)).encode(JSON.stringify(n))`; `Pe` = AES-CBC, key = utf8(secret), IV = utf8("dYQ9R99bkKLsLHad"), PKCS7, output base64 (aes-js `N`); `$e(uid)` = MD5 hex dari [digit UID diurutkan naik, `len(digit)` karakter pertama UID, jumlah digit] digabung; UID tanpa digit -> MD5("defaultrollersid"). `F.hash` = MD5 (konstanta awal 1732584193...).
+- Start game (`DaLam0TySYd5KhxLOZ933.js`, class Q): `qe({game_number}, uid)` -> `POST /api/game/encode-start-game-data/<uid>?seccode=` -> WS `game_start_request`; balasan `game_start_response {user_game_id, game_number, level, cool_down}` -> `setCurrentGameInfo({id: user_game_id, ...})`.
+- Payload finish (`getGameFinishedResultPayload`): `{power: skor, time: Date.now(), user_game_id: currentGameInfo.id, win_status}`; `win_status === 3` = menang; GameEnd scene: `score = isWin ? t.score : 0`; `openFinishGameModal(score, finishStatus)`. Coin Click: 40 koin, tiap klik +`currentDiffScore/40`, capped di `currentDiffScore` = `Se[1][level]` (Lv1 = 6000), menang (status 3) kalau semua 40 koin hancur sebelum 40 dtk.
+- Tabel `Se` (app-CqwYlGkp.js): skor maks Lv1 per game; `Se[game][1] / 5` = reward Lv1 script ter-decode di SEMUA 15 game (6000/5=1200, 32760/5=6552, ... 35000/5=7000) — jadi power yang diberikan = skor/5.
+- WS game = `wss://ws.rollercoin.com/cmd` (`Te`, export `aN`); auth via `?token=<access_token>` (class `Ca` di `Dhq4gfbQwTx0gZ5CB9a0y.js`); balasan finish: `game_finished_accepted {power, ...}` / `game_finished_error`.
+- UID = `userData.id` dari profil (`SET_USER` di app.js) — server mengambilnya dari `GET /api/profile/user-profile-data` (fallback: payload JWT access_token).
+
+### Verifikasi offline encode
+- Implementasi referensi Node (ditranskrip dari kode JS asli) + implementasi Python (pycryptodome) SEPAKAT byte-for-byte di 5 test vector (kunci turunan + ciphertext AES-CBC), termasuk payload finish Coin Click `{power: 6000, time: 1796820000000, user_game_id: 987654, win_status: 3}` uid "12345".
+
+### Perbaikan server (`server.py`, versi `4.5.5` -> `4.5.6`)
+- `rollercoin_derive_key(uid)` + `rollercoin_encode(payload, uid)` (modul-level, terdokumentasi).
+- `ROLLERCOIN_SCORE_MAX` (tabel `Se` lengkap level 1-10, 15 game) + `ROLLERCOIN_GAME_DURATION_S` (durasi nominal: 1:40, 2:40, 3:40, 4:60, 5:70, 6:40, 7:60, 8:60, 9:60, 10:60, 11:60, 12:60, 13:40, 14:45, 15:30).
+- `RollerCoinClient.get_uid()`, `_ws_game_connect()`, `_ws_wait_cmd()`, `_ws_games_data()`, `_game_start()`, `_game_finish()`, dan `play_game()` yang ditulis ulang: WS connect -> games_data (level + cool_down) -> start -> tunggu durasi game (interruptible via stop_fn) -> finish (skor maks level, win_status 3) -> tunggu `game_finished_accepted`. "ok" di sini baru berarti submit diterima; VERIFIED/UNVERIFIED tetap diputuskan engine dari DELTA POWER (`_play_one_game`, sudah ada — kini memanggil `play_game(game_id, stop_fn=...)`).
+- Dependensi baru di `requirements.txt`: `pycryptodome==3.20.0`, `websocket-client==1.8.0` (lazy import di `play_game` — kalau lib belum terpasang, jawaban "blocked/error" yang jelas, bukan crash).
+- Test baru (5, total 442): `test_rollercoin_encode_matches_js_bundle_vectors` (vector Node), `test_rollercoin_score_max_is_five_times_lv1_reward`, `test_play_game_requires_login`, `test_play_game_full_flow_mocked_ws_and_api` (wiring encode + WS cmd + body POST), `test_play_game_start_rejected_is_error_not_blocked`. Test lama `test_play_game_blocked_with_precise_reason` dihapus (perilaku lama sudah tidak ada). 6 asersi versi di-update ke `4.5.6`.
+- Verifikasi lokal: `python3 -m unittest test_server` -> **442/442 PASS**.
+
+### BELUM terverifikasi — jujur
+- Encode terverifikasi offline (Python vs Node), TAPI bukti final tetap live: `encode-start-game-data` / `encode-data` harus menjawab `success: true` dengan token + UID akun nyata, dan power harus benar naik sebesar reward Lv1. Rencana live test: Coin Click 1x dulu (game 1 saja), cek delta power, baru 14 game lain satu per satu. Kalau server menolak (mis. validasi waktu/skor di sisi RollerCoin), itu akan terlihat sebagai `game_finished_error` / encode ditolak — dan akan dilaporkan apa adanya, bukan ditebak.

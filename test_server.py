@@ -917,7 +917,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.5")
+        self.assertEqual(data["version"], "4.5.6")
 
 
 class TestHealth(unittest.TestCase):
@@ -2642,7 +2642,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.5")
+        self.assertEqual(data["version"], "4.5.6")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4367,7 +4367,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.5")
+        self.assertEqual(data["version"], "4.5.6")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5843,7 +5843,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.5")
+        self.assertEqual(data["version"], "4.5.6")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6904,7 +6904,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.5")
+        self.assertEqual(data["version"], "4.5.6")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7180,16 +7180,155 @@ class TestRollerCoinClient(unittest.TestCase):
         self.assertEqual(kind, "error")
         self.assertFalse(client.logged_in)
 
-    def test_play_game_blocked_with_precise_reason(self):
-        session = FakeSession(
+    def test_rollercoin_encode_matches_js_bundle_vectors(self):
+        # v4.5.6: qe()/la() di-reverse dari bundle live (AES-256-CBC,
+        # key = MD5hex turunan UID, IV dYQ9R99bkKLsLHad, PKCS7,
+        # base64). Vector di bawah dihitung implementasi referensi
+        # Node yang ditranskrip langsung dari kode JS asli — Python
+        # HARUS sepakat byte-for-byte, kalau tidak encode-data
+        # ditolak RollerCoin ("Data can't be encoded").
+        self.assertEqual(
+            server.rollercoin_derive_key("12345"),
+            "0ed090e1aa769c50823cda74e8ed6af5")
+        self.assertEqual(
+            server.rollercoin_derive_key("no-digits-here"),
+            "1509fa0bcf93e7bfe8038fc0886e84d4")
+        self.assertEqual(
+            server.rollercoin_encode({"game_number": 1}, "12345"),
+            "UhhkyltbWZpFrQ6Ir+SXMJXnDCABHw3mQpFStfs58JI=")
+        self.assertEqual(
+            server.rollercoin_encode({"game_number": 1},
+                                     "no-digits-here"),
+            "u7fbHNhe5UlFz99HIBT2lu3T3ugXXvmRXAHeH0IgUfE=")
+        self.assertEqual(
+            server.rollercoin_encode(
+                {"power": 6000, "time": 1796820000000,
+                 "user_game_id": 987654, "win_status": 3}, "12345"),
+            "nVl9H7HUz3FCcXYmonYu7Z1hKzuAaonEJb+RtPLBRC3eRHEaKeRIdmDB"
+            "s4uWr4g09YObu1gIPPIND6NVqutJGN1NuegdTCkOVZCp2xYly9o=")
+
+    def test_rollercoin_score_max_is_five_times_lv1_reward(self):
+        # Tabel Se bundle: skor maks Lv1 / 5 = reward Lv1 script
+        # ter-decode di SEMUA 15 game — power yang diberikan server
+        # = skor/5, jadi delta yang diverifikasi engine konsisten.
+        for gid in range(1, 16):
+            self.assertEqual(
+                server.ROLLERCOIN_SCORE_MAX[gid][1] // 5,
+                server.ROLLERCOIN_REWARD_LV1[gid])
+            self.assertEqual(
+                server.ROLLERCOIN_SCORE_MAX[gid][1] % 5, 0)
+
+    def test_play_game_requires_login(self):
+        client = self._client(
             lambda m, u, **k: _rollercoin_api_json(ROLLERCOIN_POWER_OK))
-        client = server.RollerCoinClient(lambda m: None, session=session)
-        client.logged_in = True
+        client.logged_in = False
         kind, detail = client.play_game(1)
-        self.assertEqual(kind, "blocked")
-        self.assertIn("encode-data", detail)
-        self.assertIn("live trace", detail)
-        self.assertTrue(all(m == "GET" for m, _u in session.calls))
+        self.assertEqual(kind, "error")
+        self.assertIn("belum login", detail)
+
+    def test_play_game_full_flow_mocked_ws_and_api(self):
+        # Alur lengkap dengan WS + API di-mock: games_data ->
+        # start (encode-start-game-data) -> tunggu durasi (di-0-kan
+        # di test ini) -> finish (encode-data) -> accepted.
+        # Memastikan wiring encode + WS cmd + payload benar.
+        seen = {"posts": [], "ws_sent": []}
+
+        class FakeWS:
+            def __init__(self):
+                self.queue = [
+                    json.dumps({"cmd": "games_data_response",
+                                "cmdval": [{"game_number": 1,
+                                            "level": {"level": 1},
+                                            "cool_down": 0}]}),
+                    json.dumps({"cmd": "game_start_response",
+                                "cmdval": {"user_game_id": 777,
+                                           "game_number": 1,
+                                           "level": {"level": 1},
+                                           "cool_down": 0}}),
+                    json.dumps({"cmd": "game_finished_accepted",
+                                "cmdval": {"power": 1200}}),
+                ]
+
+            def send(self, raw):
+                seen["ws_sent"].append(json.loads(raw))
+
+            def recv(self):
+                return self.queue.pop(0)
+
+            def settimeout(self, _s):
+                pass
+
+            def close(self):
+                pass
+
+        def handler(method, url, **kwargs):
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"id": "12345", "name": "HENSON WALTER"}})
+            seen["posts"].append((url, kwargs.get("json")))
+            return _rollercoin_api_json(
+                {"success": True, "data": "enc-data-xyz"})
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.access_token = "tok-123"
+        fake_ws = FakeWS()
+        client._ws_game_connect = lambda timeout=20: fake_ws
+        orig_duration = server.ROLLERCOIN_GAME_DURATION_S[1]
+        server.ROLLERCOIN_GAME_DURATION_S[1] = 0
+        try:
+            kind, detail = client.play_game(1)
+        finally:
+            server.ROLLERCOIN_GAME_DURATION_S[1] = orig_duration
+        self.assertEqual(kind, "ok")
+        self.assertIn("skor 6000", detail)
+        start_posts = [p for p in seen["posts"]
+                       if "encode-start-game-data" in p[0]]
+        self.assertEqual(len(start_posts), 1)
+        self.assertEqual(
+            start_posts[0][1]["data"],
+            server.rollercoin_encode({"game_number": 1}, "12345"))
+        end_posts = [p for p in seen["posts"]
+                     if "encode-data" in p[0]
+                     and "encode-start" not in p[0]]
+        self.assertEqual(len(end_posts), 1)
+        cmds = [m.get("cmd") for m in seen["ws_sent"]]
+        self.assertIn("game_start_request", cmds)
+        self.assertIn("game_end_request", cmds)
+        end_req = [m for m in seen["ws_sent"]
+                   if m.get("cmd") == "game_end_request"][0]
+        self.assertEqual(end_req["cmdval"], "enc-data-xyz")
+
+    def test_play_game_start_rejected_is_error_not_blocked(self):
+        def handler(method, url, **kwargs):
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True, "data": {"id": "12345"}})
+            return _rollercoin_api_json(
+                {"success": False, "error": "invalid_data"})
+
+        class FakeWS:
+            def send(self, _raw):
+                pass
+
+            def recv(self):
+                return json.dumps(
+                    {"cmd": "games_data_response", "cmdval": []})
+
+            def settimeout(self, _s):
+                pass
+
+            def close(self):
+                pass
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.access_token = "tok-123"
+        client._ws_game_connect = lambda timeout=20: FakeWS()
+        kind, detail = client.play_game(1)
+        self.assertEqual(kind, "error")
+        self.assertIn("encode-start-game-data", detail)
 
     def test_verify_power_delta(self):
         # Aturan yang sama seperti reward lain: VERIFIED hanya dari delta.
@@ -7370,7 +7509,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.5")
+        self.assertEqual(data["version"], "4.5.6")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")

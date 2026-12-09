@@ -285,6 +285,35 @@ Python yang jalan di Render free tier:
     membawa "logged_in" supaya APK tahu engine sudah login dan
     tidak lagi memblokir PLAY. Tab Web juga dibuat full-screen
     di APK (kartu Cara pakai/Trade-off jadi collapsible).
+  - v4.5.6: fungsi encode skor RollerCoin DI-REVERSE dari JS bundle
+    live (perintah "Ayo" + "Smua game nya agar verif" 9 Des 2026
+    20:35 WIB). Bukti dari bundle main-app a8e03e97...: chunk game
+    (uqUrvJeCbN39...) gameFinishCallback memanggil la(result, uid)
+    -> POST /api/game/encode-data/<uid> {data} -> WS
+    wss://ws.rollercoin.com/cmd {cmd:"game_end_request",
+    cmdval:<data dari encode-data>}; start game sama polanya
+    (qe({game_number}, uid) -> POST
+    /api/game/encode-start-game-data/<uid>?seccode= -> WS
+    game_start_request -> game_start_response {user_game_id,
+    level, cool_down}). la/qe = AES-256-CBC (key = utf8(MD5hex
+    turunan UID: digit UID diurutkan + awalan UID + jumlah digit),
+    IV utf8("dYQ9R99bkKLsLHad"), PKCS7, output base64 — diverifikasi
+    offline: implementasi Python (pycryptodome) sepakat byte-for-byte
+    dengan implementasi referensi Node dari kode JS asli di 5 test
+    vector. Payload finish: {power: skor, time: Date.now(),
+    user_game_id, win_status: 3=menang}; skor maks per level dari
+    tabel Se di bundle (Se[game][level], Lv1 Coin Click = 6000) dan
+    power yang diberikan = skor/5 (Se/5 = reward Lv1 script
+    ter-decode di semua 15 game — 6000/5=1200 dst). play_game()
+    kini memainkan game sungguhan: start -> tunggu durasi game ->
+    finish -> tunggu game_finished_accepted, lalu engine tetap
+    memverifikasi lewat DELTA POWER (VERIFIED hanya kalau power
+    benar naik sebesar reward Lv1; kalau tidak, UNVERIFIED — bukan
+    VERIFIED palsu). Satu game dites live dulu (Coin Click),
+    baru 14 game lain satu per satu; tiap game dicatat
+    VERIFIED/UNVERIFIED-nya sendiri. Dependensi baru:
+    pycryptodome + websocket-client (WS game ke
+    wss://ws.rollercoin.com/cmd?token=<access_token>).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -311,6 +340,7 @@ JUJUR soal free tier Render:
 """
 
 import base64
+import hashlib
 import hmac
 import html
 import json
@@ -9371,13 +9401,12 @@ class WmrfastEngine:
 #    MENUNGGU CAPTCHA — captcha diselesaikan user lewat Tab Web
 #    (proxy server, /rollercoin/web), lalu tekan "Kirim Kode" lagi.
 #    Captcha TIDAK PERNAH ditebak.
-#  - Submit skor game: mekanisme DIKETAHUI (POST
-#    /api/game/encode-data/<uid> + WebSocket game_end_request),
-#    tapi fungsi encode hasil game BELUM di-reverse dan uid sesi
-#    game belum diketahui cara memperolehnya — play_game() BLOCKED
-#    "butuh live trace" sampai itu terbukti. Coin Click (game 1)
-#    adalah proof pertama; 14 game lain UNVERIFIED sampai dites live
-#    satu per satu.
+#  - Submit skor game: DI-REVERSE dari JS bundle live (v4.5.6,
+#    9 Des 2026) — encode AES-CBC (qe/la) + encode-start-game-data
+#    + WS game_start_request, lalu encode-data + WS
+#    game_end_request; play_game() memainkan game sungguhan dan
+#    engine memverifikasi lewat DELTA POWER (Coin Click = proof
+#    pertama, 14 game lain satu per satu).
 #  - Login ulang: sesi di memori + file rollercoin_session.json
 #    (best-effort, mode 0600, token TIDAK PERNAH ditulis ke log).
 #    Kalau sesi habis / service restart tanpa sesi tersimpan, engine
@@ -9422,6 +9451,97 @@ ROLLERCOIN_REWARD_LV1 = {
 }
 # Durasi (detik) dari TIME_TABLE — HANYA game 13-15 yang punya durasi.
 ROLLERCOIN_TIME_S = {13: 40, 14: 45, 15: 30}
+# Skor MAKSIMUM per game per level — tabel `Se` dari JS bundle live
+# (app-CqwYlGkp.js, setReward): skor = power yang dikirim di payload
+# finish; power yang DIBERIKAN server = skor / 5 (Se[game][1] / 5 =
+# reward Lv1 script ter-decode di SEMUA 15 game: 6000/5=1200 dst).
+ROLLERCOIN_SCORE_MAX = {
+    1: {1: 6000, 2: 6000, 3: 6000, 4: 6000, 5: 7200, 6: 7200, 7: 7200,
+        8: 7200, 9: 8400, 10: 8400},
+    2: {1: 32760, 2: 36120, 3: 38610, 4: 42000, 5: 44805, 6: 47700,
+        7: 50310, 8: 53235, 9: 56160, 10: 70200},
+    3: {1: 11880, 2: 12960, 3: 13650, 4: 14700, 5: 15750, 6: 16800,
+        7: 17850, 8: 18900, 9: 19950, 10: 21000},
+    4: {1: 33840, 2: 34560, 3: 36000, 4: 37440, 5: 38160, 6: 39600,
+        7: 54720, 8: 55680, 9: 57600, 10: 58560},
+    5: {1: 10800, 2: 10980, 3: 11160, 4: 13230, 5: 13440, 6: 13650,
+        7: 13860, 8: 14070, 9: 14280, 10: 15630},
+    6: {1: 30450, 2: 32460, 3: 34530, 4: 36660, 5: 38850, 6: 41130,
+        7: 43440, 8: 45840, 9: 48270, 10: 50760},
+    7: {1: 5040, 2: 5355, 3: 5670, 4: 5985, 5: 6300, 6: 6615, 7: 6930,
+        8: 7245, 9: 7560, 10: 7875},
+    8: {1: 5760, 2: 5760, 3: 5760, 4: 7680, 5: 8040, 6: 8040, 7: 8040,
+        8: 10050, 9: 10050, 10: 10050},
+    9: {1: 15060, 2: 16470, 3: 17790, 4: 19020, 5: 20130, 6: 21150,
+        7: 22050, 8: 22920, 9: 23670, 10: 24330},
+    10: {1: 17640, 2: 19110, 3: 20580, 4: 22050, 5: 23520, 6: 24990,
+         7: 26460, 8: 27930, 9: 29400, 10: 30870},
+    11: {1: 32640, 2: 34875, 3: 37125, 4: 39360, 5: 41595, 6: 43845,
+         7: 46080, 8: 48315, 9: 50565, 10: 52800},
+    12: {1: 12750, 2: 14850, 3: 16650, 4: 18600, 5: 20400, 6: 22350,
+         7: 24300, 8: 26250, 9: 28200, 10: 30000},
+    13: {1: 12750, 2: 14850, 3: 16650, 4: 18600, 5: 20400, 6: 22350,
+         7: 24300, 8: 26250, 9: 28200, 10: 30000},
+    14: {1: 35000, 2: 40000, 3: 45000, 4: 50000, 5: 55000, 6: 60000,
+         7: 65000, 8: 70000, 9: 75000, 10: 80000},
+    15: {1: 12750, 2: 14850, 3: 16650, 4: 18600, 5: 20400, 6: 22350,
+         7: 24300, 8: 26250, 9: 28200, 10: 30000},
+}
+# Durasi permainan (detik) per game level 1 — dari daftar game bundle
+# (field `time` / setTime) + scene Phaser (gameTime). Dipakai sebagai
+# jeda start -> finish supaya delta waktu masuk akal; Coin Click 40 dtk.
+ROLLERCOIN_GAME_DURATION_S = {
+    1: 40, 2: 40, 3: 40, 4: 60, 5: 70, 6: 40, 7: 60, 8: 60, 9: 60,
+    10: 60, 11: 60, 12: 60, 13: 40, 14: 45, 15: 30,
+}
+ROLLERCOIN_GAME_WS_URL = "wss://ws.rollercoin.com/cmd"
+ROLLERCOIN_ENCODE_IV = b"dYQ9R99bkKLsLHad"
+
+
+def rollercoin_derive_key(uid):
+    """Turunan kunci encode dari UID — fungsi $e() di bundle live
+    (DaLam0TySYd5KhxLOZ933.js): digit UID diurutkan naik, lalu
+    `len(digit)` karakter pertama UID, lalu jumlah digit; semuanya
+    digabung jadi string lalu MD5 hex. UID tanpa digit ->
+    MD5("defaultrollersid"). -> MD5 hex 32 karakter (kunci AES-256
+    sebagai bytes UTF-8)."""
+    digits = []
+    chars = []
+    if uid:
+        chars = list(str(uid))
+        for ch in chars:
+            # JS: Number(ch) >= 0 (digit -> nilainya; spasi -> 0;
+            # huruf -> NaN -> dilewati).
+            if ch.isdigit():
+                digits.append(int(ch))
+            elif ch.isspace():
+                digits.append(0)
+    if not digits:
+        return hashlib.md5(b"defaultrollersid").hexdigest()
+    total = sum(digits)
+    ordered = sorted(digits)
+    joined = "".join(str(d) for d in ordered) + "".join(
+        chars[:len(ordered)]) + str(total)
+    return hashlib.md5(joined.encode("utf-8")).hexdigest()
+
+
+def rollercoin_encode(payload, uid):
+    """Encode hasil game persis fungsi qe()/la() di bundle live
+    (DaLam0TySYd5KhxLOZ933.js): AES-256-CBC, key = utf8(MD5hex
+    turunan UID), IV utf8("dYQ9R99bkKLsLHad"), padding PKCS7,
+    output base64. payload dict -> JSON compact (seperti
+    JSON.stringify). -> base64 string. Mengangkat ImportError
+    kalau pycryptodome belum terpasang (pemanggil mengubahnya
+    jadi jawaban "blocked" yang jelas, bukan crash)."""
+    from Crypto.Cipher import AES
+    from Crypto.Util.Padding import pad
+    key = rollercoin_derive_key(uid).encode("utf-8")
+    data = payload if isinstance(payload, str) else json.dumps(
+        payload, separators=(",", ":"))
+    cipher = AES.new(key, AES.MODE_CBC, ROLLERCOIN_ENCODE_IV)
+    return base64.b64encode(
+        cipher.encrypt(pad(data.encode("utf-8"),
+                           AES.block_size))).decode("ascii")
 ROLLERCOIN_UNSUPPORTED = {
     "withdraw": ("Tidak didukung — withdraw tetap manual lewat situs "
                  "rollercoin.com (1x/hari per koin, konfirmasi kode "
@@ -9446,11 +9566,14 @@ ROLLERCOIN_UNVERIFIED = [
                "dites dengan akun nyata; satuan reward (Gh/s) masih "
                "asumsi."},
     {"key": "score-submit-endpoint",
-     "reason": "Mekanisme submit DIKETAHUI: POST "
-               "/api/game/encode-data/<uid> + WebSocket "
-               "game_end_request — tapi fungsi encode hasil game belum "
-               "di-reverse dan uid sesi game belum diketahui cara "
-               "memperolehnya; butuh live trace Coin Click."},
+     "reason": "Mekanisme submit DI-REVERSE dari JS bundle live "
+               "(v4.5.6, 9 Des 2026): AES-CBC encode (qe/la) + POST "
+               "/api/game/encode-start-game-data/<uid> + WS "
+               "game_start_request, lalu POST /api/game/encode-data/"
+               "<uid> + WS game_end_request. Fungsi encode terverifikasi "
+               "offline (Python sepakat byte-for-byte dengan referensi "
+               "Node dari kode JS asli); VERIFIED per game HANYA dari "
+               "delta power live, satu game dites dulu (Coin Click)."},
     {"key": "token-refresh-endpoint",
      "reason": "Refresh sesi dilakukan dengan membuka ulang "
                "user-power-data; endpoint refresh khusus belum "
@@ -9515,9 +9638,11 @@ class RollerCoinClient:
       GET  /api/profile/user-power-data
            -> data {games, miners, total, bonus, power, ...}
       GET  /api/profile/user-profile-data
-    Game: POST /api/game/encode-data/<uid> + WebSocket
-    {cmd: "game_end_request"} — fungsi encode-nya BELUM di-reverse,
-    jadi submit skor masih BLOCKED (lihat play_game).
+    Game: POST /api/game/encode-start-game-data/<uid> + WS
+    game_start_request, lalu POST /api/game/encode-data/<uid> +
+    WS game_end_request — fungsi encode-nya (qe/la: AES-CBC, kunci
+    MD5 turunan UID) DI-REVERSE dari bundle live v4.5.6, lihat
+    rollercoin_encode + play_game.
 
     Asumsi yang BELUM terverifikasi (ditandai di kode + README):
     registrationLanguage="en", platform="web", fingerprint = UUID
@@ -9542,6 +9667,7 @@ class RollerCoinClient:
         self.fingerprint = fingerprint or str(uuid.uuid4())
         self.user_id = None
         self.code_id = None
+        self.uid = None  # userData.id (Redux) — kunci encode + path API
         self.access_token = None
         self.refresh_token = None
         self.csrf_token = None
@@ -9755,28 +9881,259 @@ class RollerCoinClient:
                          "kode baru dari email.")
 
     # -- main game -------------------------------------------------------
-    def play_game(self, game_id, level=1):
-        """Coba mainkan satu game.
-        -> ("ok", detail) | ("blocked", alasan) | ("error", alasan).
+    def get_uid(self):
+        """UID akun (userData.id di Redux) — dipakai sebagai kunci
+        encode + path encode-data. Diambil dari
+        GET /api/profile/user-profile-data (data.id) atau, kalau
+        tidak ada, dari payload JWT access_token (sub/id).
+        -> str uid atau None. Token TIDAK PERNAH ditulis ke log."""
+        if getattr(self, "uid", None):
+            return self.uid
+        _st, prof = self._api("GET", "/api/profile/user-profile-data")
+        if isinstance(prof, dict):
+            data = prof.get("data") or {}
+            for key in ("id", "user_id", "uid"):
+                if data.get(key) is not None:
+                    self.uid = str(data[key])
+                    return self.uid
+        token = self.access_token or ""
+        parts = token.split(".")
+        if len(parts) >= 2:
+            try:
+                padded = parts[1] + "=" * (-len(parts[1]) % 4)
+                payload = json.loads(
+                    base64.urlsafe_b64decode(padded).decode("utf-8"))
+                for key in ("sub", "id", "user_id", "uid"):
+                    if payload.get(key) is not None:
+                        self.uid = str(payload[key])
+                        return self.uid
+            except Exception:
+                pass
+        return None
 
-        MEKANISME DIKETAHUI dari JS bundle live: game selesai ->
-        POST /api/game/encode-data/<uid> {data: <hasil ter-encode>}
-        lalu WebSocket {cmd: "game_end_request", cmdval: <hasil>}.
-        Fungsi encode-nya (la) BELUM di-reverse dan uid sesi game
-        belum diketahui cara memperolehnya — jadi TIDAK ADA POST yang
-        dikirim sampai live trace membuktikan cara encode + submitnya.
-        Coin Click (game 1) adalah proof pertama."""
+    def _ws_game_connect(self, timeout=20):
+        """Buka WebSocket game wss://ws.rollercoin.com/cmd?token=...
+        persis class Ca di bundle (token di query string, header
+        Origin rollercoin.com). -> objek WS (websocket-client)
+        atau None (lib belum terpasang / koneksi gagal — pemanggil
+        mengubahnya jadi "error" yang jelas, bukan crash)."""
+        if not self.access_token:
+            return None
+        try:
+            import websocket
+        except ImportError:
+            return None
+        url = ROLLERCOIN_GAME_WS_URL + "?token=" + self.access_token
+        try:
+            return websocket.create_connection(
+                url, timeout=timeout,
+                header=["Origin: https://rollercoin.com",
+                        "User-Agent: Mozilla/5.0 (X11; Linux x86_64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0 Safari/537.36"])
+        except Exception as exc:
+            self.emit(f"RollerCoin: WS game gagal connect: {exc}")
+            return None
+
+    @staticmethod
+    def _ws_wait_cmd(ws, wanted, timeout=30):
+        """Tunggu pesan WS dengan cmd di `wanted` (set str).
+        -> (cmd, cmdval) atau (None, None) kalau timeout / WS mati /
+        pesan bukan JSON. Pesan cmd lain dilewati."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                ws.settimeout(max(1.0, deadline - time.time()))
+                raw = ws.recv()
+            except Exception:
+                return None, None
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            cmd = msg.get("cmd")
+            if cmd in wanted:
+                return cmd, msg.get("cmdval")
+        return None, None
+
+    def _ws_games_data(self, ws, timeout=20):
+        """Minta daftar game + level + cool_down lewat WS
+        (games_data_request -> games_data_response, persis halaman
+        Games di bundle). -> dict {game_number: {level, cool_down}}
+        atau {} kalau tidak terjawab (pemanggil pakai level 1)."""
+        try:
+            ws.send(json.dumps({"cmd": "games_data_request"}))
+        except Exception:
+            return {}
+        _cmd, val = self._ws_wait_cmd(ws, {"games_data_response"},
+                                      timeout)
+        out = {}
+        if isinstance(val, list):
+            for item in val:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    num = int(item.get("game_number"))
+                except (TypeError, ValueError):
+                    continue
+                level = (item.get("level") or {}).get("level", 1)
+                try:
+                    level = int(level or 1)
+                except (TypeError, ValueError):
+                    level = 1
+                out[num] = {"level": level,
+                            "cool_down": item.get("cool_down", 0)}
+        return out
+
+    def _game_start(self, ws, uid, game_id):
+        """Mulai satu game: encode {game_number} -> POST
+        encode-start-game-data -> WS game_start_request -> tunggu
+        game_start_response. -> (user_game_id, level) kalau sukses,
+        ("error"/"blocked", alasan) kalau gagal."""
+        name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
+        try:
+            encoded = rollercoin_encode({"game_number": game_id}, uid)
+        except ImportError:
+            return ("blocked", f"{name}: pycryptodome belum terpasang "
+                               "di server — encode tidak bisa jalan.")
+        _st, payload = self._api(
+            "POST", "/api/game/encode-start-game-data/" + uid +
+            "?seccode=", {"data": encoded})
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return ("error", f"{name}: encode-start-game-data ditolak: "
+                             + self._api_error(payload))
+        try:
+            ws.send(json.dumps({"cmd": "game_start_request",
+                                "cmdval": payload.get("data")}))
+        except Exception as exc:
+            return ("error", f"{name}: WS game_start_request gagal: "
+                             f"{exc}")
+        _cmd, val = self._ws_wait_cmd(ws, {"game_start_response"}, 30)
+        if not isinstance(val, dict) or not val.get("user_game_id"):
+            return ("error", f"{name}: tidak ada game_start_response "
+                             "dari RollerCoin (WS diam / sesi ditolak).")
+        try:
+            cool_down = float(val.get("cool_down") or 0)
+        except (TypeError, ValueError):
+            cool_down = 0
+        if cool_down > 0:
+            return ("error", f"{name}: masih cooling down "
+                             f"({cool_down:.0f} dtk) — coba lagi nanti.")
+        level = (val.get("level") or {}).get("level", 1)
+        try:
+            level = int(level or 1)
+        except (TypeError, ValueError):
+            level = 1
+        return (val.get("user_game_id"), level)
+
+    def _game_finish(self, ws, uid, game_id, user_game_id, score,
+                     win_status=3):
+        """Selesaikan satu game: encode {power, time, user_game_id,
+        win_status} -> POST encode-data -> WS game_end_request ->
+        tunggu game_finished_accepted / game_finished_error.
+        -> ("ok", power_yang_diberikan) | ("error", alasan)."""
+        name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
+        payload_obj = {"power": int(score),
+                       "time": int(time.time() * 1000),
+                       "user_game_id": user_game_id,
+                       "win_status": int(win_status)}
+        try:
+            encoded = rollercoin_encode(payload_obj, uid)
+        except ImportError:
+            return ("error", f"{name}: pycryptodome belum terpasang.")
+        _st, payload = self._api(
+            "POST", "/api/game/encode-data/" + uid, {"data": encoded})
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return ("error", f"{name}: encode-data ditolak: "
+                             + self._api_error(payload))
+        try:
+            ws.send(json.dumps({"cmd": "game_end_request",
+                                "cmdval": payload.get("data")}))
+        except Exception as exc:
+            return ("error", f"{name}: WS game_end_request gagal: "
+                             f"{exc}")
+        cmd, val = self._ws_wait_cmd(
+            ws, {"game_finished_accepted", "game_finished_error"}, 30)
+        if cmd == "game_finished_error":
+            return ("error", f"{name}: RollerCoin menolak hasil game: "
+                             f"{val}")
+        if cmd != "game_finished_accepted" or not isinstance(val, dict):
+            return ("error", f"{name}: tidak ada game_finished_accepted "
+                             "dari RollerCoin.")
+        return ("ok", val.get("power"))
+
+    def play_game(self, game_id, level=1, stop_fn=None):
+        """Mainkan satu game penuh seperti client web:
+        WS connect -> games_data (level + cool_down) -> start ->
+        tunggu durasi game -> finish -> tunggu accepted.
+        -> ("ok", detail) | ("blocked", alasan) | ("error", alasan).
+        "ok" di sini baru berarti submit DITERIMA RollerCoin;
+        VERIFIED/UNVERIFIED diputuskan engine dari DELTA POWER
+        (lihat _play_one_game). Skor yang dikirim = skor MAKSIMUM
+        level itu (Se[game][level] — persis seperti menang sempurna
+        di client: semua koin/poin didapat), win_status 3 (menang).
+        Jeda start -> finish = durasi nominal game supaya delta
+        waktu masuk akal; stop_fn() True = berhenti (Stop dari APK).
+        TIDAK ADA skor yang dikirim sebelum encode terbukti di sini —
+        encode sudah terverifikasi offline (Python vs referensi Node
+        dari kode JS asli, 5 test vector sepakat byte-for-byte)."""
         name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
         if not self.logged_in:
             return ("error", f"{name}: belum login — login dulu dengan "
                              "kode dari email.")
-        return ("blocked",
-                f"submit skor {name} (game {game_id}) belum bisa: "
-                f"mekanisme diketahui (POST /api/game/encode-data/<uid> "
-                f"+ WebSocket game_end_request) tapi fungsi encode hasil "
-                f"game belum di-reverse — butuh live trace (main 1x Coin "
-                f"Click di browser sambil merekam request + WebSocket) "
-                f"sebelum game ini bisa dimainkan server.")
+        if game_id not in ROLLERCOIN_GAME_NAMES:
+            return ("error", f"Tidak ada game {game_id}.")
+        uid = self.get_uid()
+        if not uid:
+            return ("error", f"{name}: UID akun tidak terbaca dari "
+                             "profil — login ulang, lalu coba lagi.")
+        ws = self._ws_game_connect()
+        if ws is None:
+            return ("error", f"{name}: tidak bisa connect WS game "
+                             "(websocket-client belum terpasang / "
+                             "jaringan ke ws.rollercoin.com gagal).")
+        try:
+            for cmd in ("game_state_request", "get_global_settings"):
+                try:
+                    ws.send(json.dumps({"cmd": cmd}))
+                except Exception:
+                    pass
+            games = self._ws_games_data(ws)
+            info = games.get(game_id) or {}
+            lvl = int(info.get("level") or level or 1)
+            try:
+                cool_down = float(info.get("cool_down") or 0)
+            except (TypeError, ValueError):
+                cool_down = 0
+            if cool_down > 0:
+                return ("error", f"{name}: masih cooling down "
+                                 f"({cool_down:.0f} dtk).")
+            started = self._game_start(ws, uid, game_id)
+            if isinstance(started, tuple) and len(started) == 2 and \
+                    started[0] in ("error", "blocked"):
+                return started
+            user_game_id, lvl = started
+            score = ROLLERCOIN_SCORE_MAX[game_id].get(lvl) or \
+                ROLLERCOIN_SCORE_MAX[game_id][1]
+            duration = ROLLERCOIN_GAME_DURATION_S.get(game_id, 40)
+            end = time.time() + duration
+            while time.time() < end:
+                if stop_fn is not None and stop_fn():
+                    return ("error", f"{name}: dihentikan (Stop).")
+                time.sleep(min(1.0, end - time.time()))
+            kind, result = self._game_finish(ws, uid, game_id,
+                                             user_game_id, score, 3)
+            if kind != "ok":
+                return (kind, result)
+            return ("ok", f"{name}: hasil diterima RollerCoin "
+                          f"(skor {score}, power WS: {result})")
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
 class RollerCoinEngine:
     """Engine RollerCoin — loop 15 mini-game lewat server.
 
@@ -10169,7 +10526,8 @@ class RollerCoinEngine:
         client = self._get_client()
         reported = ROLLERCOIN_REWARD_LV1[game_id]
         power_before, _bal = client.fetch_power()
-        kind, detail = client.play_game(game_id)
+        kind, detail = client.play_game(
+            game_id, stop_fn=lambda: self.stop_event.is_set())
         if kind == "blocked":
             self._set_last_game(game_id, "blocked", detail)
             self.blocked_reason = detail
@@ -10414,7 +10772,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.5",
+        "version": "4.5.6",
         **snap,
     })
 
