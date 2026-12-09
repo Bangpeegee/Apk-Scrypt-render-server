@@ -1842,7 +1842,12 @@ Flask "Not Found — The requested URL was not found on the server"
   redirect `location.href = redirectPage` utuh);
   `/game?starters_quests=true` -> **200**.
 
-### Deploy — (diisi setelah push)
+### Deploy — SELESAI (push 9 Des 2026 ~18:47 WIB, verifikasi live menyusul)
+
+- Push via konektor GitHub `push-files` ke
+  `Bangpeegee/Apk-Scrypt-render-server` branch `main`, commit
+  `2ee24eb3ed610ccbcc0a015d5fbc99acb8a15782` (4 file, ~1,10 MB).
+  Sync record diperbarui (40 entri).
 
 ### BELUM terverifikasi — jujur
 
