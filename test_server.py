@@ -936,7 +936,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.10")
+        self.assertEqual(data["version"], "4.5.12")
 
 
 class TestHealth(unittest.TestCase):
@@ -2661,7 +2661,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.10")
+        self.assertEqual(data["version"], "4.5.12")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4386,7 +4386,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.10")
+        self.assertEqual(data["version"], "4.5.12")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5862,7 +5862,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.10")
+        self.assertEqual(data["version"], "4.5.12")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6923,7 +6923,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.10")
+        self.assertEqual(data["version"], "4.5.12")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7486,6 +7486,90 @@ class TestRollerCoinClient(unittest.TestCase):
             self.assertEqual(
                 server.ROLLERCOIN_SCORE_MAX[gid][1] % 5, 0)
 
+    def test_rollercoin_reward_at_level(self):
+        # v4.5.12: reward = Se[game][level] / 5 (bukan selalu Lv1).
+        # Lv1 harus sama dengan REWARD_LV1 di semua game; Lv3 game 2
+        # = 38610/5 = 7722; semua skor di tabel habis dibagi 5.
+        for gid in range(1, 16):
+            self.assertEqual(
+                server.rollercoin_reward_at_level(gid, 1),
+                server.ROLLERCOIN_REWARD_LV1[gid])
+            for lvl in range(1, 11):
+                self.assertEqual(
+                    server.ROLLERCOIN_SCORE_MAX[gid][lvl] % 5, 0)
+                self.assertEqual(
+                    server.rollercoin_reward_at_level(gid, lvl),
+                    server.ROLLERCOIN_SCORE_MAX[gid][lvl] // 5)
+        self.assertEqual(
+            server.rollercoin_reward_at_level(2, 3), 7722)
+        self.assertEqual(
+            server.rollercoin_reward_at_level(14, 10), 16000)
+        # Level di luar 1-10 / game tak dikenal -> fallback Lv1.
+        self.assertEqual(
+            server.rollercoin_reward_at_level(1, 99),
+            server.ROLLERCOIN_REWARD_LV1[1])
+        self.assertEqual(
+            server.rollercoin_reward_at_level(1, None),
+            server.ROLLERCOIN_REWARD_LV1[1])
+
+    def test_play_game_stores_real_level_from_start_response(self):
+        # v4.5.12: level ASLI (bukan Lv1) dari games_data_response +
+        # game_start_response disimpan di client.game_levels — game 2
+        # Lv3 -> skor 38610 (bukan 32760 Lv1).
+        seen = {"posts": []}
+
+        class FakeWS:
+            def __init__(self):
+                self.queue = [
+                    json.dumps({"cmd": "games_data_response",
+                                "cmdval": [{"game_number": 2,
+                                            "level": {"level": 3},
+                                            "cool_down": 0}]}),
+                    json.dumps({"cmd": "game_start_response",
+                                "cmdval": {"user_game_id": 888,
+                                           "game_number": 2,
+                                           "level": {"level": 3},
+                                           "cool_down": 0}}),
+                    json.dumps({"cmd": "game_finished_accepted",
+                                "cmdval": {"power": 7722}}),
+                ]
+
+            def send(self, raw):
+                pass
+
+            def recv(self):
+                return self.queue.pop(0)
+
+            def settimeout(self, _s):
+                pass
+
+            def close(self):
+                pass
+
+        def handler(method, url, **kwargs):
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"id": "12345", "name": "HENSON WALTER"}})
+            seen["posts"].append((url, kwargs.get("json")))
+            return _rollercoin_api_json(
+                {"success": True, "data": "enc-data-xyz"})
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.access_token = "tok-1234567890"
+        fake_ws = FakeWS()
+        client._ws_game_connect = lambda timeout=20: fake_ws
+        orig_duration = server.ROLLERCOIN_GAME_DURATION_S[2]
+        server.ROLLERCOIN_GAME_DURATION_S[2] = 0
+        try:
+            kind, detail = client.play_game(2)
+        finally:
+            server.ROLLERCOIN_GAME_DURATION_S[2] = orig_duration
+        self.assertEqual(kind, "ok")
+        self.assertIn("skor 38610", detail)
+        self.assertEqual(client.game_levels.get(2), 3)
+
     def test_play_game_requires_login(self):
         client = self._client(
             lambda m, u, **k: _rollercoin_api_json(ROLLERCOIN_POWER_OK))
@@ -7977,6 +8061,36 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         self.assertEqual(r2.status_code, 200)
         self.assertTrue(self._wait(lambda: not eng.running))
 
+    def test_snapshot_shows_real_level_reward_duration_and_game_name(self):
+        # v4.5.12: snapshot games.<id> membawa level + reward ASLI
+        # (bukan Lv1 statis) + durasi ASLI semua 15 game; current_game
+        # = NAMA game (bukan id angka). Level belum diketahui -> null
+        # (APK tampil "Lv —"), bukan Lv1 palsu.
+        eng = server.RollerCoinEngine()
+        eng.game_levels = {2: 3, 14: 10}
+        eng.current_game = 2
+        snap = eng.snapshot()
+        g2 = snap["games"]["2"]
+        self.assertEqual(g2["level"], 3)
+        self.assertEqual(g2["reward"], 7722)
+        self.assertEqual(g2["reward_lv1"], 6552)
+        self.assertEqual(g2["time_s"], 40)
+        g14 = snap["games"]["14"]
+        self.assertEqual(g14["level"], 10)
+        self.assertEqual(g14["reward"], 16000)
+        self.assertEqual(g14["time_s"], 45)
+        # Durasi asli game 1-12 (dulu None / "—" di APK).
+        self.assertEqual(snap["games"]["1"]["time_s"], 40)
+        self.assertEqual(snap["games"]["4"]["time_s"], 60)
+        self.assertEqual(snap["games"]["5"]["time_s"], 70)
+        self.assertEqual(snap["games"]["15"]["time_s"], 30)
+        # Belum pernah main -> level + reward null (jujur).
+        self.assertIsNone(snap["games"]["1"]["level"])
+        self.assertIsNone(snap["games"]["1"]["reward"])
+        self.assertEqual(snap["current_game"], "Token Blaster")
+        eng.current_game = None
+        self.assertIsNone(eng.snapshot()["current_game"])
+
     def test_invalid_action_400(self):
         client = server.app.test_client()
         r = client.post("/rollercoin/control", json={"action": "pause"})
@@ -8211,7 +8325,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.10")
+        self.assertEqual(data["version"], "4.5.12")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -8702,6 +8816,125 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         self.assertIn("buy_miner", snap["unsupported"])
         self.assertEqual(snap["health"], "ok")
         self.assertEqual(snap["issues"], [])
+
+
+class TestRollerCoinSessionDurability(unittest.TestCase):
+    """v4.5.11 (sesi awet, permintaan NealZz 23:43 WIB: "sesi login
+    simpan lebih awet jdi gk login melulu"): file sesi harus selamat
+    dari redeploy (Railway Volume /data atau env path eksplisit),
+    ditulis atomik, dan engine memulihkan login dari sesi tersimpan
+    tanpa kode baru."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._path = os.path.join(self._tmp.name, "rollercoin_session.json")
+        self._orig_env = os.environ.get("ROLLERCOIN_SESSION_PATH")
+        os.environ["ROLLERCOIN_SESSION_PATH"] = self._path
+
+    def tearDown(self):
+        if self._orig_env is None:
+            os.environ.pop("ROLLERCOIN_SESSION_PATH", None)
+        else:
+            os.environ["ROLLERCOIN_SESSION_PATH"] = self._orig_env
+        self._tmp.cleanup()
+
+    def _expired_jwt(self):
+        payload = base64.urlsafe_b64encode(json.dumps(
+            {"exp": int(time.time()) - 3600}).encode()).decode().rstrip("=")
+        header = base64.urlsafe_b64encode(
+            json.dumps({"alg": "none"}).encode()).decode().rstrip("=")
+        return f"{header}.{payload}.sig"
+
+    def _engine_with_tokens(self, access, refresh):
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    ROLLERCOIN_POWER_OK)))
+        eng.client.access_token = access
+        eng.client.refresh_token = refresh
+        eng.client.csrf_token = "csrf-1"
+        return eng
+
+    def test_session_path_env_var_wins(self):
+        self.assertEqual(server.rollercoin_session_path(), self._path)
+
+    def test_session_path_data_volume_fallback(self):
+        os.environ.pop("ROLLERCOIN_SESSION_PATH", None)
+        with mock.patch("os.path.isdir", return_value=True):
+            self.assertEqual(server.rollercoin_session_path(),
+                             "/data/rollercoin_session.json")
+
+    def test_session_path_default_local(self):
+        os.environ.pop("ROLLERCOIN_SESSION_PATH", None)
+        with mock.patch("os.path.isdir", return_value=False):
+            self.assertEqual(server.rollercoin_session_path(),
+                             server.ROLLERCOIN_SESSION_FILE)
+
+    def test_save_load_roundtrip_survives_restart(self):
+        # Simpan sesi (engine 1) -> engine BARU muat dari file yang
+        # sama: token harus sama persis (simulasi restart proses).
+        eng1 = self._engine_with_tokens("a" * 30, "r" * 30)
+        eng1._save_session()
+        self.assertTrue(os.path.isfile(self._path))
+        self.assertFalse(os.path.exists(self._path + ".tmp"))
+        self.assertEqual(oct(os.stat(self._path).st_mode & 0o777), "0o600")
+        eng2 = server.RollerCoinEngine()
+        eng2.client = server.RollerCoinClient(lambda m: None)
+        eng2._load_session()
+        self.assertEqual(eng2.client.access_token, "a" * 30)
+        self.assertEqual(eng2.client.refresh_token, "r" * 30)
+        self.assertEqual(eng2.client.csrf_token, "csrf-1")
+
+    def test_restore_saved_session_refreshes_and_logs_in(self):
+        # Sesi tersimpan dengan access token JWT kedaluwarsa +
+        # refresh token valid -> _restore_saved_session refresh
+        # (tanpa header auth, v4.5.10) lalu fetch_power OK: engine
+        # login TANPA kode baru, dan token baru tersimpan ke file.
+        calls = {"refresh": 0}
+
+        def handler(method, url, **kwargs):
+            if "auth/refresh" in url:
+                calls["refresh"] += 1
+                self.assertEqual(
+                    kwargs.get("json", {}).get("refresh_token"), "r" * 30)
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"access_token": "new-access-token-1234567890",
+                             "refresh_token": "new-refresh-token-1234567890"}})
+            return _rollercoin_api_json(ROLLERCOIN_POWER_OK)
+
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None, session=FakeSession(handler))
+        eng.client.access_token = self._expired_jwt()
+        eng.client.refresh_token = "r" * 30
+        eng.client.csrf_token = "csrf-1"
+        eng._save_session()
+        # Engine "baru" (simulasi restart setelah redeploy): muat
+        # file, lalu pulihkan.
+        eng2 = server.RollerCoinEngine()
+        eng2.client = server.RollerCoinClient(
+            lambda m: None, session=FakeSession(handler))
+        eng2._load_session()
+        self.assertEqual(eng2.client.refresh_token, "r" * 30)
+        self.assertTrue(eng2._restore_saved_session())
+        self.assertTrue(eng2.client.logged_in)
+        self.assertEqual(calls["refresh"], 1)
+        with open(self._path) as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["access_token"],
+                         "new-access-token-1234567890")
+        self.assertEqual(saved["refresh_token"],
+                         "new-refresh-token-1234567890")
+
+    def test_restore_saved_session_false_without_refresh_token(self):
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(lambda m: None)
+        eng.client.access_token = "a" * 30
+        eng.client.refresh_token = None
+        self.assertFalse(eng._restore_saved_session())
 
 
 if __name__ == "__main__":

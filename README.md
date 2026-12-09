@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.10, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.12, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -828,6 +828,31 @@ resmi (tidak ada API publik):**
   reconnect WS dengan token baru; `_play_one_game` juga retry
   "Not authorized"; kegagalan refresh kini ditulis ke log; token
   hasil refresh disimpan ke file sesi. Test server 469/469 PASS.
+- **v4.5.11/v4.5.12 — sesi login lebih awet** (dikirim sebagai v4.5.12, se-deploy dengan perbaikan reward level asli di bawah) (permintaan NealZz 23:43 WIB
+  "Untuk sesi login simpan lebih awet jdi gk login melulu").
+  Masalah: file `rollercoin_session.json` di samping `server.py`
+  hilang tiap redeploy Railway (filesystem container ephemeral) —
+  engine `logged_out`, user harus "Pakai Login Ini" lagi. Perbaikan
+  2 lapis: (1) Server: `rollercoin_session_path()` — env
+  `ROLLERCOIN_SESSION_PATH` dulu, lalu `/data/rollercoin_session.json`
+  kalau direktori `/data` ada (mount point Railway Volume), lalu
+  file lokal; `_save_session()` tulis atomik (tmp + `os.replace`,
+  mode 0600); `_restore_saved_session()` di awal `run_loop` —
+  refresh proaktif dari sesi tersimpan lalu verifikasi
+  `fetch_power`, login pulih tanpa kode baru. (2) APK v1.2.0:
+  "Pakai Login Ini" menyimpan salinan refresh token terenkripsi di
+  HP (AndroidKeyStore); begitu poll status melihat engine belum
+  login, APK mengirim ulang token tersimpan itu (`set_session`,
+  dibatasi 1x/5 menit) — server memverifikasi + refresh. Token
+  TIDAK PERNAH ditulis ke log/repo/chat. Test server 478/478 PASS (termasuk 6 test sesi awet + 3 test reward level asli v4.5.12),
+  test APK 120/120 PASS.
+  - **Langkah manual (opsional, 1x):** supaya file sesi server
+    selamat dari redeploy TANPA mengandalkan HP — di Railway
+    dashboard: service -> Volumes -> New Volume -> mount path
+    `/data`. Tanpa volume ini, ketahanan sesi bergantung pada
+    cadangan refresh token di APK (tetap jalan, tapi kalau APK
+    di-uninstall / "Keluar" / "Hapus Sesi Web", cadangan ikut
+    hilang dan user harus login ulang sekali).
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

@@ -2243,8 +2243,31 @@ Perintah: perbaiki token kedaluwarsa di tengah loop (pertanyaan NealZz 9 Des 202
 - Test baru (5, total 469): `test_refresh_sends_no_auth_headers_and_only_refresh_token`, `test_ensure_fresh_token_refreshes_expiring_jwt`, `test_ensure_fresh_token_refreshes_old_opaque_token`, `test_play_game_retries_finish_after_not_authorized`, `test_play_one_game_retries_on_encode_not_authorized` + 6 asersi versi di-update ke `4.5.10`.
 - Verifikasi lokal: `python3 -m unittest test_server` -> **469/469 PASS**. Gunicorn lokal: `GET /` -> version 4.5.10 (dicek sebelum push).
 
-### Deploy — (diisi setelah push)
-- Push via konektor GitHub `push-files` (tanpa `gh auth`/PAT) ke `Bangpeegee/Apk-Scrypt-render-server` main.
-- Railway auto-deploy: `GET /` -> `"version": "4.5.10"`.
-- Status live setelah deploy: redeploy membuat container baru sehingga sesi engine hilang (pola yang sama seperti ronde sebelumnya) — user harus impor ulang sesi Web (Tab Web -> "✓ Pakai Login Ini") lalu Start lagi; loop harus melewati game 8 tanpa "belum login" sebagai bukti perbaikan. APK tidak berubah (tidak ada APK baru dari ronde ini).
+### Deploy — TER-DEPLOY & TERVERIFIKASI LIVE (9 Des 2026 23:3x WIB)
+- Push via konektor GitHub `push-files` (tanpa `gh auth`/PAT) ke `Bangpeegee/Apk-Scrypt-render-server` main, commit **`2133fd9a1d4c40661afc2d9d5a2eed091c9871d7`** ("RollerCoin module v4.5.10", 4 file). Head sebelum push `72b48425…` (v4.5.9) cocok dengan sync record, tidak ada divergensi. Sync record 51 entri.
+- Railway auto-deploy: `GET /` -> **`"version": "4.5.10"`** (terverifikasi live ~20 detik setelah push); `/rollercoin/web/` -> 200, `/api/auth/captcha-status` -> 200.
+- Status live setelah deploy: `stopped`, `logged_in: false`, verified 0 — redeploy membuat container baru sehingga sesi engine hilang (pola yang sama seperti ronde sebelumnya) — user harus impor ulang sesi Web (Tab Web -> "✓ Pakai Login Ini") lalu Start lagi; loop harus melewati game 8 tanpa "belum login" sebagai bukti perbaikan. APK tidak berubah (tidak ada APK baru dari ronde ini).
 - Catatan: entri TEST-REPORT v4.5.9 tidak pernah tertulis di file ini (pola ronde sebelumnya: edit deploy ditulis setelah push dan tidak ikut ter-push) — detail v4.5.9 ada di README.md.
+
+## v4.5.11 — Sesi login lebih awet (9 Des 2026, dikirim sebagai v4.5.12)
+
+Permintaan NealZz 23:43 WIB: "Untuk sesi login simpan lebih awet jdi gk login melulu".
+
+### Perbaikan server (`server.py`, versi `4.5.10` -> `4.5.12` — sesi awet v4.5.11 se-deploy dengan reward level asli v4.5.12)
+- Baru: `rollercoin_session_path()` — urutan lokasi file sesi: env `ROLLERCOIN_SESSION_PATH` dulu, lalu `/data/rollercoin_session.json` kalau direktori `/data` ada (mount point Railway Volume), lalu file lokal di samping `server.py` (fallback lama). Semua pemakaian file sesi (`_load_fingerprint`, `_save_session`, `_load_session`) memakai helper ini.
+- `_save_session()`: tulis atomik (tmp + `os.replace`, mode 0600) — proses mati/redeploy saat menulis tidak membuat file corrupt.
+- `_load_session()`: emit log kalau sesi tersimpan dengan refresh token dimuat (tanpa nilai token).
+- Baru: `_restore_saved_session()` — dipanggil sekali di awal `run_loop`: refresh proaktif dari sesi tersimpan (`ensure_fresh_token`, v4.5.10) lalu verifikasi `fetch_power`; berhasil -> login pulih tanpa kode baru + token baru disimpan; gagal -> jalur kode seperti biasa (TIDAK PERNAH menebak kode).
+- Test baru sesi awet (6, total 478 dengan 3 test v4.5.12): `test_session_path_env_var_wins`, `test_session_path_data_volume_fallback`, `test_session_path_default_local`, `test_save_load_roundtrip_survives_restart`, `test_restore_saved_session_refreshes_and_logs_in`, `test_restore_saved_session_false_without_refresh_token` + 6 asersi versi di-update ke `4.5.11`.
+- Verifikasi lokal: `python3 -m unittest test_server` -> **478/478 PASS** (475 + 3 test reward level asli v4.5.12) (PYTHONPATH `~/.local/lib/python3.12/site-packages` — flask dkk terinstal di sana, bukan di PATH sistem).
+
+### Perbaikan APK (v1.1.0 -> v1.2.0, code 3)
+- `SecureStore`: kunci baru `web_access_token` / `web_refresh_token` / `web_csrf_token` (AndroidKeyStore AES/GCM) + `clearWebSession()`.
+- "Pakai Login Ini" sukses -> salinan refresh token tersimpan terenkripsi di HP. `MainActivity.maybeRestoreWebSession()` (dipanggil dari `applyStatus` tiap poll): engine belum login + ada token tersimpan -> kirim ulang `set_session` otomatis (dibatasi 1x/5 menit, logika murni `WebSessionRestore.due()`); berhasil -> engine login; ditolak server -> salinan dihapus + minta login ulang di Tab Web. "Keluar" dan "Hapus Sesi Web" ikut menghapus salinan cadangan (supaya auto-restore tidak menghidupkan sesi yang sengaja dihapus).
+- Test APK baru (5, total 120): `WebSessionRestoreTest` (due/not-due/throttle) — `tools/test-manual.sh` -> **120/120 PASS**.
+- APK baru: **938.195 byte, SHA-256 `f053820dae9be6fe8a8afba2ec2e0eaf9a18ceb77b0ec798d6758acc60e8c751`**, package `id.retjeh.rollercoin.bot` v1.2.0 (code 3), label "1.2.0 • sesi-awet (9 Des 2026)". DEX terverifikasi berisi `web_refresh_token` + `WebSessionRestore` + label sesi-awet.
+- CATATAN KONFLIK PARALEL: saat build ini, agen redesign (tugas 23:42 WIB: hapus Saldo + rombak tampilan + bar fullscreen Tab Web) sedang mengedit file APK yang sama. Dua perbaikannya yang sempat masuk sebelum build ini dan ikut ter-build: `RunningGame.kt` + `LogTime.kt` (kualifikasi enum `Phase.` diperbaiki supaya kompilasi lolos; test `fetchLogsUsesRollercoinRecentLogNotRootLog` di-update ke kontrak baru LogTime: jam UTC -> WIB di field `time`, teks bersih) dan layout baru `page_dashboard.xml` (tanpa Saldo) — `MainActivity` disesuaikan (hapus binding `dash_balance`/`dash_balance_badge`/`dash_power_breakdown`). Kalau agen redesign mengubah file lagi SETELAH build ini, APK perlu di-rebuild.
+
+### Deploy — (diisi setelah push)
+- Langkah manual (opsional, 1x, supaya file sesi server selamat dari redeploy TANPA mengandalkan HP): Railway dashboard -> service -> Volumes -> New Volume -> mount path `/data`. Tanpa volume ini, ketahanan sesi bergantung pada cadangan refresh token di APK.
+- Bukti sesi tahan restart: test `test_restore_saved_session_refreshes_and_logs_in` — engine baru memuat file sesi, refresh token kedaluwarsa (JWT exp lewat) diperbarui, `fetch_power` OK, token baru tersimpan ke file. Bukti live "redeploy -> logged_in tanpa impor ulang" BELUM ada (butuh Volume terpasang + satu impor awal lewat APK v1.2.0 supaya cadangan HP tersimpan; setelah deploy ini sesi live kembali hilang seperti biasa — user impor sekali via "Pakai Login Ini", sesudah itu auto-restore HP yang bekerja).

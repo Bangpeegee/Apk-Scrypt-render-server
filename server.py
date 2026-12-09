@@ -9587,6 +9587,31 @@ ROLLERCOIN_AUTO_REFRESH_MIN = 15  # dari konstanta AUTO_REFRESH_MIN script
 ROLLERCOIN_POWER_REFRESH_MIN_S = 10
 ROLLERCOIN_SESSION_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "rollercoin_session.json")
+
+
+def rollercoin_session_path():
+    """Lokasi file sesi RollerCoin — v4.5.11 (sesi awet, permintaan
+    NealZz 23:43 WIB: "sesi login simpan lebih awet jdi gk login
+    melulu").
+
+    Masalah: file sesi selama ini di samping server.py — di Railway
+    filesystem container EPHEMERAL, tiap redeploy file hilang dan
+    engine logged_out, user harus "Pakai Login Ini" lagi.
+    Urutan lokasi (yang pertama cocok dipakai):
+    1. Env ROLLERCOIN_SESSION_PATH (eksplisit, mis. path Volume).
+    2. /data/rollercoin_session.json kalau direktori /data ADA —
+       itu mount point Railway Volume (lihat README § "Sesi awet"):
+       pasang Volume di Railway, mount ke /data, sesi selamat
+       dari redeploy TANPA langkah lain dari user.
+    3. rollercoin_session.json lokal (fallback lama — tetap
+       ephemeral di Railway, tapi jalan di server lain / lokal).
+    Token TIDAK PERNAH ditulis ke log di mana pun."""
+    explicit = os.environ.get("ROLLERCOIN_SESSION_PATH", "").strip()
+    if explicit:
+        return explicit
+    if os.path.isdir("/data"):
+        return "/data/rollercoin_session.json"
+    return ROLLERCOIN_SESSION_FILE
 # Satuan reward (lihat batas jujur di atas): diasumsikan Gh/s, sama
 # dengan "My power: Total: X Gh/s" di profil. BELUM terverifikasi.
 ROLLERCOIN_REWARD_UNIT_NOTE = (
@@ -9647,6 +9672,29 @@ ROLLERCOIN_SCORE_MAX = {
     15: {1: 12750, 2: 14850, 3: 16650, 4: 18600, 5: 20400, 6: 22350,
          7: 24300, 8: 26250, 9: 28200, 10: 30000},
 }
+def rollercoin_reward_at_level(game_id, level):
+    """Reward power game pada level asli akun (v4.5.12).
+
+    Skor maks per level dari tabel `Se` bundle live; power yang
+    DIBERIKAN RollerCoin = skor / 5 (terbukti di Lv1: Se/5 = reward
+    Lv1 script ter-decode di SEMUA 15 game — lihat test
+    test_rollercoin_score_max_is_five_times_lv1_reward). Level di
+    luar 1-10 / game tak dikenal -> fallback Lv1 (bukan crash).
+    Sebelum v4.5.12 engine SELALU memakai ROLLERCOIN_REWARD_LV1
+    untuk verifikasi delta power, padahal play_game() mengirim skor
+    level ASLI akun (mis. Lv3) — delta yang diharapkan salah dan
+    hasil bisa jadi UNVERIFIED padahal game berhasil."""
+    try:
+        lvl = int(level or 1)
+    except (TypeError, ValueError):
+        lvl = 1
+    table = ROLLERCOIN_SCORE_MAX.get(game_id) or {}
+    score = table.get(lvl) or table.get(1)
+    if score is None:
+        return ROLLERCOIN_REWARD_LV1.get(game_id, 0)
+    return score // 5
+
+
 # Durasi permainan (detik) per game level 1 — dari daftar game bundle
 # (field `time` / setTime) + scene Phaser (gameTime). Dipakai sebagai
 # jeda start -> finish supaya delta waktu masuk akal; Coin Click 40 dtk.
@@ -9850,6 +9898,11 @@ class RollerCoinClient:
         self.last_miners_power = None
         self.last_bonus_power = None
         self._power_shape_logged = False
+        # v4.5.12: level ASLI tiap game dari games_data / respons
+        # game_start (WS) — disimpan di sini supaya engine bisa
+        # memakainya untuk verifikasi + snapshot, tanpa WS ulang.
+        # {} = belum pernah main / belum diketahui (bukan Lv1).
+        self.game_levels = {}
 
     # -- HTTP dasar ------------------------------------------------------
     def _api(self, method, path, json_body=None, timeout=25, auth=True):
@@ -10494,6 +10547,9 @@ class RollerCoinClient:
                         started[0] in ("error", "blocked"):
                     return started
             user_game_id, lvl = started
+            # v4.5.12: level ASLI dari game_start_response disimpan —
+            # engine + snapshot memakainya (bukan asumsi Lv1).
+            self.game_levels[game_id] = lvl
             score = ROLLERCOIN_SCORE_MAX[game_id].get(lvl) or \
                 ROLLERCOIN_SCORE_MAX[game_id][1]
             duration = ROLLERCOIN_GAME_DURATION_S.get(game_id, 40)
@@ -10650,6 +10706,10 @@ class RollerCoinEngine:
         self.needs_captcha = False
         self.enabled_games = set(ROLLERCOIN_GAME_NAMES)
         self.task_counts = {}
+        # v4.5.12: level ASLI tiap game (dari client.game_levels,
+        # diisi tiap play_game) — {} = belum diketahui, tampil
+        # "Lv —" di APK, bukan Lv1 palsu.
+        self.game_levels = {}
 
     # -- log & state ------------------------------------------------------
     def emit(self, text):
@@ -10742,7 +10802,7 @@ class RollerCoinEngine:
         sesi). Asli: FingerprintJS di browser; server memakai UUID
         stabil supaya captcha-status konsisten antar restart."""
         try:
-            with open(ROLLERCOIN_SESSION_FILE) as fh:
+            with open(rollercoin_session_path()) as fh:
                 data = json.load(fh)
             if data.get("fingerprint"):
                 return data["fingerprint"]
@@ -10771,15 +10831,21 @@ class RollerCoinEngine:
                 "refresh_token": self.client.refresh_token,
                 "csrf_token": self.client.csrf_token,
             }
-            with open(ROLLERCOIN_SESSION_FILE, "w") as fh:
+            # v4.5.11: tulis atomik (tmp + os.replace) — kalau proses
+            # mati/redeploy tepat saat menulis, file lama tetap utuh
+            # dan tidak corrupt; sesi tersimpan tetap bisa dipulihkan.
+            path = rollercoin_session_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w") as fh:
                 json.dump(data, fh)
-            os.chmod(ROLLERCOIN_SESSION_FILE, 0o600)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
         except Exception as exc:
             self.emit(f"RollerCoin: simpan sesi gagal (best-effort): {exc}")
 
     def _load_session(self):
         try:
-            with open(ROLLERCOIN_SESSION_FILE) as fh:
+            with open(rollercoin_session_path()) as fh:
                 data = json.load(fh)
         except Exception:
             return
@@ -10793,8 +10859,50 @@ class RollerCoinEngine:
             self.client.csrf_token = data.get("csrf_token")
             self.client.user_id = data.get("user_id")
             self.client.code_id = data.get("code_id")
+            # v4.5.11: catat di log kalau ada sesi tersimpan yang
+            # dimuat (tanpa nilai token) — supaya kelihatan apakah
+            # sesi selamat dari redeploy atau hilang.
+            if data.get("refresh_token"):
+                self.emit("RollerCoin: sesi tersimpan dimuat dari file — "
+                          "mencoba pulihkan login tanpa kode baru.")
         except Exception as exc:
             self.emit(f"RollerCoin: muat sesi gagal (best-effort): {exc}")
+
+    def _restore_saved_session(self):
+        """Pulihkan login dari sesi tersimpan (file) — v4.5.11.
+
+        Dipanggil sekali di awal run_loop, SETELAH _get_client()
+        (yang memuat file sesi). Kalau ada refresh_token: refresh
+        proaktif (ensure_fresh_token — sudah diperbaiki v4.5.10)
+        lalu verifikasi dengan fetch_power. -> True kalau engine
+        sudah login tanpa kode/captcha baru, False kalau tidak ada
+        sesi tersimpan / refresh gagal (loop lanjut ke jalur kode
+        seperti biasa — TIDAK PERNAH menebak kode).
+        Token hasil refresh langsung disimpan (_save_session)."""
+        client = self.client
+        if client is None or not client.refresh_token:
+            return False
+        try:
+            if not client.ensure_fresh_token():
+                self.emit("RollerCoin: refresh sesi tersimpan gagal — "
+                          "login ulang di Tab Web lalu tekan "
+                          "'Pakai Login Ini'.")
+                return False
+            power, balance = client.fetch_power()
+            if not client.logged_in:
+                self.emit("RollerCoin: sesi tersimpan tidak bisa "
+                          "dipakai lagi — login ulang di Tab Web lalu "
+                          "tekan 'Pakai Login Ini'.")
+                return False
+            self._set_power(power, balance, client.last_games_power,
+                            client.last_miners_power)
+            self._save_session()
+            self.emit("RollerCoin: sesi tersimpan dipulihkan — login "
+                      "tanpa kode baru.")
+            return True
+        except Exception as exc:
+            self.emit(f"RollerCoin: pulihkan sesi tersimpan gagal: {exc}")
+            return False
 
     # -- start / stop / kode ("mode aman") --------------------------------
     def request_start(self):
@@ -11028,6 +11136,19 @@ class RollerCoinEngine:
         self.blocked_task = "rollercoin-login"
         return False
 
+    def _sync_game_level(self, game_id):
+        """Salin level asli game dari client ke engine (v4.5.12) —
+        dipanggil setelah play_game() (termasuk percobaan retry),
+        supaya snapshot + verifikasi memakai level yang benar."""
+        client = self.client
+        if client is None:
+            return None
+        lvl = (getattr(client, "game_levels", {}) or {}).get(game_id)
+        if lvl is not None:
+            with self.lock:
+                self.game_levels[game_id] = lvl
+        return lvl
+
     def _refresh_if_due(self):
         if self.last_refresh_at is None:
             self.last_refresh_at = time.time()
@@ -11057,6 +11178,13 @@ class RollerCoinEngine:
         satuan."""
         name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
         client = self._get_client()
+        # v4.5.12: reward yang diverifikasi = reward LEVEL ASLI akun
+        # (dari play_game sebelumnya / tabel Se), BUKAN selalu Lv1.
+        # Level diketahui setelah play_game() jalan (games_data +
+        # game_start_response) — jadi `reported` dihitung ULANG
+        # setelah play_game() di bawah; nilai awal ini hanya dipakai
+        # kalau play_game() gagal total sebelum start (level belum
+        # diketahui -> fallback Lv1, ditandai di log).
         reported = ROLLERCOIN_REWARD_LV1[game_id]
         power_before, _bal = client.fetch_power()
         games_before = client.last_games_power
@@ -11068,6 +11196,9 @@ class RollerCoinEngine:
             metric_name = "total"
         kind, detail = client.play_game(
             game_id, stop_fn=lambda: self.stop_event.is_set())
+        _lvl = self._sync_game_level(game_id)
+        if _lvl is not None:
+            reported = rollercoin_reward_at_level(game_id, _lvl)
         if kind == "error" and ("belum login" in detail or
                                 "Not authorized" in detail):
             # v4.5.8: gagal "belum login" di tengah loop sering hanya
@@ -11084,6 +11215,9 @@ class RollerCoinEngine:
                     kind, detail = client.play_game(
                         game_id,
                         stop_fn=lambda: self.stop_event.is_set())
+                    _lvl = self._sync_game_level(game_id)
+                    if _lvl is not None:
+                        reported = rollercoin_reward_at_level(game_id, _lvl)
                     # Token hasil refresh (termasuk refresh_token
                     # yang dirotasi) disimpan supaya selamat dari
                     # restart engine dalam satu container.
@@ -11165,6 +11299,12 @@ class RollerCoinEngine:
         self.running = True
         self._get_client()
         self._set_phase("login")
+        # v4.5.11 (sesi awet): sebelum minta kode baru, coba pulihkan
+        # sesi tersimpan (file — selamat dari redeploy kalau pakai
+        # Railway Volume /data, atau dari backup refresh token APK).
+        # Berhasil -> _ensure_login di bawah langsung lolos lewat
+        # fetch_power; gagal -> jalur kode seperti biasa.
+        self._restore_saved_session()
         try:
             while not self.stop_event.is_set():
                 if not self._ensure_login():
@@ -11251,8 +11391,20 @@ class RollerCoinEngine:
                 info.setdefault("detail", "Belum jalan")
                 info.setdefault("time", "-")
                 info["name"] = name
+                # v4.5.12: level + reward ASLI (dari game_start_response
+                # WS saat game dimainkan). Belum pernah main -> level
+                # None (APK tampil "Lv —") dan reward None — BUKAN
+                # Lv1/reward-Lv1 yang disamarkan sebagai data asli.
+                # reward_lv1 dipertahankan untuk APK lama.
+                _lvl = self.game_levels.get(gid)
+                info["level"] = _lvl
+                info["reward"] = (rollercoin_reward_at_level(gid, _lvl)
+                                 if _lvl is not None else None)
                 info["reward_lv1"] = ROLLERCOIN_REWARD_LV1[gid]
-                info["time_s"] = ROLLERCOIN_TIME_S.get(gid)
+                # v4.5.12: durasi ASLI semua 15 game (bukan cuma
+                # 13-15): 40/40/40/60/70/40/60/60/60/60/60/60/40/45/30
+                # dtk dari ROLLERCOIN_GAME_DURATION_S (bundle live).
+                info["time_s"] = ROLLERCOIN_GAME_DURATION_S.get(gid)
                 info["enabled"] = gid in self.enabled_games
                 counts = self.task_counts.get(gid, {})
                 info["verified"] = counts.get("verified", 0)
@@ -11275,7 +11427,11 @@ class RollerCoinEngine:
                 "games_power": self.games_power,
                 "miners_power": self.miners_power,
                 "balance": self.balance,
-                "current_game": self.current_game,
+                # v4.5.12: current_game = NAMA game ("Coin Click"),
+                # bukan id angka — APK (MiniJson.stringField) + log
+                # mengharapkan string; id angka dulu terbaca null.
+                "current_game": (ROLLERCOIN_GAME_NAMES.get(self.current_game)
+                               if self.current_game is not None else None),
                 "loop_count": self.loop_count,
                 "games": games,
                 "games_enabled": sorted(self.enabled_games),
@@ -11380,7 +11536,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.10",
+        "version": "4.5.12",
         **snap,
     })
 
