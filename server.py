@@ -237,6 +237,31 @@ Python yang jalan di Render free tier:
     jujur: host ws./nws.rollercoin.com melihat IP HP, sementara
     semua HTTP/API tetap lewat Railway). Tanpa ini /game tidak
     akan pernah jalan.
+  - v4.5.4: perbaikan sesi Tab Web tidak tersimpan (laporan "Balik
+    ke login lagi dia" 9 Des 2026 19:57 WIB — captcha + kode
+    berhasil di Tab Web, layar loading hamster, lalu BALIK ke
+    halaman login). Akar masalah TERBUKTI dari bundle JS live
+    (app-CqwYlGkp.js): sesi RollerCoin BUKAN cookie — token ada
+    di localStorage ("token"/"refreshToken") dan SETIAP panggilan
+    API terautentikasi dikirim JS dengan header `Authorization:
+    Bearer <token>` + `CSRF-Token: <isi cookie x-csrf>` (helper
+    `j()` di bundle; 401 -> hapus token -> refresh -> coba lagi).
+    Tapi `_rollercoin_proxy_request` hanya meneruskan User-Agent,
+    Accept, Accept-Language, Cookie, Content-Type — `Authorization`
+    dan `CSRF-Token` DIBUANG. Akibatnya panggilan pertama setelah
+    login (`GET /api/profile/user-profile-data`) sampai ke
+    RollerCoin TANPA auth -> 401 -> JS menghapus token dari
+    localStorage -> refresh juga tanpa header -> 401 lagi ->
+    logout -> redirect ke /sign-in. Persis urutan screenshot
+    user (kode -> spinner -> loader hamster -> login lagi).
+    Perbaikan: proxy kini meneruskan `Authorization`, `CSRF-Token`,
+    `X-Timezone`, `X-Requested-With`. Cookie `x-csrf` sendiri
+    SUDAH benar diteruskan (Set-Cookie Domain= dibuang, Path/
+    Expires utuh — terverifikasi live via get-pixel); localStorage
+    WebView juga sudah aktif di APK (domStorageEnabled=true).
+    Header Cookie WebView TIDAK ditimpa session engine — dibuktikan
+    dengan tes requests.Session lokal (header Cookie eksplisit
+    menang atas cookie jar).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -10297,7 +10322,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.3",
+        "version": "4.5.4",
         **snap,
     })
 
@@ -10725,6 +10750,14 @@ def _rollercoin_proxy_request(target_url):
       kosong).
     - Cookie request diteruskan; Set-Cookie respons diteruskan
       dengan Domain= dibuang (lihat helper di atas).
+    - Header auth JS diteruskan (v4.5.4): `Authorization`,
+      `CSRF-Token`, `X-Timezone`, `X-Requested-With`. WAJIB —
+      sesi RollerCoin ada di localStorage + Bearer header (bukan
+      cookie): tanpa ini panggilan terautentikasi pertama setelah
+      login sampai tanpa auth -> 401 -> JS menghapus token ->
+      balik ke login (laporan 9 Des 2026 19:57 WIB). Referer/
+      Origin TIDAK diteruskan (engine bekerja tanpanya; Origin
+      Railway bisa memicu penolakan di sisi RollerCoin).
     - Location + Cache-Control diteruskan (Location ditulis ulang
       ke proxy).
     - Respons teks (HTML/JS/CSS/JSON) ditulis ulang supaya URL
@@ -10746,6 +10779,11 @@ def _rollercoin_proxy_request(target_url):
     cookie = request.headers.get("Cookie")
     if cookie:
         headers["Cookie"] = cookie
+    for _h in ("Authorization", "CSRF-Token", "X-Timezone",
+               "X-Requested-With"):
+        _v = request.headers.get(_h)
+        if _v:
+            headers[_h] = _v
     body = request.get_data() or None
     ctype_in = request.headers.get("Content-Type")
     if body is not None and ctype_in:

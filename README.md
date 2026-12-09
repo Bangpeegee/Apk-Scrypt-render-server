@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.3, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.4, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -672,6 +672,20 @@ resmi (tidak ada API publik):**
   hanya mencegat navigasi frame utama — subframe (mis. iframe
   noscript Google Tag Manager) yang dibatalkan bisa membuat
   window `load` tidak selesai dan preLoader hamster stuck.
+- **v4.5.4 — header auth Tab Web diteruskan** (laporan "Balik ke
+  login lagi dia" 9 Des 2026 19:57 WIB — captcha + kode berhasil
+  di Tab Web, loader hamster, lalu BALIK ke halaman login): sesi
+  RollerCoin BUKAN cookie — token di localStorage dan setiap
+  panggilan API terautentikasi dikirim JS dengan header
+  `Authorization: Bearer <token>` + `CSRF-Token` (bundle
+  app-CqwYlGkp.js, helper `j()`; 401 -> hapus token -> refresh ->
+  coba lagi). Proxy sebelumnya hanya meneruskan UA/Accept/
+  Cookie/Content-Type, jadi `user-profile-data` sampai tanpa
+  auth -> 401 -> token dihapus -> logout -> /sign-in. Perbaikan:
+  `_rollercoin_proxy_request` kini meneruskan `Authorization`,
+  `CSRF-Token`, `X-Timezone`, `X-Requested-With`. Cookie `x-csrf`
+  sudah benar diteruskan sebelumnya (Domain= dibuang). APK tidak
+  berubah (WebView sudah domStorageEnabled + cookie aktif).
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

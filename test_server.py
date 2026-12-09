@@ -917,7 +917,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.3")
+        self.assertEqual(data["version"], "4.5.4")
 
 
 class TestHealth(unittest.TestCase):
@@ -2642,7 +2642,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.3")
+        self.assertEqual(data["version"], "4.5.4")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4367,7 +4367,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.3")
+        self.assertEqual(data["version"], "4.5.4")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5843,7 +5843,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.3")
+        self.assertEqual(data["version"], "4.5.4")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6904,7 +6904,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.3")
+        self.assertEqual(data["version"], "4.5.4")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7261,7 +7261,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.3")
+        self.assertEqual(data["version"], "4.5.4")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -7530,6 +7530,37 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         self.assertEqual(len(cookies), 1)
         self.assertIn("sess=abc", cookies[0])
         self.assertNotIn("Domain=", cookies[0])
+
+    def test_web_proxy_forwards_auth_headers(self):
+        # REGRESI v4.5.4 (laporan "Balik ke login lagi dia" 9 Des
+        # 2026 19:57 WIB — captcha + kode berhasil, loader hamster,
+        # lalu balik ke halaman login): sesi RollerCoin ada di
+        # localStorage + header `Authorization: Bearer <token>` dan
+        # `CSRF-Token` di SETIAP panggilan API terautentikasi (helper
+        # `j()` di bundle app-CqwYlGkp.js). Proxy sebelumnya hanya
+        # meneruskan UA/Accept/Cookie/Content-Type, jadi
+        # user-profile-data sampai tanpa auth -> 401 -> JS menghapus
+        # token -> logout -> /sign-in. Header auth WAJIB diteruskan.
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen["headers"] = dict(kwargs.get("headers") or {})
+            return FakeResponse('{"success":true,"data":{}}',
+                                headers={"Content-Type":
+                                         "application/json"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get(
+            "/api/profile/user-profile-data",
+            headers={"Authorization": "Bearer TESTTOKEN123",
+                     "CSRF-Token": "TESTCSRF",
+                     "X-Timezone": "Asia/Jakarta"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen["headers"].get("Authorization"),
+                         "Bearer TESTTOKEN123")
+        self.assertEqual(seen["headers"].get("CSRF-Token"), "TESTCSRF")
+        self.assertEqual(seen["headers"].get("X-Timezone"),
+                         "Asia/Jakarta")
 
     def test_web_proxy_rewrites_js_absolute_hosts(self):
         # JS sebelumnya dilewat mentah: URL absolut static.* /

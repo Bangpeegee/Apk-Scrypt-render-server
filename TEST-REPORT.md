@@ -1994,11 +1994,19 @@ Bukan lagi halaman putih Not Found (catch-all 4.5.2 sudah beres)
   **200** JSON asli (`is_captcha_required: true`, challenge
   baru).
 
-### Deploy — (diisi setelah push)
+### Deploy — 9 Des 2026 ~19:29 WIB (terverifikasi live)
 
 - Push via konektor GitHub `push-files` ke
-  `Bangpeegee/Apk-Scrypt-render-server` branch `main`.
-  Railway auto-deploy: `GET /` -> `"version": "4.5.3"`.
+  `Bangpeegee/Apk-Scrypt-render-server` branch `main`, commit
+  `7b8bdcfbe6d82d962c9c4ff50ea8b5d8ece7e12a` ("RollerCoin module
+  v4.5.3"). Sync record 43 entri.
+- Railway auto-deploy: `GET /` -> `"version": "4.5.3"`, key
+  `rollercoin` ada, uptime 77 detik (deploy segar).
+- `/rollercoin/web` -> **200**, `/game` -> **200**.
+- `/api/auth/captcha-status?fingerprint=aaa...&action=auth` ->
+  **200** JSON (`is_captcha_required: true`, challenge baru).
+- app.js lewat proxy: `new Ca("wss://ws.rollercoin.com/cmd")` —
+  UTUH; 0 pola rusak `wss:/rollercoin/web` (331.633 byte).
 
 ### BELUM terverifikasi — jujur
 
@@ -2015,3 +2023,63 @@ Bukan lagi halaman putih Not Found (catch-all 4.5.2 sudah beres)
   dibuat.
 - Login sungguhan engine + submit skor game (`play_game()` masih
   BLOCKED, encode belum di-reverse) tetap belum terverifikasi.
+
+## v4.5.4 — Tab Web BALIK KE LOGIN setelah masuk kode (header auth dibuang proxy) (9 Des 2026)
+
+### Laporan
+NealZz 9 Des 2026 19:57 WIB (3 screenshot): Hapus Sesi Web berhasil —
+halaman login tampil normal; email + captcha selesai; kode dimasukkan di
+Tab Web (tombol spinner); lalu layar loading hamster; lalu BALIK KE
+HALAMAN LOGIN (Email kosong, Click to verify, CONTINUE WITH EMAIL).
+Sesi login TIDAK tersimpan setelah kode diverifikasi.
+
+### Akar masalah (TERBUKTI dari bundle JS live, bukan tebakan)
+- Sesi RollerCoin BUKAN cookie: setelah `POST /api/auth/validate-auth-code`
+  sukses, JS (chunk sign-in `C-MB0cpYTPLg4PcxYwv2w.js`) menjalankan
+  `localStorage.setItem("token", l.data.access_token)` +
+  `localStorage.setItem("refreshToken", l.data.refresh_token)`, lalu
+  `window.location.href = l.data.redirectPage`.
+- Setiap panggilan API terautentikasi dikirim helper `j()` di
+  `app-CqwYlGkp.js` dengan header `Authorization: Bearer <token>` +
+  `CSRF-Token: <isi cookie x-csrf>` (cookie dibaca via js-cookie) +
+  `credentials:"include"`; 401 -> hapus token dari localStorage ->
+  `refreshTokens()` -> coba lagi -> 401 lagi -> logout -> /sign-in.
+- Tapi `_rollercoin_proxy_request` hanya meneruskan User-Agent, Accept,
+  Accept-Language, Cookie, Content-Type — `Authorization` dan
+  `CSRF-Token` DIBUANG. Akibatnya panggilan pertama setelah login
+  (`GET /api/profile/user-profile-data`) sampai ke RollerCoin TANPA
+  auth -> 401 -> token dihapus -> balik ke login. Persis urutan
+  screenshot user (kode -> spinner -> loader hamster -> login lagi).
+- Yang SUDAH benar dan BUKAN penyebab: cookie `x-csrf` diteruskan
+  (Set-Cookie Domain= dibuang, Path/Expires utuh — terverifikasi live
+  via `/api/common/get-pixel` langsung vs lewat proxy); localStorage
+  WebView aktif di APK (`domStorageEnabled=true`); header Cookie
+  WebView TIDAK ditimpa session engine — dibuktikan tes
+  `requests.Session` lokal (header Cookie eksplisit menang atas
+  cookie jar; Authorization juga lolos requests tanpa masalah).
+- Set-Cookie TIDAK PERNAH dikirim RollerCoin di halaman sign-in
+  (dicek live langsung maupun lewat proxy) — konfirmasi sesi memang
+  bukan cookie.
+
+### Perbaikan (`server.py`, versi `4.5.3` -> `4.5.4`)
+- `_rollercoin_proxy_request` kini meneruskan `Authorization`,
+  `CSRF-Token`, `X-Timezone`, `X-Requested-With` dari request WebView.
+  Referer/Origin TIDAK diteruskan (engine bekerja tanpanya; Origin
+  Railway bisa memicu penolakan di sisi RollerCoin).
+- Test baru `test_web_proxy_forwards_auth_headers`: Flask test client
+  GET `/api/profile/user-profile-data` dengan ketiga header -> handler
+  stub menerima ketiganya utuh. 6 asersi versi di-update ke `4.5.4`.
+- APK TIDAK berubah (WebView sudah benar).
+
+### BELUM terverifikasi — jujur
+- Alur penuh di HP (captcha -> kode di Tab Web -> `/game` tampil
+  sebagai HENSON WALTER, bukan balik ke login) hanya bisa dibuktikan
+  dari WebView HP NealZz setelah deploy 4.5.4. Kalau masih balik ke
+  login, tersangka berikutnya: token di localStorage tidak tertulis
+  karena navigasi `redirectPage` absolut yang ditulis ulang APK, atau
+  `refreshTokens()` memakai endpoint lain yang butuh header tambahan.
+- Sesi WebView Tab Web TERPISAH dari sesi engine server
+  (`rollercoin_session.json`): login lewat Tab Web tidak membuat
+  engine ikut login. Sinkronisasi cookie WebView -> engine belum
+  dibuat.
+- `play_game()` server tetap BLOCKED (encode skor belum di-reverse).
