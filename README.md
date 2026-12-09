@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.8, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.9, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -776,10 +776,39 @@ resmi (tidak ada API publik):**
   (`snapshot.games[].verified`), pesan error DNS tidak lagi
   dilabeli "modul belum terpasang", Loop memakai `loop_count`
   dari server (sebelumnya selalu 0), dan Total Power dikonversi
-  H/s → satuan enak dibaca (282.869.221 H/s → "282,87 MH/s")
+  ~~H/s → satuan enak dibaca (282.869.221 H/s → "282,87 MH/s")
   di Dashboard, widget, dan Statistik — hanya format tampilan,
   logika verifikasi TIDAK berubah (field server `power_ghs`
-  sebenarnya berisi H/s).
+  sebenarnya berisi H/s)~~ — **SALAH, dikoreksi di v4.5.9 di bawah:
+  satuan sebenarnya GH/s, 282.869.221 GH/s → "282,87 PH/s"**.
+- **v4.5.9 — breakdown Power Miner + koreksi satuan + auto-update**
+  (permintaan NealZz 22:01 WIB "Nnti gnti jadi power miner ny bisa
+  gk?" + 22:04 WIB "total power sama miner hrus auto update klo ad
+  miner baru"). Bukti koreksi satuan dari screenshot Tab Web NealZz
+  22:02 WIB: "MY POWER Total: 1.357 Eh/s | Bonus: +78.99%", saldo
+  0.120000 RLT, kamar penuh miner; server saat itu `power_ghs` =
+  1.357.081.044 — jadi `power_ghs` SATUANNYA GH/s, BUKAN H/s
+  (1.357.081.044 GH/s = 1,357 EH/s; tampilan lama "284,14 MH/s"
+  salah 1 miliar kali). `fetch_power()` kini membaca field `miners`
+  (+ `bonus`) dari `/api/profile/user-power-data` (kalau tidak ada,
+  diturunkan total − games − bonus, dijepit ≥ 0; tidak terbaca →
+  None, bukan 0); snapshot `GET /` membawa `total_power`
+  (= `power_ghs`), `games_power` (sementara) dan `miners_power`
+  (permanen); `/status` menampilkan "Miner: X (permanen) · Game: Y
+  (sementara)". VERIFIKASI game TIDAK BERUBAH (tetap delta GAMES).
+  Auto-update: `snapshot()` membaca ulang `user-power-data` tiap
+  poll APK (throttle 10 detik) selama engine login — miner baru
+  langsung tampil tanpa restart APK (sebelumnya `engine.power`
+  hanya diperbarui tiap iterasi loop, tidak pernah saat STOPPED).
+  APK v1.1.0: `formatPowerScaled` GH/s → TH/s → PH/s → EH/s, kartu
+  Power Miner + breakdown di Dashboard, baris Miner/Game di
+  Statistik, tombol "↻ Refresh power" (cadangan manual). Di akun
+  ini Miner JAUH lebih besar dari Game (kamar penuh miner, power
+  game terverifikasi cuma ~56 ribu) — NORMAL, bukan bug. Test
+  server 464/464 PASS, APK 115/115 PASS. Live: v4.5.9 ter-deploy
+  (commit `c8b13b04`), snapshot membawa kunci breakdown — nilai
+  masih None sampai NealZz login ulang (redeploy menghapus sesi
+  engine; Tab Web → "✓ Pakai Login Ini").
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**
