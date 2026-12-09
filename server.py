@@ -216,6 +216,27 @@ Python yang jalan di Render free tier:
     (keputusan tanpa Telegram + test test_no_telegram_routes).
     Jadi redirect setelah kode (dan navigasi hard lain di SPA)
     mendarat di halaman RollerCoin, bukan halaman putih Flask.
+  - v4.5.3: perbaikan WebSocket Tab Web (laporan "Stuck sini
+    terus, menu login pun nge bug" 9 Des 2026 19:05 WIB — Tab Web
+    stuck di layar loading hamster snowman, tidak pernah lanjut
+    ke menu login / game). Akar masalah TERBUKTI dari diff JS
+    bundle live: rewrite `//host` di _rollercoin_rewrite_text /
+    _rollercoin_rewrite_html cocok di dalam "wss://ws.rollercoin.
+    com/cmd" (substring "//ws.rollercoin.com") dan mengubahnya
+    menjadi "wss:/rollercoin/web/__host__/ws.rollercoin.com/cmd"
+    (sama untuk wss://nws.rollercoin.com). Akibatnya socket game
+    tidak pernah connect: `new WebSocket()` URL rusak melempar,
+    `isSessionSocketChecked` (hanya diset saat WS nws mengirim
+    profile_info) tetap false, dan app RollerCoin yang sudah login
+    tidak pernah lepas dari loading — padahal halaman sign-in
+    tanpa token lolos (kedua flag diset langsung). Perbaikan:
+    pola `//...` memakai lookbehind (?<!:) di kedua fungsi
+    rewrite (+ `//rollercoin.com` polos diganti re.sub yang sama),
+    jadi wss:// tetap utuh dan connect LANGSUNG dari HP (proxy
+    HTTP Flask ini tidak bisa mem-proxy WebSocket — trade-off
+    jujur: host ws./nws.rollercoin.com melihat IP HP, sementara
+    semua HTTP/API tetap lewat Railway). Tanpa ini /game tidak
+    akan pernah jalan.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -10276,7 +10297,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.2",
+        "version": "4.5.3",
         **snap,
     })
 
@@ -10586,17 +10607,30 @@ def _rollercoin_rewrite_html(html):
     /rollercoin/web/rollercoin/web)."""
     base = "/rollercoin/web"
     # (1) Host utama rollercoin.com -> base (path setelah host tetap).
+    # JANGAN pakai str.replace("//rollercoin.com") polos: itu juga
+    # cocok di dalam "wss://rollercoin.com" dan merusak URL WebSocket.
     html = html.replace("https://rollercoin.com", base)
     html = html.replace("http://rollercoin.com", base)
-    html = html.replace("//rollercoin.com", base)
+    html = re.sub(r'(?<!:)//rollercoin\.com', base, html)
     # (2) Subdomain *.rollercoin.com -> __host__ (aset JS/CSS/gambar
     # CDN juga harus lewat server, kalau tidak IP HP bocor ke CDN).
+    # Lookbehind (?<!:) di pola `//...` WAJIB: tanpa itu, pola ini
+    # cocok di dalam "wss://ws.rollercoin.com/cmd" (substring
+    # "//ws.rollercoin.com") dan mengubahnya menjadi
+    # "wss:/rollercoin/web/__host__/ws.rollercoin.com/cmd" — URL
+    # WebSocket rusak, `new WebSocket()` melempar, socket game
+    # (ws./nws.) tidak pernah connect, dan app RollerCoin yang
+    # sudah login tidak pernah lepas dari layar loading hamster
+    # (isSessionSocketChecked hanya diset saat WS nws mengirim
+    # profile_info). Terbukti 9 Des 2026 19:05 WIB: Tab Web stuck
+    # di loader hamster setelah login. wss:// sengaja TIDAK diubah:
+    # proxy HTTP Flask ini tidak bisa mem-proxy WebSocket.
     html = re.sub(
         r'https?://([a-z0-9-]+\.)+rollercoin\.com',
         lambda m: base + "/__host__/" + m.group(0).split("://", 1)[1],
         html)
     html = re.sub(
-        r'//([a-z0-9-]+\.)+rollercoin\.com',
+        r'(?<!:)//([a-z0-9-]+\.)+rollercoin\.com',
         lambda m: base + "/__host__/" + m.group(0)[2:],
         html)
     # (3) Root-relative href/src/action -> base (kecuali yang sudah
@@ -10626,17 +10660,22 @@ def _rollercoin_rewrite_text(text):
     jadi URL absolut di JS (static.*, captcha.*, productionassets.*)
     dimuat langsung dari HP (IP bocor ke CDN/captcha) dan widget
     captcha tidak lewat proxy. wss:// sengaja TIDAK diubah
-    (WebSocket tidak bisa lewat proxy HTTP Flask ini)."""
+    (WebSocket tidak bisa lewat proxy HTTP Flask ini) — pola
+    `//...` di bawah memakai lookbehind (?<!:) supaya TIDAK cocok
+    di dalam "wss://ws.rollercoin.com/cmd" (tanpa itu URL WebSocket
+    rusak menjadi "wss:/rollercoin/web/__host__/ws.rollercoin.com/
+    cmd" dan Tab Web stuck di loader hamster setelah login;
+    terbukti 9 Des 2026 19:05 WIB)."""
     base = "/rollercoin/web"
     text = text.replace("https://rollercoin.com", base)
     text = text.replace("http://rollercoin.com", base)
-    text = text.replace("//rollercoin.com", base)
+    text = re.sub(r'(?<!:)//rollercoin\.com', base, text)
     text = re.sub(
         r'https?://([a-z0-9-]+\.)+rollercoin\.com',
         lambda m: base + "/__host__/" + m.group(0).split("://", 1)[1],
         text)
     text = re.sub(
-        r'//([a-z0-9-]+\.)+rollercoin\.com',
+        r'(?<!:)//([a-z0-9-]+\.)+rollercoin\.com',
         lambda m: base + "/__host__/" + m.group(0)[2:],
         text)
     text = re.sub(r"(/rollercoin/web){2,}", base, text)

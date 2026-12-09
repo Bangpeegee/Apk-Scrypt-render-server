@@ -917,7 +917,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.2")
+        self.assertEqual(data["version"], "4.5.3")
 
 
 class TestHealth(unittest.TestCase):
@@ -2642,7 +2642,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.2")
+        self.assertEqual(data["version"], "4.5.3")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4367,7 +4367,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.2")
+        self.assertEqual(data["version"], "4.5.3")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5843,7 +5843,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.2")
+        self.assertEqual(data["version"], "4.5.3")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6904,7 +6904,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.2")
+        self.assertEqual(data["version"], "4.5.3")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7261,7 +7261,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.2")
+        self.assertEqual(data["version"], "4.5.3")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -7549,6 +7549,53 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         self.assertNotIn("https://captcha.rollercoin.com", out)
         self.assertNotIn("https://rollercoin.com", out)
         self.assertIn("wss://relay.walletconnect.org/1", out)
+
+    def test_web_proxy_rewrite_text_keeps_websocket_urls(self):
+        # REGRESI v4.5.3 (laporan "Stuck sini terus" 9 Des 2026
+        # 19:05 WIB — Tab Web stuck di loader hamster setelah login):
+        # pola `//host` di rewrite cocok di dalam
+        # "wss://ws.rollercoin.com/cmd" (substring
+        # "//ws.rollercoin.com") dan merusaknya menjadi
+        # "wss:/rollercoin/web/__host__/ws.rollercoin.com/cmd".
+        # Akibatnya socket game tidak pernah connect dan
+        # isSessionSocketChecked (hanya diset saat WS nws mengirim
+        # profile_info) tetap false — app yang sudah login tidak
+        # pernah lepas dari loading. wss:// harus tetap utuh.
+        js = ('const a=new WebSocket("wss://ws.rollercoin.com/cmd");'
+              'const b=new WebSocket("wss://nws.rollercoin.com");'
+              'const c="https://static.rollercoin.com/img/x.gif";'
+              'const d="//productionassets.rollercoin.com/x.js";'
+              'const e="https://rollercoin.com/api/auth/x";')
+        out = server._rollercoin_rewrite_text(js)
+        self.assertIn('wss://ws.rollercoin.com/cmd', out)
+        self.assertIn('wss://nws.rollercoin.com', out)
+        self.assertNotIn('wss:/rollercoin/web', out)
+        self.assertNotIn('/rollercoin/web/__host__/ws.rollercoin.com',
+                         out)
+        self.assertNotIn('/rollercoin/web/__host__/nws.rollercoin.com',
+                         out)
+        # URL lain tetap ditulis ulang lewat proxy.
+        self.assertIn("/rollercoin/web/__host__/static.rollercoin.com/"
+                      "img/x.gif", out)
+        self.assertIn("/rollercoin/web/__host__/productionassets."
+                      "rollercoin.com/x.js", out)
+        self.assertIn("/rollercoin/web/api/auth/x", out)
+
+    def test_web_proxy_rewrite_html_keeps_websocket_urls(self):
+        # Sama seperti di atas, untuk jalur rewrite HTML: URL wss://
+        # di atribut / inline script tidak boleh ditulis ulang.
+        html = ('<script>var u="wss://ws.rollercoin.com/cmd";'
+                'var v="wss://nws.rollercoin.com";</script>'
+                '<script src="//productionassets.rollercoin.com/a.js">'
+                '</script>'
+                '<a href="https://rollercoin.com/game">x</a>')
+        out = server._rollercoin_rewrite_html(html)
+        self.assertIn('wss://ws.rollercoin.com/cmd', out)
+        self.assertIn('wss://nws.rollercoin.com', out)
+        self.assertNotIn('wss:/rollercoin/web', out)
+        self.assertIn("/rollercoin/web/__host__/productionassets."
+                      "rollercoin.com/a.js", out)
+        self.assertIn('href="/rollercoin/web/game"', out)
 
     def test_web_proxy_rewrite_html_content_attr(self):
         html = ('<meta property="og:image" content="/fav/x.svg">'

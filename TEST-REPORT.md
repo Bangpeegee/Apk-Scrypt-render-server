@@ -1871,3 +1871,147 @@ Flask "Not Found — The requested URL was not found on the server"
   Sinkronisasi cookie WebView -> engine belum dibuat.
 - Login sungguhan engine + submit skor game (`play_game()` masih
   BLOCKED, encode belum di-reverse) tetap belum terverifikasi.
+
+## v4.5.3 — Tab Web STUCK di layar loading hamster (WebSocket rusak rewrite) (9 Des 2026)
+
+Laporan NealZz 19:05 WIB: "Stuck sini terus, menu login pun nge
+bug" + screenshot Tab Web via Railway: layar loading gelap dengan
+hamster snowman di tengah, tidak pernah lanjut ke menu login.
+Bukan lagi halaman putih Not Found (catch-all 4.5.2 sudah beres)
+— tapi loading yang tidak pernah selesai.
+
+### Akar masalah (TERBUKTI dari diff JS bundle live, bukan tebakan)
+
+- Halaman sign-in dan `/game` adalah shell kecil (~6 KB): div
+  `preLoader` (`loader-main-page`, hamster `hamster_loader.gif`)
+  yang dihapus hanya saat window `load` + 550 ms, `<div
+  id="root">`, dan satu module script `app-CqwYlGkp.js` dari
+  `productionassets.rollercoin.com` (lewat proxy `__host__`).
+- Semua subresource halaman `/game` lewat proxy 200 cepat
+  (app.js 331.679 byte, CSS 287.000 byte, hamster gif, favicon,
+  manifest, GTM, Trustpilot, Feefo, 36 chunk Vite) dan semua boot
+  API lewat proxy cepat (< 0,7 dtk): `/api/common/get-pixel` 200,
+  `/api/profile/user-profile-data` 401 (belum login — wajar),
+  `/api/league/list` 401, `/api/crowdfunding/tokens-discounts`
+  401, `/api/game/offerwall-progress` 404. Jadi TIDAK ADA
+  request HTTP yang gagal / timeout saat loading.
+- Locale: namespace sign-in ternyata `Registration` —
+  `/locales/Registration/en.json` 200 (8.993 byte, 162 kunci:
+  `signUp.continueWithEmail` = "CONTINUE WITH EMAIL" dst) lewat
+  proxy; kunci mentah 18:03/18:05 WIB adalah dari sebelum deploy
+  4.5.1 (server waktu itu 4.5.0, belum ada route `/locales`).
+  Namespace kapital lain yang ada: `Game` (34.759 byte),
+  `Profile` (7.658), `Wallet` (11.090). Namespace lain tetap 404
+  langsung di rollercoin.com (bukan salah proxy).
+- **RUSAK — URL WebSocket di JS bundle lewat proxy:**
+  langsung: `new Ca("wss://ws.rollercoin.com/cmd")`,
+  `we=new Ca("wss://nws.rollercoin.com")`; lewat proxy:
+  `new Ca("wss:/rollercoin/web/__host__/ws.rollercoin.com/cmd")`,
+  `we=new Ca("wss:/rollercoin/web/__host__/nws.rollercoin.com")`.
+  Penyebab: regex `//host` di `_rollercoin_rewrite_text` dan
+  `_rollercoin_rewrite_html` (`//([a-z0-9-]+\.)+rollercoin\.com`)
+  cocok dengan substring `//ws.rollercoin.com` di dalam
+  `wss://ws.rollercoin.com` (indeks 4). Test lama hanya menjaga
+  `wss://relay.walletconnect.org` (bukan host rollercoin), jadi
+  ini lolos.
+- **Kenapa loader tidak pernah hilang untuk user yang sudah
+  login** (dari kode bundle): render gate app
+  `p = isSessionSocketChecked && isSessionNodeChecked`. Di
+  `getUserProfile`, `setIsSessionSocketChecked(true)` HANYA
+  dipanggil di jalur tanpa token (`if(!localStorage.getItem(
+  "token"))return l(!0),m(!0),!1;`). Di jalur login sukses flag
+  itu TIDAK PERNAH diset; satu-satunya tempat yang menyetnya
+  adalah `handleProfileInfo`, handler pesan WebSocket `we` (nws)
+  (`setIsAuthorizedSocket(a), setIsSessionSocketChecked(r)`).
+  Dengan URL WS rusak, `new WebSocket()` melempar di dalam
+  `connect()`, socket tidak pernah connect, `profile_info` tidak
+  pernah datang, flag tetap false → loading hamster selamanya.
+  Ini juga menjelaskan kenapa halaman sign-in (tanpa token)
+  tampil normal 18:03/18:05 WIB tapi `/game` (ada token) stuck.
+  Socket `we` (nws) = socket notifikasi/profil;
+  `Te` (cmd, ws.) = perintah game (`balance_request`, `updrank`,
+  `game_end_request` via WS) — keduanya rusak.
+- Boot sequence bundle: setelah mount,
+  `Promise.all([getPixel(), getUserProfile(),
+  getCrowdfundingTokensDiscounts(), postOfferwallProgress(),
+  getLeaguesData(), Rd()])`.
+- **Kemungkinan kedua (belum bisa dibuktikan tanpa WebView
+  asli — diperbaiki sebagai pengaman di APK):** preLoader dihapus
+  saat window `load`. `shouldOverrideUrlLoading` APK dipanggil
+  JUGA untuk navigasi subframe; halaman RollerCoin punya iframe
+  noscript Google Tag Manager — kalau navigasi itu dibatalkan
+  (return true + Toast "Diblokir"), window `load` bisa tidak
+  pernah selesai dan loader stuck. Tidak ada headless browser di
+  VM ini (tidak ada Playwright/Puppeteer/Chromium) untuk
+  membuktikan dari sisi WebView.
+
+### Perbaikan (`server.py`, versi `4.5.2` -> `4.5.3`)
+
+- Kedua fungsi rewrite (`_rollercoin_rewrite_html` dan
+  `_rollercoin_rewrite_text`): pola `//...` memakai lookbehind
+  `(?<!:)` — `//` yang didahului `:` (di dalam skema seperti
+  `wss://`) TIDAK PERNAH ditulis ulang, sementara URL
+  protocol-relative asli (`//productionassets.rollercoin.com/...`
+  yang didahului `"`, `'`, `=`, spasi) tetap ditulis ulang.
+  `html.replace("//rollercoin.com", ...)` polos juga diganti
+  `re.sub(r'(?<!:)//rollercoin\.com', ...)` (pola yang sama akan
+  merusak hipotesis `wss://rollercoin.com`).
+- Konsekuensi JUJUR: `wss://ws.rollercoin.com/cmd` dan
+  `wss://nws.rollercoin.com` sekarang tetap utuh dan connect
+  LANGSUNG dari HP (seperti browser normal) — proxy HTTP Flask
+  ini tidak bisa mem-proxy upgrade WebSocket, dan gunicorn jalan
+  `--workers 1` (sync). Artinya host ws./nws.rollercoin.com
+  melihat IP HP; semua HTTP/API tetap lewat Railway. Tanpa ini
+  `/game` tidak akan pernah lepas dari loader. Proxy WS yang
+  benar butuh stack server lain — di luar lingkup perbaikan ini.
+- APK (MainActivity): `shouldOverrideUrlLoading` hanya mencegat
+  navigasi FRAME UTAMA — `if (!request.isForMainFrame) return
+  false` di baris pertama; aturan proxy/blokir hanya berlaku
+  untuk frame utama. Subframe (iframe GTM dll) dibiarkan jalan
+  normal supaya window `load` selesai dan preLoader terhapus.
+  APK harus di-rebuild (lihat § APK di bawah).
+
+### Test: 430/430 PASS (`python3 -m unittest test_server`, venv)
+
+- 2 test baru: `_rollercoin_rewrite_text` dan
+  `_rollercoin_rewrite_html` mempertahankan `wss://ws.rollercoin.
+  com/cmd` dan `wss://nws.rollercoin.com` utuh (tidak ada
+  `wss:/rollercoin/web` dan tidak ada
+  `/rollercoin/web/__host__/ws|nws.rollercoin.com`), sementara
+  URL lain tetap ditulis ulang (static, productionassets
+  protocol-relative, rollercoin.com). 6 asersi versi lama
+  di-update ke `4.5.3`.
+
+### Verifikasi live lokal (gunicorn, sebelum push)
+
+- `GET /` -> `version: 4.5.3`, key `rollercoin` ada.
+- app.js lewat proxy: `new Ca("wss://ws.rollercoin.com/cmd"),
+  we=new Ca("wss://nws.rollercoin.com")` — UTUH; 0 URL
+  `wss:/rollercoin`; URL protocol-relative tetap
+  `/rollercoin/web/__host__/productionassets...`.
+- `/locales/Registration/en.json` -> **200** (8.993 byte).
+- `/api/auth/captcha-status?fingerprint=...&action=auth` ->
+  **200** JSON asli (`is_captcha_required: true`, challenge
+  baru).
+
+### Deploy — (diisi setelah push)
+
+- Push via konektor GitHub `push-files` ke
+  `Bangpeegee/Apk-Scrypt-render-server` branch `main`.
+  Railway auto-deploy: `GET /` -> `"version": "4.5.3"`.
+
+### BELUM terverifikasi — jujur
+
+- Alur penuh di HP (Tab Web -> `/game` lepas dari loader, menu
+  login tampil teks terjemahan, bukan kunci i18n) hanya bisa
+  dibuktikan dari WebView HP NealZz setelah deploy 4.5.3 + APK
+  baru. Kalau masih stuck, tersangka berikutnya: token yang
+  tersimpan di localStorage WebView sudah kedaluwarsa/invalid
+  (`getUserProfile` -> `!success` juga hanya menyet flag Node,
+  bukan Socket) — solusinya logout lalu login lagi di Tab Web.
+- Sesi WebView Tab Web TERPISAH dari sesi engine server
+  (`rollercoin_session.json`): login lewat Tab Web tidak membuat
+  engine ikut login. Sinkronisasi cookie WebView -> engine belum
+  dibuat.
+- Login sungguhan engine + submit skor game (`play_game()` masih
+  BLOCKED, encode belum di-reverse) tetap belum terverifikasi.

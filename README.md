@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.2, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.3, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -650,6 +650,28 @@ resmi (tidak ada API publik):**
   `/telegram`, `/webhook`, `/start`, `/stop` tetap 404 Flask
   (tanpa Telegram). Kalau RollerCoin sendiri 404, status 404
   dipertahankan dengan halaman NOTFOUND RollerCoin, bukan putih.
+- **v4.5.3 — WebSocket Tab Web tidak rusak rewrite** (laporan
+  "Stuck sini terus, menu login pun nge bug" 9 Des 2026 19:05 WIB
+  — Tab Web stuck di layar loading hamster, tidak pernah lanjut
+  ke menu login / game): rewrite `//host` di
+  `_rollercoin_rewrite_text` / `_rollercoin_rewrite_html` cocok di
+  dalam `"wss://ws.rollercoin.com/cmd"` (substring
+  `"//ws.rollercoin.com"`) dan merusaknya menjadi
+  `"wss:/rollercoin/web/__host__/ws.rollercoin.com/cmd"` (sama
+  untuk `wss://nws.rollercoin.com`) — terverifikasi dari diff JS
+  bundle live. Akibatnya socket game tidak pernah connect dan
+  `isSessionSocketChecked` (hanya diset saat WS nws mengirim
+  `profile_info`) tetap false, jadi app yang sudah login tidak
+  pernah lepas dari loading. Perbaikan: pola `//...` memakai
+  lookbehind `(?<!:)` di kedua fungsi rewrite, jadi `wss://`
+  tetap utuh dan connect LANGSUNG dari HP (proxy HTTP Flask ini
+  tidak bisa mem-proxy WebSocket — trade-off jujur: host
+  `ws./nws.rollercoin.com` melihat IP HP, sementara semua
+  HTTP/API tetap lewat Railway). Tanpa ini `/game` tidak akan
+  pernah jalan. APK juga diperbaiki: `shouldOverrideUrlLoading`
+  hanya mencegat navigasi frame utama — subframe (mis. iframe
+  noscript Google Tag Manager) yang dibatalkan bisa membuat
+  window `load` tidak selesai dan preLoader hamster stuck.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**
