@@ -165,6 +165,26 @@ Python yang jalan di Render free tier:
     supaya bisa dipakai lagi kalau suatu saat pindah ke Docker
     yang benar — tanpa cv2, ia mengembalikan available=False dan
     login berhenti dengan alasan jelas, server TIDAK crash.
+  - v4.5.0: engine RollerCoin KEENAM (rollercoin.com — 15 mini-game,
+    power). Login TANPA password: email + kode sementara dari email
+    (alur terverifikasi browser 9 Des 2026: /sign-in -> captcha
+    klik-gambar hamster -> kode -> /thank-you-verify -> /game;
+    akun bot akhuncrypt005@gmail.com, profil "HENSON WALTER").
+    Client API JSON (endpoint ditemukan dari JS bundle live:
+    captcha-status, email-auth, validate-auth-code,
+    user-power-data); submit skor game BELUM terverifikasi —
+    play_game() BLOCKED "butuh live trace" (mekanisme diketahui:
+    encode-data + WebSocket game_end_request, fungsi encode belum
+    di-reverse; Coin Click = proof pertama). Captcha hamster tidak bisa
+    di-solve server -> MENUNGGU CAPTCHA, diselesaikan user lewat
+    Tab Web (proxy /rollercoin/web). Reward Lv1 dari REWARD_TABLE
+    script ter-decode (kedua file sepakat); VERIFIED hanya dari
+    delta power (satuan reward diasumsikan sama seperti total di
+    user-power-data — BELUM terverifikasi). Default STOPPED
+    (ROLLERCOIN_ENABLED=0);
+    kontrol POST /rollercoin/control (start/stop/request_code/code/
+    set_games/toggle) + tombol di /status. TIDAK ADA auto-beli
+    miner / auto-withdraw / referral.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -550,6 +570,16 @@ class Config:
     wmrfast_enabled = os.environ.get("WMRFAST_ENABLED", "0").strip().lower() in (
         "1", "true", "yes", "on")
 
+    # RollerCoin (v4.5.0) — TANPA password: login email + kode
+    # sementara dari email (alur terverifikasi browser 9 Des 2026).
+    # ROLLERCOIN_EMAIL: diisi sendiri di Railway (email akun bot).
+    # ROLLERCOIN_ENABLED: "1" = engine RollerCoin jalan otomatis
+    # setelah deploy; default "0" = STOPPED (mode aman — start
+    # manual lewat POST /rollercoin/control atau tombol di /status).
+    rollercoin_email = os.environ.get("ROLLERCOIN_EMAIL", "").strip()
+    rollercoin_enabled = os.environ.get("ROLLERCOIN_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+
     @classmethod
     def configured(cls):
         return bool(cls.email and cls.solver_key)
@@ -569,6 +599,10 @@ class Config:
     @classmethod
     def wmrfast_configured(cls):
         return bool(cls.wmrfast_username and cls.wmrfast_password)
+
+    @classmethod
+    def rollercoin_configured(cls):
+        return bool(cls.rollercoin_email)
 
 
 # --------------------------------------------------------------------------
@@ -9213,6 +9247,918 @@ class WmrfastEngine:
             }
 
 
+# ---------------------------------------------------------------------------
+# RollerCoin (v4.5.0) — engine KEENAM (rollercoin.com — 15 mini-game, power)
+#
+# Akun: email SAJA, TANPA password. Alur login terverifikasi di browser
+# 9 Des 2026 16:47 WIB (akun baru akhuncrypt005@gmail.com, profil
+# "HENSON WALTER"): /sign-in -> captcha klik-gambar hamster -> kode login
+# sementara dari email -> /thank-you-verify -> /game. TIDAK diminta
+# password/username sama sekali.
+#
+# BATAS JUJUR v4.5.0 (baca sebelum mengira modul ini "sudah jalan"):
+#  - Endpoint API DITEMUKAN dari JS bundle live rollercoin.com
+#    (9 Des 2026, main-app a8e03e97edcdc93a2511f59d66db28ed):
+#    captcha-status, email-auth, validate-auth-code, resend-auth-code,
+#    user-power-data, user-profile-data. Endpoint ini BELUM dites
+#    dengan akun nyata — asumsi: registrationLanguage="en",
+#    platform="web", fingerprint UUID stabil buatan server (asli:
+#    FingerprintJS). Live test pertama: request_code dengan email
+#    akun bot (mengirim kode sungguhan ke email — lakukan sekali
+#    saat verifikasi).
+#  - Captcha klik-gambar hamster TIDAK BISA di-solve server. Kalau
+#    captcha-status bilang captcha diwajibkan, engine berhenti di
+#    MENUNGGU CAPTCHA — captcha diselesaikan user lewat Tab Web
+#    (proxy server, /rollercoin/web), lalu tekan "Kirim Kode" lagi.
+#    Captcha TIDAK PERNAH ditebak.
+#  - Submit skor game: mekanisme DIKETAHUI (POST
+#    /api/game/encode-data/<uid> + WebSocket game_end_request),
+#    tapi fungsi encode hasil game BELUM di-reverse dan uid sesi
+#    game belum diketahui cara memperolehnya — play_game() BLOCKED
+#    "butuh live trace" sampai itu terbukti. Coin Click (game 1)
+#    adalah proof pertama; 14 game lain UNVERIFIED sampai dites live
+#    satu per satu.
+#  - Login ulang: sesi di memori + file rollercoin_session.json
+#    (best-effort, mode 0600, token TIDAK PERNAH ditulis ke log).
+#    Kalau sesi habis / service restart tanpa sesi tersimpan, engine
+#    menunggu kode baru dari APK (phase waiting_code) — kode TIDAK
+#    PERNAH ditebak, dan kode yang sudah dipakai langsung dibuang.
+#  - Satuan reward: REWARD_TABLE dari script bot ter-decode memberi
+#    angka (mis. Coin Click Lv1 = 1200) TANPA satuan tertulis; modul
+#    ini mengasumsikan satuannya SAMA dengan angka "total" di
+#    user-power-data (asumsi BELUM terverifikasi — lihat
+#    ROLLERCOIN_REWARD_UNIT_NOTE). Kalau asumsi ini salah, verifikasi
+#    delta akan UNVERIFIED (bukan VERIFIED palsu).
+#  - TIDAK ADA auto-beli miner, TIDAK ADA auto-withdraw, TIDAK ADA
+#    referral. Power game bersifat sementara (habis), power miner
+#    permanen — modul ini hanya memainkan game, bukan membeli miner.
+# ---------------------------------------------------------------------------
+
+ROLLERCOIN_HOST = "https://rollercoin.com"
+ROLLERCOIN_AUTO_REFRESH_MIN = 15  # dari konstanta AUTO_REFRESH_MIN script
+ROLLERCOIN_SESSION_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "rollercoin_session.json")
+# Satuan reward (lihat batas jujur di atas): diasumsikan Gh/s, sama
+# dengan "My power: Total: X Gh/s" di profil. BELUM terverifikasi.
+ROLLERCOIN_REWARD_UNIT_NOTE = (
+    "Reward Lv1 diasumsikan dalam satuan yang sama seperti angka "
+    "total di /api/profile/user-power-data. Satuan ini BELUM "
+    "terverifikasi — kalau salah, hasil verifikasi jadi UNVERIFIED, "
+    "bukan VERIFIED palsu.")
+ROLLERCOIN_GAME_NAMES = {
+    1: "Coin Click", 2: "Token Blaster", 3: "Flappy Rocket",
+    4: "Cryptonoid", 5: "Coin Match", 6: "Crypto Hamster",
+    7: "2048 Coin", 8: "Coin Flip", 9: "Dr. Hamster",
+    10: "Token Surfer: Snow Ride", 11: "Lambo Rider",
+    12: "Hamster Climber", 13: "Coin Fisher",
+    14: "Mission Hampossible", 15: "Crypto Hex",
+}
+# Reward Lv1 (level 1) dari REWARD_TABLE kedua file script ter-decode
+# (pepek_153_s1ow.js dan bot_154_0113.js — keduanya SEPAKAT).
+ROLLERCOIN_REWARD_LV1 = {
+    1: 1200, 2: 6552, 3: 2376, 4: 6768, 5: 2160, 6: 6090, 7: 1008,
+    8: 1152, 9: 3012, 10: 3528, 11: 6528, 12: 2550, 13: 2550,
+    14: 7000, 15: 2550,
+}
+# Durasi (detik) dari TIME_TABLE — HANYA game 13-15 yang punya durasi.
+ROLLERCOIN_TIME_S = {13: 40, 14: 45, 15: 30}
+ROLLERCOIN_UNSUPPORTED = {
+    "withdraw": ("Tidak didukung — withdraw tetap manual lewat situs "
+                 "rollercoin.com (1x/hari per koin, konfirmasi kode "
+                 "email). Server tidak pernah menyentuh /withdrawal."),
+    "buy_miner": ("Tidak didukung — beli/jual miner tetap manual "
+                  "lewat Tab Web. Server hanya memainkan mini-game."),
+    "referral": ("Tidak didukung — tidak ada link referral yang "
+                 "dikunjungi sebelum login RollerCoin."),
+}
+# Endpoint / mekanisme yang BELUM terverifikasi (tampil di JSON +
+# /status — keterbatasan yang diketahui, BUKAN error).
+ROLLERCOIN_UNVERIFIED = [
+    {"key": "login-endpoint",
+     "reason": "Endpoint login DITEMUKAN dari JS bundle live "
+               "(POST /api/auth/email-auth + /api/auth/validate-auth-code, "
+               "9 Des 2026) tapi BELUM dites dengan akun nyata — "
+               "asumsi: registrationLanguage=en, platform=web, "
+               "fingerprint UUID stabil buatan server."},
+    {"key": "profile-power-endpoint",
+     "reason": "Power dibaca dari GET /api/profile/user-power-data "
+               "(data.total, ditemukan dari JS bundle live) — BELUM "
+               "dites dengan akun nyata; satuan reward (Gh/s) masih "
+               "asumsi."},
+    {"key": "score-submit-endpoint",
+     "reason": "Mekanisme submit DIKETAHUI: POST "
+               "/api/game/encode-data/<uid> + WebSocket "
+               "game_end_request — tapi fungsi encode hasil game belum "
+               "di-reverse dan uid sesi game belum diketahui cara "
+               "memperolehnya; butuh live trace Coin Click."},
+    {"key": "token-refresh-endpoint",
+     "reason": "Refresh sesi dilakukan dengan membuka ulang "
+               "user-power-data; endpoint refresh khusus belum "
+               "terverifikasi."},
+    {"key": "web-proxy-spa",
+     "reason": "Proxy Tab Web (/rollercoin/web) meneruskan halaman "
+               "awal + navigasi dasar; interaksi penuh SPA (mis. "
+               "drag-and-drop tata letak miner) belum terverifikasi."},
+]
+_POWER_UNITS = {"gh/s": 1.0, "th/s": 1e3, "ph/s": 1e6, "eh/s": 1e9}
+
+
+def rollercoin_parse_power(text):
+    """'My power: Total: 49.7 EH' / 'Total: 0 Gh/s' -> float Gh/s.
+
+    None kalau pola tidak ketemu (saldo/power tidak terbaca ->
+    UNVERIFIED, bukan 0)."""
+    m = re.search(r"total\s*:\s*([\d.,]+)\s*(gh|th|ph|eh)(/s)?",
+                  text or "", re.I)
+    if not m:
+        return None
+    try:
+        value = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return value * _POWER_UNITS[m.group(2).lower() + "/s"]
+
+
+def rollercoin_parse_balance(text):
+    """Saldo dari teks halaman ('Balance: 0.00000000' / JSON
+    '"balance": 0.000...'). None kalau tidak ketemu — saldo yang
+    tidak terbaca berarti UNVERIFIED, bukan 0."""
+    m = re.search(r'"balance"\s*:\s*"?([\d.,]+)"?', text or "", re.I)
+    if not m:
+        m = re.search(r"balance\s*:\s*([\d.,]+)", text or "", re.I)
+    if not m:
+        return None
+    return parse_decimal_lenient(m.group(1))
+
+
+def _rollercoin_captcha_present(html):
+    low = (html or "").lower()
+    return any(marker in low for marker in (
+        "click to verify", "cf-turnstile", "g-recaptcha", "hcaptcha",
+        "click on hamsters", "turnstile"))
+
+
+class RollerCoinClient:
+    """Client RollerCoin — API JSON (bukan form HTML).
+
+    Endpoint DITEMUKAN dari JS bundle live rollercoin.com
+    (9 Des 2026, main-app a8e03e97edcdc93a2511f59d66db28ed):
+      GET  /api/auth/captcha-status?fingerprint=..&action=auth
+      POST /api/auth/email-auth        {mail, registrationLanguage,
+                                        challenge, action: "auth"}
+      POST /api/auth/validate-auth-code {user_id, code_id, code,
+                                         platform}
+      POST /api/auth/resend-auth-code  {prev_code_id}
+      GET  /api/profile/user-power-data
+           -> data {games, miners, total, bonus, power, ...}
+      GET  /api/profile/user-profile-data
+    Game: POST /api/game/encode-data/<uid> + WebSocket
+    {cmd: "game_end_request"} — fungsi encode-nya BELUM di-reverse,
+    jadi submit skor masih BLOCKED (lihat play_game).
+
+    Asumsi yang BELUM terverifikasi (ditandai di kode + README):
+    registrationLanguage="en", platform="web", fingerprint = UUID
+    stabil buatan server (asli: FingerprintJS, disimpan di
+    localStorage "fpdata"). Kode login TIDAK PERNAH ditulis ke log."""
+
+    def __init__(self, emit, session=None, fingerprint=None):
+        self.emit = emit
+        self.session = (session if session is not None
+                        else requests.Session())
+        try:
+            self.session.headers.update({
+                "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) "
+                               "Chrome/120.0 Safari/537.36"),
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Content-Type": "application/json",
+            })
+        except Exception:
+            pass
+        self.fingerprint = fingerprint or str(uuid.uuid4())
+        self.user_id = None
+        self.code_id = None
+        self.access_token = None
+        self.refresh_token = None
+        self.csrf_token = None
+        self.logged_in = False
+
+    # -- HTTP dasar ------------------------------------------------------
+    def _api(self, method, path, json_body=None, timeout=25):
+        """-> (status_code, dict_atau_None). None kalau jaringan gagal
+        atau respons bukan JSON."""
+        try:
+            if method == "GET":
+                resp = self.session.get(ROLLERCOIN_HOST + path,
+                                        timeout=timeout)
+            else:
+                resp = self.session.post(ROLLERCOIN_HOST + path,
+                                         json=json_body, timeout=timeout)
+        except Exception as exc:
+            self.emit(f"RollerCoin: {method} {path} gagal: {exc}")
+            return None, None
+        try:
+            return resp.status_code, resp.json()
+        except Exception:
+            return resp.status_code, None
+
+    def _api_error(self, payload):
+        if isinstance(payload, dict):
+            return str(payload.get("error") or payload.get("message")
+                       or "error dari API tanpa pesan")
+        return "respons API bukan JSON"
+
+    # -- captcha + login -------------------------------------------------
+    def captcha_status(self):
+        """-> ("ok", is_required, challenge) | ("error", None, pesan).
+        GET captcha-status — tanpa efek samping (tidak mengirim kode)."""
+        status, payload = self._api(
+            "GET", "/api/auth/captcha-status?fingerprint="
+                   f"{self.fingerprint}&action=auth")
+        if status is None:
+            return ("error", None,
+                    "tidak bisa menghubungi rollercoin.com.")
+        if status == 429:
+            return ("error", None,
+                    "terlalu banyak percobaan (HTTP 429 dari "
+                    "captcha-status) — tunggu sebelum mencoba lagi.")
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return ("error", None, "captcha-status gagal: "
+                    + self._api_error(payload))
+        data = payload.get("data") or {}
+        return ("ok", bool(data.get("is_captcha_required")),
+                data.get("challenge"))
+
+    def request_code(self, email):
+        """Minta kode login sementara ke email.
+        -> ("code_sent", pesan) | ("needs_captcha", alasan) |
+           ("error", alasan)."""
+        kind, required, msg = self.captcha_status()
+        if kind == "error":
+            return ("error", msg)
+        if required:
+            return ("needs_captcha",
+                    "captcha verifikasi (klik-gambar hamster) sedang "
+                    "diwajibkan RollerCoin dan tidak bisa di-solve "
+                    "server — selesaikan captcha di Tab Web (proxy "
+                    "server), lalu tekan 'Kirim Kode' lagi.")
+        _status, payload = self._api("POST", "/api/auth/email-auth", {
+            "mail": email,
+            "registrationLanguage": "en",
+            "challenge": None,
+            "action": "auth",
+        })
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return ("error", "email-auth gagal: "
+                    + self._api_error(payload))
+        data = payload.get("data") or {}
+        self.user_id = data.get("user_id")
+        self.code_id = data.get("confirm_code_id")
+        if not self.user_id or not self.code_id:
+            return ("error", "email-auth sukses tapi respons tidak "
+                             "membawa user_id/confirm_code_id.")
+        return ("code_sent", "kode login sementara dikirim ke email — "
+                             "masukkan kode lewat APK "
+                             "(/rollercoin/control action=code).")
+
+    def resend_code(self):
+        """Minta kode baru (ganti code_id lama).
+        -> ("code_sent", pesan) | ("error", alasan)."""
+        if not self.code_id:
+            return ("error", "belum ada kode yang diminta — tekan "
+                             "'Kirim Kode' dulu.")
+        _status, payload = self._api(
+            "POST", "/api/auth/resend-auth-code",
+            {"prev_code_id": self.code_id})
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return ("error", "resend-auth-code gagal: "
+                    + self._api_error(payload))
+        new_id = (payload.get("data") or {}).get("confirm_code_id")
+        if new_id:
+            self.code_id = new_id
+        return ("code_sent", "kode baru dikirim ke email.")
+
+    def submit_code(self, code):
+        """Kirim kode login sementara dari email.
+        -> ("ok", pesan) | ("error", alasan). Kode TIDAK PERNAH
+        ditulis ke log."""
+        if not self.user_id or not self.code_id:
+            return ("error", "belum ada kode yang diminta — tekan "
+                             "'Kirim Kode' dulu, baru masukkan kode.")
+        _status, payload = self._api(
+            "POST", "/api/auth/validate-auth-code", {
+                "user_id": self.user_id,
+                "code_id": self.code_id,
+                "code": code,
+                # Nilai platform belum terverifikasi (asumsi "web").
+                "platform": "web",
+            })
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return ("error", "kode ditolak / tidak dikenali RollerCoin: "
+                    + self._api_error(payload) + " Kirim ulang dengan "
+                    "kode terbaru dari email.")
+        self.logged_in = True
+        data = payload.get("data") or {}
+        for key in ("access_token", "refresh_token", "csrf_token"):
+            if data.get(key):
+                setattr(self, key, data[key])
+        return ("ok", "kode diterima — login RollerCoin berhasil.")
+
+    def is_logged(self, html_text):
+        """Dipakai fetch_power versi lama — dipertahankan untuk
+        kompatibilitas tes; login API tidak memakai HTML."""
+        low = (html_text or "").lower()
+        return "my power" in low or "log out" in low or "logout" in low
+
+    # -- profil / power --------------------------------------------------
+    def fetch_power(self):
+        """-> (power_total_Gh/s, balance) — masing-masing None kalau
+        tidak terbaca. Mengatur self.logged_in."""
+        status, payload = self._api(
+            "GET", "/api/profile/user-power-data")
+        if status in (401, 403) or (
+                isinstance(payload, dict) and not payload.get("success")):
+            self.logged_in = False
+            return (None, None)
+        if not isinstance(payload, dict):
+            self.logged_in = False
+            return (None, None)
+        data = payload.get("data") or {}
+        self.logged_in = True
+        power = parse_decimal_lenient(data.get("total"))
+        balance = None
+        _st, prof = self._api("GET", "/api/profile/user-profile-data")
+        if isinstance(prof, dict):
+            pdata = prof.get("data") or {}
+            for key in ("balance", "total_balance", "btc_balance"):
+                if pdata.get(key) is not None:
+                    balance = parse_decimal_lenient(pdata.get(key))
+                    break
+        return (power, balance)
+
+    def refresh_session(self):
+        """Jaga sesi tetap hidup (buka ulang user-power-data).
+        -> ("ok", pesan) | ("error", alasan)."""
+        power, _balance = self.fetch_power()
+        if self.logged_in:
+            return ("ok", "sesi RollerCoin masih hidup "
+                          f"(power: {power if power is not None else '-'})")
+        return ("error", "sesi RollerCoin habis — login ulang dengan "
+                         "kode baru dari email.")
+
+    # -- main game -------------------------------------------------------
+    def play_game(self, game_id, level=1):
+        """Coba mainkan satu game.
+        -> ("ok", detail) | ("blocked", alasan) | ("error", alasan).
+
+        MEKANISME DIKETAHUI dari JS bundle live: game selesai ->
+        POST /api/game/encode-data/<uid> {data: <hasil ter-encode>}
+        lalu WebSocket {cmd: "game_end_request", cmdval: <hasil>}.
+        Fungsi encode-nya (la) BELUM di-reverse dan uid sesi game
+        belum diketahui cara memperolehnya — jadi TIDAK ADA POST yang
+        dikirim sampai live trace membuktikan cara encode + submitnya.
+        Coin Click (game 1) adalah proof pertama."""
+        name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
+        if not self.logged_in:
+            return ("error", f"{name}: belum login — login dulu dengan "
+                             "kode dari email.")
+        return ("blocked",
+                f"submit skor {name} (game {game_id}) belum bisa: "
+                f"mekanisme diketahui (POST /api/game/encode-data/<uid> "
+                f"+ WebSocket game_end_request) tapi fungsi encode hasil "
+                f"game belum di-reverse — butuh live trace (main 1x Coin "
+                f"Click di browser sambil merekam request + WebSocket) "
+                f"sebelum game ini bisa dimainkan server.")
+class RollerCoinEngine:
+    """Engine RollerCoin — loop 15 mini-game lewat server.
+
+    Phase: stopped|idle|login|waiting_code|waiting_captcha|running|
+    backoff|blocked. Default STOPPED (ROLLERCOIN_ENABLED=0); start
+    manual lewat POST /rollercoin/control atau tombol /status."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.code_event = threading.Event()
+        self.started_at = time.time()
+        self.phase = "stopped"
+        self.enabled = Config.rollercoin_enabled
+        self.running = False
+        self.configured = Config.rollercoin_configured()
+        self.email_masked = (mask_email(Config.rollercoin_email)
+                             if Config.rollercoin_email else "-")
+        self.power = None
+        self.balance = None
+        self.total_verified_games = 0
+        self.total_verified_power = 0.0
+        self.total_failed = 0
+        self.consecutive_fails = 0
+        self.backoff_cycle = 0
+        self.backoff_until = None
+        self.last_game = None
+        self.history = []
+        self.log_lines = deque(maxlen=MAX_LOG_LINES)
+        self.last_tasks = {}  # str(game_id) -> {outcome, detail, time}
+        self.client = None
+        self.thread = None
+        self.blocked_reason = None
+        self.blocked_at = None
+        self.blocked_task = None
+        self.current_game = None
+        self.last_refresh_at = None
+        self.needs_captcha = False
+        self.enabled_games = set(ROLLERCOIN_GAME_NAMES)
+        self.task_counts = {}
+
+    # -- log & state ------------------------------------------------------
+    def emit(self, text):
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%H:%M:%S")
+        line = f"{stamp} {text}"
+        with self.lock:
+            self.log_lines.append(line)
+        log.info(text)
+
+    def _set_phase(self, phase):
+        with self.lock:
+            self.phase = phase
+
+    def _set_power(self, power, balance):
+        with self.lock:
+            if power is not None:
+                self.power = power
+            if balance is not None:
+                self.balance = balance
+
+    def _set_last_game(self, game_id, outcome, detail, extra=None):
+        with self.lock:
+            info = {
+                "outcome": outcome,
+                "detail": detail,
+                "time": datetime.now(timezone.utc).astimezone().strftime(
+                    "%Y-%m-%d %H:%M:%S"),
+            }
+            if extra:
+                info.update(extra)
+            self.last_tasks[str(game_id)] = info
+            self.last_game = dict(info)
+            self.last_game["game_id"] = game_id
+            self.last_game["game"] = ROLLERCOIN_GAME_NAMES.get(game_id, "?")
+
+    def _refresh_config(self):
+        self.configured = Config.rollercoin_configured()
+        self.email_masked = (mask_email(Config.rollercoin_email)
+                             if Config.rollercoin_email else "-")
+
+    def _get_client(self):
+        if self.client is None:
+            self.client = RollerCoinClient(
+                self.emit, fingerprint=self._load_fingerprint())
+            self._load_session()
+        return self.client
+
+    def _load_fingerprint(self):
+        """Fingerprint stabil buatan server (UUID, disimpan di file
+        sesi). Asli: FingerprintJS di browser; server memakai UUID
+        stabil supaya captcha-status konsisten antar restart."""
+        try:
+            with open(ROLLERCOIN_SESSION_FILE) as fh:
+                data = json.load(fh)
+            if data.get("fingerprint"):
+                return data["fingerprint"]
+        except Exception:
+            pass
+        return str(uuid.uuid4())
+
+    # -- sesi (best-effort, mode 0600, token TIDAK PERNAH di-log) --------
+    def _save_session(self):
+        if self.client is None:
+            return
+        try:
+            cookies = {}
+            jar = getattr(self.client.session, "cookies", None)
+            if jar is not None:
+                try:
+                    cookies = requests.utils.dict_from_cookiejar(jar)
+                except Exception:
+                    cookies = {}
+            data = {
+                "cookies": cookies,
+                "fingerprint": self.client.fingerprint,
+                "user_id": self.client.user_id,
+                "code_id": self.client.code_id,
+                "access_token": self.client.access_token,
+                "refresh_token": self.client.refresh_token,
+                "csrf_token": self.client.csrf_token,
+            }
+            with open(ROLLERCOIN_SESSION_FILE, "w") as fh:
+                json.dump(data, fh)
+            os.chmod(ROLLERCOIN_SESSION_FILE, 0o600)
+        except Exception as exc:
+            self.emit(f"RollerCoin: simpan sesi gagal (best-effort): {exc}")
+
+    def _load_session(self):
+        try:
+            with open(ROLLERCOIN_SESSION_FILE) as fh:
+                data = json.load(fh)
+        except Exception:
+            return
+        try:
+            jar = getattr(self.client.session, "cookies", None)
+            if jar is not None and data.get("cookies"):
+                requests.utils.add_dict_to_cookiejar(
+                    jar, data["cookies"])
+            self.client.access_token = data.get("access_token")
+            self.client.refresh_token = data.get("refresh_token")
+            self.client.csrf_token = data.get("csrf_token")
+            self.client.user_id = data.get("user_id")
+            self.client.code_id = data.get("code_id")
+        except Exception as exc:
+            self.emit(f"RollerCoin: muat sesi gagal (best-effort): {exc}")
+
+    # -- start / stop / kode ("mode aman") --------------------------------
+    def request_start(self):
+        """Start manual (POST /rollercoin/control atau tombol /status).
+        -> (ok, pesan)."""
+        with self.lock:
+            self._refresh_config()
+            if not self.configured:
+                return (False, "Isi ROLLERCOIN_EMAIL di Environment "
+                               "Variables Railway dulu, lalu tekan Start "
+                               "lagi.")
+            if self.thread is not None and self.thread.is_alive():
+                return (True, "Engine RollerCoin sudah jalan.")
+            self.enabled = True
+            self.blocked_reason = None
+            self.blocked_at = None
+            self.blocked_task = None
+            self.needs_captcha = False
+            self.stop_event.clear()
+            self.code_event.clear()
+            self.thread = threading.Thread(target=self.run_loop,
+                                           daemon=True,
+                                           name="rollercoin-loop")
+            self.thread.start()
+            return (True, "Engine RollerCoin dimulai.")
+
+    def request_stop(self):
+        """Stop manual. Task yang sedang jalan diselesaikan dulu sampai
+        titik cek berikutnya; thread keluar sendiri. -> (True, pesan)."""
+        with self.lock:
+            self.enabled = False
+            self.stop_event.set()
+            self.code_event.set()
+            return (True, "Engine RollerCoin dihentikan.")
+
+    def request_send_code(self):
+        """Minta kode login baru ke email (dipanggil dari thread Flask).
+        -> (ok, pesan)."""
+        client = self._get_client()
+        with self.lock:
+            if not self.configured:
+                return (False, "Isi ROLLERCOIN_EMAIL di Environment "
+                               "Variables Railway dulu.")
+        if client.code_id:
+            kind, msg = client.resend_code()
+        else:
+            kind, msg = client.request_code(Config.rollercoin_email)
+        with self.lock:
+            if kind == "needs_captcha":
+                self.needs_captcha = True
+                self._set_phase("waiting_captcha")
+                self.blocked_reason = msg
+                self.emit(f"RollerCoin: {msg}")
+                return (False, msg)
+            if kind == "code_sent":
+                self.needs_captcha = False
+                self.code_event.clear()
+                if self.phase not in ("running",):
+                    self._set_phase("waiting_code")
+                self.emit("RollerCoin: kode login dikirim ke email — "
+                          "masukkan kode lewat APK.")
+                return (True, msg)
+            self.blocked_reason = msg
+            return (False, msg)
+
+    def request_code(self, code):
+        """Kirim kode login dari APK (POST /rollercoin/control atau
+        formulir di /status). Dipanggil dari thread Flask. Kode TIDAK
+        PERNAH ditulis ke log/JSON, dan langsung dibuang setelah
+        dipakai. -> (ok, pesan)."""
+        code = (code or "").strip()
+        if not code:
+            return (False, "Kode login kosong.")
+        client = self._get_client()
+        with self.lock:
+            if self.phase not in ("waiting_code", "waiting_captcha",
+                                  "login", "blocked", "idle", "running"):
+                return (False, "Engine RollerCoin tidak sedang menunggu "
+                               "kode login.")
+        kind, msg = client.submit_code(code)
+        code = None  # buang kode segera setelah dipakai
+        with self.lock:
+            if kind == "ok":
+                self.needs_captcha = False
+                self.blocked_reason = None
+                self.code_event.set()
+                self._save_session()
+                self.emit("RollerCoin: kode diterima — login dilanjutkan.")
+                return (True, "Kode diterima, login RollerCoin "
+                              "dilanjutkan.")
+            self.emit(f"RollerCoin: kode ditolak: {msg}")
+            return (False, f"{msg} Kirim ulang dengan kode terbaru "
+                           "dari email.")
+
+    def set_games(self, game_ids):
+        """Atur game yang toggle ON (dari APK). game_ids: iterable int.
+        -> (ok, pesan)."""
+        try:
+            wanted = {int(g) for g in game_ids}
+        except (TypeError, ValueError):
+            return (False, "Daftar game tidak valid.")
+        wanted &= set(ROLLERCOIN_GAME_NAMES)
+        if not wanted:
+            return (False, "Pilih minimal 1 game.")
+        with self.lock:
+            self.enabled_games = wanted
+        self.emit(f"RollerCoin: game aktif = {sorted(wanted)} "
+                  f"({len(wanted)}/15).")
+        return (True, f"Game aktif: {len(wanted)}/15.")
+
+    def toggle_game(self, game_id):
+        """Toggle satu game ON/OFF. -> (ok, pesan)."""
+        try:
+            gid = int(game_id)
+        except (TypeError, ValueError):
+            return (False, "ID game tidak valid.")
+        if gid not in ROLLERCOIN_GAME_NAMES:
+            return (False, f"Tidak ada game {game_id}.")
+        with self.lock:
+            if gid in self.enabled_games:
+                self.enabled_games.discard(gid)
+                state = "OFF"
+            else:
+                self.enabled_games.add(gid)
+                state = "ON"
+        name = ROLLERCOIN_GAME_NAMES[gid]
+        return (True, f"{name}: {state} "
+                      f"({len(self.enabled_games)}/15 aktif).")
+
+    def start(self):
+        """Jalur boot (ROLLERCOIN_ENABLED=1). Tidak jalan kalau email
+        kosong — phase idle + pesan, bukan crash."""
+        if not self.enabled:
+            return
+        ok, msg = self.request_start()
+        if not ok:
+            self.emit(f"RollerCoin: {msg}")
+            self._set_phase("idle")
+
+    # -- loop -------------------------------------------------------------
+    def _sleep_interruptible(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.stop_event.is_set():
+                return False
+            time.sleep(min(1.0, end - time.time()))
+        return not self.stop_event.is_set()
+
+    def _enter_backoff(self, reason):
+        delay_min = backoff_delay_min(self.backoff_cycle)
+        self.backoff_cycle += 1
+        self.consecutive_fails = 0
+        self.backoff_until = time.time() + delay_min * 60
+        self._set_phase("backoff")
+        self.emit(f"RollerCoin: backoff {delay_min} menit — {reason}")
+        self._sleep_interruptible(delay_min * 60)
+        if not self.stop_event.is_set():
+            self._set_phase("idle")
+
+    def _ensure_login(self):
+        """Pastikan sesi login hidup. -> True kalau login, False kalau
+        masih menunggu kode/captcha atau login gagal."""
+        client = self._get_client()
+        power, balance = client.fetch_power()
+        if client.logged_in:
+            self._set_power(power, balance)
+            return True
+        kind, msg = client.request_code(Config.rollercoin_email)
+        if kind == "needs_captcha":
+            self.needs_captcha = True
+            self._set_phase("waiting_captcha")
+            self.blocked_reason = msg
+            self.blocked_task = "rollercoin-login"
+            self.emit(f"RollerCoin: {msg}")
+            return False
+        if kind != "code_sent":
+            self.blocked_reason = msg
+            self.blocked_task = "rollercoin-login"
+            self._set_phase("blocked")
+            self.emit(f"RollerCoin: {msg}")
+            return False
+        self._set_phase("waiting_code")
+        self.emit("RollerCoin: kode login dikirim ke email — masukkan "
+                  "kode lewat APK (/rollercoin/control action=code).")
+        # Tunggu kode dari APK (maks 10 menit, interruptible).
+        waited = 0.0
+        while waited < 600 and not self.stop_event.is_set():
+            if self.code_event.wait(timeout=5):
+                break
+            waited += 5
+        self.code_event.clear()
+        if self.stop_event.is_set():
+            return False
+        power, balance = client.fetch_power()
+        if client.logged_in:
+            self._set_power(power, balance)
+            self._save_session()
+            return True
+        self.blocked_reason = ("Kode belum diterima / sesi belum "
+                               "terverifikasi — kirim kode terbaru.")
+        self.blocked_task = "rollercoin-login"
+        return False
+
+    def _refresh_if_due(self):
+        if self.last_refresh_at is None:
+            self.last_refresh_at = time.time()
+            return True
+        if time.time() - self.last_refresh_at < ROLLERCOIN_AUTO_REFRESH_MIN * 60:
+            return True
+        client = self._get_client()
+        kind, msg = client.refresh_session()
+        self.last_refresh_at = time.time()
+        if kind != "ok":
+            self.emit(f"RollerCoin: refresh sesi gagal: {msg}")
+            return False
+        return True
+
+    def _play_one_game(self, game_id):
+        """Mainkan 1 game + verifikasi delta power.
+        -> "ok" | "unverified" | "failed" | "blocked"."""
+        name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
+        client = self._get_client()
+        reported = ROLLERCOIN_REWARD_LV1[game_id]
+        power_before, _bal = client.fetch_power()
+        kind, detail = client.play_game(game_id)
+        if kind == "blocked":
+            self._set_last_game(game_id, "blocked", detail)
+            self.blocked_reason = detail
+            self.blocked_task = "rollercoin-game"
+            return "blocked"
+        if kind == "error":
+            self.total_failed += 1
+            self.consecutive_fails += 1
+            self._set_last_game(game_id, "failed", detail)
+            return "failed"
+        # Sukses submit (baru mungkin setelah live trace membuktikan
+        # endpointnya): verifikasi lewat delta power, baca-ulang
+        # kalau bacaan pertama belum menunjukkan delta.
+        power_after, _rereads = reread_balance_after(
+            lambda: client.fetch_power()[0], power_before, reported,
+            sleep_fn=lambda s: self._sleep_interruptible(s))
+        verification = verify_reward(reported, power_before, power_after,
+                                     "ok")
+        extra = {"reported_power": reported,
+                 "power_before": power_before,
+                 "power_after": power_after,
+                 "verification": verification}
+        if verification == "VERIFIED":
+            self.total_verified_games += 1
+            self.total_verified_power += reported
+            counts = self.task_counts.setdefault(game_id, {})
+            counts["verified"] = counts.get("verified", 0) + 1
+            self.consecutive_fails = 0
+            self._set_last_game(game_id, "verified",
+                                f"{name}: +{reported} power terverifikasi",
+                                extra)
+            return "ok"
+        self.total_failed += 1
+        self.consecutive_fails += 1
+        self._set_last_game(game_id, "unverified",
+                            f"{name}: power tidak naik sebesar {reported} "
+                            f"({verification})", extra)
+        return "unverified"
+
+    def run_loop(self):
+        self.running = True
+        self._get_client()
+        self._set_phase("login")
+        try:
+            while not self.stop_event.is_set():
+                if not self._ensure_login():
+                    if self.stop_event.is_set():
+                        break
+                    if self.phase in ("waiting_code", "waiting_captcha"):
+                        # Tunggu kode/captcha dari user — cek tiap 30 dtk.
+                        self._sleep_interruptible(30)
+                        continue
+                    self._enter_backoff("login RollerCoin gagal")
+                    continue
+                self._set_phase("running")
+                if not self._refresh_if_due():
+                    self._enter_backoff("refresh sesi RollerCoin gagal")
+                    continue
+                played = False
+                blocked = False
+                for gid in sorted(self.enabled_games):
+                    if self.stop_event.is_set():
+                        break
+                    self.current_game = gid
+                    outcome = self._play_one_game(gid)
+                    played = True
+                    if outcome == "blocked":
+                        blocked = True
+                        break
+                    if self.consecutive_fails >= 5:
+                        break
+                    delay = random.uniform(5, 15)
+                    if not self._sleep_interruptible(delay):
+                        break
+                self.current_game = None
+                if self.stop_event.is_set():
+                    break
+                if blocked:
+                    self._enter_backoff("game RollerCoin blocked — "
+                                        "endpoint belum terverifikasi")
+                    continue
+                if self.consecutive_fails >= 5:
+                    self._enter_backoff("5 gagal beruntun di game "
+                                        "RollerCoin")
+                    continue
+                if not played:
+                    self._sleep_interruptible(60)
+                # Loop selesai satu putaran penuh -> ulang dari awal.
+        finally:
+            self.running = False
+            self.current_game = None
+            self._set_phase("stopped")
+
+    # -- snapshot ---------------------------------------------------------
+    def _health_issues(self):
+        issues = []
+        for gid, info in self.last_tasks.items():
+            if info.get("outcome") in ("blocked", "failed"):
+                issues.append({
+                    "task": ("rollercoin-game"
+                             if gid != "login" else "rollercoin-login"),
+                    "outcome": info["outcome"],
+                    "detail": info.get("detail", ""),
+                })
+        if self.phase == "blocked" and self.blocked_reason:
+            task = self.blocked_task or "rollercoin-login"
+            if not any(i["task"] == task for i in issues):
+                issues.append({"task": task, "outcome": "blocked",
+                               "detail": self.blocked_reason})
+        health = "degraded" if issues else "ok"
+        return health, issues
+
+    def snapshot(self):
+        with self.lock:
+            health, issues = self._health_issues()
+            games = {}
+            for gid, name in ROLLERCOIN_GAME_NAMES.items():
+                info = dict(self.last_tasks.get(str(gid)) or {})
+                info.setdefault("outcome", "-")
+                info.setdefault("detail", "Belum jalan")
+                info.setdefault("time", "-")
+                info["name"] = name
+                info["reward_lv1"] = ROLLERCOIN_REWARD_LV1[gid]
+                info["time_s"] = ROLLERCOIN_TIME_S.get(gid)
+                info["enabled"] = gid in self.enabled_games
+                counts = self.task_counts.get(gid, {})
+                info["verified"] = counts.get("verified", 0)
+                games[str(gid)] = info
+            return {
+                "module": "rollercoin",
+                "health": health,
+                "enabled": self.enabled,
+                "running": self.running,
+                "status": self.phase,
+                "configured": self.configured,
+                "email": self.email_masked,
+                "power_ghs": self.power,
+                "balance": self.balance,
+                "current_game": self.current_game,
+                "games": games,
+                "games_enabled": sorted(self.enabled_games),
+                "total_verified_games": self.total_verified_games,
+                "total_verified_power": round(self.total_verified_power, 4),
+                "total_failed": self.total_failed,
+                "consecutive_fails": self.consecutive_fails,
+                "backoff_cycle": self.backoff_cycle,
+                "backoff_until": self.backoff_until,
+                "last_game": self.last_game,
+                "recent_log": list(self.log_lines)[-15:],
+                "issues": issues,
+                "unsupported": dict(ROLLERCOIN_UNSUPPORTED),
+                "unverified": [dict(u) for u in ROLLERCOIN_UNVERIFIED],
+                "reward_unit_note": ROLLERCOIN_REWARD_UNIT_NOTE,
+                "blocked_reason": self.blocked_reason,
+                "blocked_task": self.blocked_task,
+                "needs_captcha": self.needs_captcha,
+                "waiting_code": self.phase == "waiting_code",
+            }
+
 # --------------------------------------------------------------------------
 # Flask app — GET / (health JSON) dan GET /status (dashboard HTML)
 # --------------------------------------------------------------------------
@@ -9223,6 +10169,7 @@ aviso_engine = AvisoEngine()
 kronaz_engine = KronazEngine()
 seofast_engine = SeoFastEngine()
 wmrfast_engine = WmrfastEngine()
+rollercoin_engine = RollerCoinEngine()
 _engine_started = False
 _engine_start_lock = threading.Lock()
 
@@ -9233,7 +10180,8 @@ def ensure_engine_started():
     Engine Aviso hanya auto-start kalau AVISO_ENABLED=1 (default 0);
     engine Kronaz hanya auto-start kalau KRONAZ_ENABLED=1 (default 0);
     engine SeoFast hanya auto-start kalau SEOFAST_ENABLED=1 (default 0);
-    engine WMRFast hanya auto-start kalau WMRFAST_ENABLED=1 (default 0)."""
+    engine WMRFast hanya auto-start kalau WMRFAST_ENABLED=1 (default 0);
+    engine RollerCoin hanya auto-start kalau ROLLERCOIN_ENABLED=1 (default 0)."""
     global _engine_started
     if os.environ.get("SATOSHION_ENGINE_AUTOSTART", "1") != "1":
         return
@@ -9245,6 +10193,7 @@ def ensure_engine_started():
             kronaz_engine.start()
             seofast_engine.start()
             wmrfast_engine.start()
+            rollercoin_engine.start()
 
 
 @app.before_request
@@ -9276,21 +10225,24 @@ def health():
     kronaz_snap = kronaz_engine.snapshot()
     seofast_snap = seofast_engine.snapshot()
     wmrfast_snap = wmrfast_engine.snapshot()
-    # Health top-level mempertimbangkan KELIMA engine (v4.0, v4.2, v4.3,
-    # v4.4.0): degraded kalau ada blocked/failed di Satoshion, Aviso,
-    # Kronaz, SeoFast, ATAU WMRFast.
+    rollercoin_snap = rollercoin_engine.snapshot()
+    # Health top-level mempertimbangkan KEENAM engine (v4.0, v4.2,
+    # v4.3, v4.4.0, v4.5.0): degraded kalau ada blocked/failed di
+    # Satoshion, Aviso, Kronaz, SeoFast, WMRFast, ATAU RollerCoin.
     combined_issues = (snap["issues"] + aviso_snap["issues"]
                        + kronaz_snap["issues"] + seofast_snap["issues"]
-                       + wmrfast_snap["issues"])
+                       + wmrfast_snap["issues"]
+                       + rollercoin_snap["issues"])
     snap["health"] = "degraded" if combined_issues else "ok"
     snap["issues"] = combined_issues
     snap["aviso"] = aviso_snap
     snap["kronaz"] = kronaz_snap
     snap["seofast"] = seofast_snap
     snap["wmrfast"] = wmrfast_snap
+    snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.4.4",
+        "version": "4.5.0",
         **snap,
     })
 
@@ -9516,6 +10468,161 @@ def wmrfast_control():
     return redirect(f"/status{qs}", code=302)
 
 
+
+@app.route("/rollercoin/control", methods=["POST"])
+def rollercoin_control():
+    """Start/stop engine RollerCoin + alur kode login (v4.5.0).
+    Body JSON {"action": "start"|"stop"|"request_code"|"code",
+    "code": "..."} atau {"action": "set_games", "games": [1, 2, ...]}
+    atau {"action": "toggle", "game": 3}; form POST action=start|stop|
+    request_code|code|set_games|toggle (tombol + formulir di /status).
+    Dilindungi STATUS_TOKEN kalau di-set (header X-Status-Token atau
+    ?token=<redacted> JSON -> JSON; form -> redirect kembali ke /status.
+    Kode login TIDAK PERNAH ditulis ke log."""
+    if not _status_authorized():
+        if request.is_json:
+            return jsonify({"error": "unauthorized"}), 401
+        return ("<h1>401 Unauthorized</h1>"
+                "<p>Endpoint ini dilindungi STATUS_TOKEN.</p>",
+                401, {"Content-Type": "text/html; charset=utf-8"})
+    action = None
+    code = None
+    games = None
+    game = None
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        action = data.get("action")
+        code = data.get("code")
+        games = data.get("games")
+        game = data.get("game")
+    if not action:
+        action = request.form.get("action")
+    if not code:
+        code = request.form.get("code")
+    if games is None and request.form.get("games"):
+        games = [g.strip() for g in
+                 request.form.get("games", "").split(",") if g.strip()]
+    if game is None:
+        game = request.form.get("game")
+    if action == "start":
+        ok, msg = rollercoin_engine.request_start()
+        status = 200 if ok else 400
+    elif action == "stop":
+        ok, msg = rollercoin_engine.request_stop()
+        status = 200
+    elif action == "request_code":
+        ok, msg = rollercoin_engine.request_send_code()
+        status = 200 if ok else 400
+    elif action == "code":
+        ok, msg = rollercoin_engine.request_code(code)
+        status = 200 if ok else 400
+    elif action == "set_games":
+        ok, msg = rollercoin_engine.set_games(games or [])
+        status = 200 if ok else 400
+    elif action == "toggle":
+        ok, msg = rollercoin_engine.toggle_game(game)
+        status = 200 if ok else 400
+    else:
+        if request.is_json:
+            return jsonify({"error": "action harus 'start', 'stop', "
+                                    "'request_code', 'code', 'set_games', "
+                                    "atau 'toggle'"}), 400
+        return ("<h1>400 Bad Request</h1>"
+                "<p>action harus 'start', 'stop', 'request_code', 'code', "
+                "'set_games', atau 'toggle'.</p>",
+                400, {"Content-Type": "text/html; charset=utf-8"})
+    if request.is_json:
+        return jsonify({"rollercoin": rollercoin_engine.snapshot(),
+                        "message": msg}), status
+    qs = ""
+    tok = request.args.get("token")
+    if tok:
+        qs = f"?token=<redacted>"
+    return redirect(f"/status{qs}", code=302)
+
+
+def _rollercoin_rewrite_html(html):
+    """Tulis ulang URL rollercoin.com di halaman proxy menjadi
+    /rollercoin/web/... supaya Tab Web di APK tetap lewat server
+    (IP HP tidak bocor). Host utama -> /rollercoin/web/<path>;
+    subdomain (productionassets/static/avatars/...) ->
+    /rollercoin/web/__host__/<host>/<path>. Hanya rewrite
+    href/src/action. Guard `rollercoin/web` mencegah double-prefix
+    (bug live test 9 Des 2026: canonical jadi
+    /rollercoin/web/rollercoin/web)."""
+    base = "/rollercoin/web"
+    # (1) Host utama rollercoin.com -> base (path setelah host tetap).
+    html = html.replace("https://rollercoin.com", base)
+    html = html.replace("http://rollercoin.com", base)
+    html = html.replace("//rollercoin.com", base)
+    # (2) Subdomain *.rollercoin.com -> __host__ (aset JS/CSS/gambar
+    # CDN juga harus lewat server, kalau tidak IP HP bocor ke CDN).
+    html = re.sub(
+        r'https?://([a-z0-9-]+\.)+rollercoin\.com',
+        lambda m: base + "/__host__/" + m.group(0).split("://", 1)[1],
+        html)
+    html = re.sub(
+        r'//([a-z0-9-]+\.)+rollercoin\.com',
+        lambda m: base + "/__host__/" + m.group(0)[2:],
+        html)
+    # (3) Root-relative href/src/action -> base (kecuali yang sudah
+    # diawali /rollercoin/web).
+    html = re.sub(r'((?:href|src|action)\s*=\s*")/(?!/|rollercoin/web)',
+                  r"\1" + base + "/", html)
+    html = re.sub(r"((?:href|src|action)\s*=\s*')/(?!/|rollercoin/web)",
+                  r"\1" + base + "/", html)
+    # (4) JSON-LD RollerCoin sendiri kadang berisi URL cacat
+    # "https://rollercoin.comhttps://productionassets..." (ditemukan
+    # live 9 Des 2026, 7x di homepage) — gabungkan prefix ganda.
+    html = re.sub(r"(/rollercoin/web){2,}", base, html)
+    return html
+
+
+@app.route("/rollercoin/web", methods=["GET", "POST"])
+@app.route("/rollercoin/web/<path:subpath>", methods=["GET", "POST"])
+def rollercoin_web(subpath=""):
+    """Proxy Tab Web RollerCoin lewat server (v4.5.0): APK menampilkan
+    halaman ini DI DALAM APK — bukan browser HP, bukan WebView
+    langsung ke rollercoin.com. RollerCoin hanya melihat IP server.
+    Sesi login server dipakai (cookie dari engine). Dilindungi
+    STATUS_TOKEN kalau di-set.
+    BATAS JUJUR: halaman awal + navigasi dasar; interaksi penuh SPA
+    (mis. drag-and-drop tata letak miner) belum terverifikasi."""
+    if not _status_authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    # Subdomain via __host__: /rollercoin/web/__host__/<host>/<path>.
+    # HANYA host *.rollercoin.com — bukan open proxy.
+    target_host = ROLLERCOIN_HOST
+    path = "/" + subpath if subpath else "/"
+    if subpath.startswith("__host__/"):
+        rest = subpath[len("__host__/"):]
+        host, _, tail = rest.partition("/")
+        if not (host == "rollercoin.com"
+                or host.endswith(".rollercoin.com")):
+            return jsonify({"error": "host tidak diizinkan"}), 400
+        target_host = "https://" + host
+        path = "/" + tail
+    if request.query_string:
+        path += "?" + request.query_string.decode("utf-8", "replace")
+    client = rollercoin_engine._get_client()
+    url = target_host + path
+    try:
+        if request.method == "POST":
+            resp = client.session.post(
+                url, data=request.form.to_dict(), timeout=30)
+        else:
+            resp = client.session.get(url, timeout=30)
+    except Exception as exc:
+        return jsonify({"error": f"proxy ke RollerCoin gagal: {exc}"}), 502
+    ctype = resp.headers.get("Content-Type", "") if hasattr(
+        resp, "headers") else ""
+    if "text/html" in ctype:
+        return (_rollercoin_rewrite_html(resp.text), resp.status_code,
+                {"Content-Type": "text/html; charset=utf-8"})
+    return (resp.content, resp.status_code,
+            {"Content-Type": ctype or "application/octet-stream"})
+
+
 STATUS_HTML = """<!DOCTYPE html>
 <html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9569,6 +10676,7 @@ a{{color:#40c4ff}}
 <div class="card"><h2>ENGINE KRONAZ (CRANE + BONUS HARIAN, RUB)</h2>{kronaz_card}</div>
 <div class="card"><h2>ENGINE SEOFAST (SURFING + SURAT + TRANSITIONS + YOUTUBE, RUB)</h2>{seofast_card}</div>
 <div class="card"><h2>ENGINE WMRFAST (YOUTUBE + TRANSITIONS, RUB)</h2>{wmrfast_card}</div>
+<div class="card"><h2>ENGINE ROLLERCOIN (15 MINI-GAME, POWER)</h2>{rollercoin_card}</div>
 <div class="card"><h2>LOG TERAKHIR</h2><pre>{log_html}</pre></div>
 <p class="note">Tidak ada auto-withdraw di server ini. Withdraw tetap manual lewat situs Satoshion / APK. Riwayat klaim disimpan di file history.json (best-effort — hilang kalau service restart). Free tier tidur kalau idle (Render 15 menit tanpa traffic masuk; Railway 5–10 menit tanpa traffic keluar): pasang keep-alive (UptimeRobot / cron-job.org) yang ping endpoint / tiap 5 menit.</p>
 </div></body></html>"""
@@ -9932,6 +11040,84 @@ def _wmrfast_card_html(wmrfast_snap, token_qs):
     )
 
 
+
+def _rollercoin_card_html(snap, token_qs):
+    """Kartu engine RollerCoin di /status: status, power, game terakhir,
+    15 game + status toggle, unsupported + unverified + log + tombol
+    Start/Stop, Kirim Kode, dan formulir kode login (form POST ke
+    /rollercoin/control; token query dipertahankan kalau halaman
+    dibuka dengan ?token=<redacted>"""
+    phase = snap["status"]
+    phase_class = phase if phase in (
+        "running", "waiting", "backoff", "idle", "login", "stopped",
+        "blocked", "waiting_code", "waiting_captcha") else "stopped"
+    power = snap.get("power_ghs")
+    power_txt = f"{power:.4f} Gh/s" if power is not None else "-"
+    bal = snap.get("balance")
+    bal_txt = f"{bal}" if bal is not None else "-"
+    rows = ""
+    for gid in sorted(snap["games"], key=lambda x: int(x)):
+        info = snap["games"][gid]
+        onoff = "ON" if info.get("enabled") else "OFF"
+        rows += (f"<tr><th>{_esc(info['name'])} ({onoff})</th>"
+                 f"<td>{_esc(info['outcome'].upper())}</td>"
+                 f"<td>{_esc(info['detail'])}</td>"
+                 f"<td>{_esc(info['time'])}</td></tr>")
+    for tid, label in (("withdraw", "Withdraw"),
+                       ("buy_miner", "Beli Miner")):
+        reason = (snap.get("unsupported") or {}).get(tid, "")
+        rows += (f"<tr><th>{label}</th><td>TIDAK DIDUKUNG</td>"
+                 f"<td>{_esc(reason)}</td><td>-</td></tr>")
+    tasks_html = ("<table><tr><th>Game / Fitur</th><th>Status</th>"
+                  "<th>Detail</th><th>Waktu</th></tr>"
+                  f"{rows}</table>")
+    if snap.get("blocked_reason"):
+        tasks_html += (f"<p class=\"note\" style=\"color:#ff5252;margin-top:8px\">"
+                       f"{_esc(snap['blocked_reason'])}</p>")
+    if snap.get("unverified"):
+        items = "; ".join(
+            f"{_esc(u['key'])}: {_esc(u['reason'])}"
+            for u in snap["unverified"])
+        tasks_html += (f"<p class=\"note\" style=\"margin-top:8px\">"
+                       f"Belum terverifikasi: {items}</p>")
+    if not snap.get("configured"):
+        tasks_html += ("<p class=\"note\" style=\"margin-top:8px\">"
+                       "Isi ROLLERCOIN_EMAIL di Environment Variables "
+                       "Railway, lalu tekan Start.</p>")
+    last = snap.get("last_game")
+    last_html = ("<p class=\"note\">Belum ada game yang dimainkan.</p>"
+                 if not last else
+                 (f"<p class=\"note\">Terakhir: "
+                  f"{_esc(last.get('game', '-'))} &middot; "
+                  f"{_esc(last.get('outcome', '-').upper())} &middot; "
+                  f"{_esc(last.get('detail', '-'))}</p>"))
+    log_html = _esc("\n".join(snap.get("recent_log") or []) or "(log kosong)")
+    return f"""<p><span class="pill {phase_class}">{_esc(phase.upper())}</span>
+<span class="note">Power: <b>{_esc(power_txt)}</b> &middot; Saldo: <b>{_esc(bal_txt)}</b>
+&middot; Game aktif: <b>{len(snap.get('games_enabled') or [])}/15</b>
+&middot; Terverifikasi: <b>{snap.get('total_verified_games', 0)}</b>
+&middot; Email: {_esc(snap.get('email', '-'))}</span></p>
+{tasks_html}
+{last_html}
+<form method="post" action="/rollercoin/control{token_qs}" style="margin-top:10px">
+<input type="hidden" name="action" value="start">
+<button class="start" type="submit">START ROLLERCOIN</button></form>
+<form method="post" action="/rollercoin/control{token_qs}">
+<input type="hidden" name="action" value="stop">
+<button class="stop" type="submit">STOP ROLLERCOIN</button></form>
+<form method="post" action="/rollercoin/control{token_qs}">
+<input type="hidden" name="action" value="request_code">
+<button type="submit">KIRIM KODE LOGIN KE EMAIL</button></form>
+<form method="post" action="/rollercoin/control{token_qs}">
+<input type="hidden" name="action" value="code">
+<input type="text" name="code" placeholder="Kode dari email" autocomplete="off"
+style="padding:10px;border-radius:10px;border:1px solid #2a3f66;background:#050914;color:#eaf1ff">
+<button type="submit">MASUKKAN KODE</button></form>
+<p class="note" style="margin-top:8px">Tab Web: <a href="/rollercoin/web">/rollercoin/web</a>
+(lewat server — bukan browser HP).</p>
+<pre>{log_html}</pre>"""
+
+
 @app.route("/status", methods=["GET"])
 def status_page():
     if not _status_authorized():
@@ -9943,6 +11129,7 @@ def status_page():
     kronaz_snap = kronaz_engine.snapshot()
     seofast_snap = seofast_engine.snapshot()
     wmrfast_snap = wmrfast_engine.snapshot()
+    rollercoin_snap = rollercoin_engine.snapshot()
     # Token query yang dipakai untuk membuka halaman ini (kalau valid)
     # dipertahankan di action form Start/Stop supaya tombol tetap
     # berfungsi saat STATUS_TOKEN di-set.
@@ -9977,7 +11164,8 @@ def status_page():
     issues = ((snap.get("issues") or []) + (aviso_snap.get("issues") or [])
               + (kronaz_snap.get("issues") or [])
               + (seofast_snap.get("issues") or [])
-              + (wmrfast_snap.get("issues") or []))
+              + (wmrfast_snap.get("issues") or [])
+              + (rollercoin_snap.get("issues") or []))
     if issues:
         labels = {"wheel": "Wheel", "hack": "Hack", "faucet": "Faucet",
                   "checkin": "Check-in", "mining": "Mining",
@@ -9997,7 +11185,9 @@ def status_page():
                   "seofast-youtube": "SeoFast YouTube",
                   "wmrfast-login": "WMRFast Login",
                   "wmrfast-youtube": "WMRFast YouTube",
-                  "wmrfast-website": "WMRFast Transitions"}
+                  "wmrfast-website": "WMRFast Transitions",
+                  "rollercoin-login": "RollerCoin Login",
+                  "rollercoin-game": "RollerCoin Game"}
         items = "; ".join(
             f"{labels.get(i['task'], i['task'])} "
             f"{_esc(i['outcome'].upper())} — {_esc(i['detail'])}"
@@ -10050,6 +11240,7 @@ def status_page():
         kronaz_card=_kronaz_card_html(kronaz_snap, token_qs),
         seofast_card=_seofast_card_html(seofast_snap, token_qs),
         wmrfast_card=_wmrfast_card_html(wmrfast_snap, token_qs),
+        rollercoin_card=_rollercoin_card_html(rollercoin_snap, token_qs),
         log_html=_esc("\n".join(snap["recent_log"]) or "(log kosong)"),
     )
     return html, 200, {"Content-Type": "text/html; charset=utf-8"}

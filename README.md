@@ -582,6 +582,77 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.0, 9 Des 2026
+
+Engine keenam di service yang sama (thread latar independen).
+Login **TANPA password**: email + kode sementara dari email.
+Akun bot sudah terdaftar 9 Des 2026 (akhuncrypt005@gmail.com,
+profil "HENSON WALTER", power 0 Gh/s, saldo 0).
+
+**Endpoint — DITEMUKAN dari JS bundle live rollercoin.com
+(9 Des 2026, main-app `a8e03e97...`), BUKAN dari dokumentasi
+resmi (tidak ada API publik):**
+- `GET /api/auth/captcha-status?fingerprint=..&action=auth` →
+  `{success, data: {is_captcha_required, challenge, ...}}`
+- `POST /api/auth/email-auth`
+  `{mail, registrationLanguage, challenge, action: "auth"}` →
+  `{success, data: {email, user_id, confirm_code_id}}`
+- `POST /api/auth/validate-auth-code`
+  `{user_id, code_id, code, platform}` → login
+- `POST /api/auth/resend-auth-code` `{prev_code_id}` → code_id baru
+- `GET /api/profile/user-power-data` →
+  `data {games, miners, total, bonus, power, current_power, ...}`
+- `GET /api/profile/user-profile-data`
+
+**Yang sudah TERVERIFIKASI live (9 Des 2026, dari VM ini):**
+- `captcha-status` terhadap situs asli: `('ok', True, <challenge>)`
+  — endpoint asli, captcha memang diwajibkan untuk fingerprint baru.
+- `request_code` berhenti di `needs_captcha` tanpa mengirim email
+  dan tanpa `user_id`/`code_id` — gerbang login bekerja.
+- `fetch_power` tanpa login: `(None, None)`, `logged_in: False`.
+- Server lokal (gunicorn, `ROLLERCOIN_EMAIL` terisi): `GET /`
+  menampilkan `rollercoin` (`module: rollercoin`, 15 game, versi
+  `4.5.0`); `POST /rollercoin/control action=request_code` →
+  `waiting_captcha`; Start → loop masuk `waiting_captcha`;
+  Stop → berhenti.
+- Proxy Tab Web: `GET /rollercoin/web` HTTP 200 (homepage live);
+  rewrite URL terverifikasi — 0 URL `rollercoin.com` langsung yang
+  tersisa (termasuk CDN `productionassets`/`static`/`avatars` lewat
+  `/rollercoin/web/__host__/…`, dan JSON-LD cacat RollerCoin
+  `https://rollercoin.comhttps://productionassets…` yang ditemukan
+  live). CSS lewat proxy HTTP 200. Host selain `*.rollercoin.com`
+  ditolak (bukan open proxy).
+
+**BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
+- Endpoint login/power di atas **belum dites dengan akun nyata**
+  (baru captcha-status + gerbang login). Asumsi: `registrationLanguage`
+  = `en`, `platform` = `web`, fingerprint = UUID stabil buatan server
+  (asli: FingerprintJS). Langkah verifikasi berikutnya: tekan
+  "Kirim Kode" saat captcha TIDAK diwajibkan (atau setelah captcha
+  diselesaikan lewat Tab Web) → kode masuk email → verifikasi kode
+  → `user-power-data` terbaca.
+- Captcha klik-gambar hamster **tidak bisa di-solve server**.
+  Kalau `captcha-status` bilang captcha diwajibkan, engine berhenti
+  di `MENUNGGU CAPTCHA` — selesaikan captcha lewat Tab Web (proxy
+  server), lalu tekan "Kirim Kode" lagi.
+- **Submit skor game BELUM BISA.** Mekanisme diketahui dari JS
+  bundle: `POST /api/game/encode-data/<uid>` + WebSocket
+  `{cmd: "game_end_request"}` — tapi fungsi encode hasil game belum
+  di-reverse dan uid sesi game belum diketahui cara memperolehnya.
+  `play_game()` selalu BLOCKED "butuh live trace". Coin Click
+  (game 1) adalah proof pertama; 14 game lain UNVERIFIED.
+- Reward Lv1 dari `REWARD_TABLE` script bot ter-decode (kedua file
+  sepakat; Coin Click Lv1 = 1200 … Mission Hampossible Lv1 = 7000).
+  VERIFIED hanya dari delta power; satuan reward diasumsikan sama
+  seperti `total` di `user-power-data` — **BELUM terverifikasi**.
+- **Tidak ada auto-beli miner, tidak ada auto-withdraw, tidak ada
+  referral.** Sesi di memori + file `rollercoin_session.json`
+  (best-effort, mode 0600, token tidak pernah di-log).
+- Default STOPPED (`ROLLERCOIN_ENABLED=0`); kontrol
+  `POST /rollercoin/control` (`start`/`stop`/`request_code`/`code`/
+  `set_games`/`toggle`) + tombol di `/status`; Tab Web di
+  `GET /rollercoin/web` (tampil di dalam APK, bukan browser HP).
+
 ## STATUS_TOKEN — lindungi endpoint status (untuk widget APK)
 
 `GET /` dan `GET /status` dipakai widget APK untuk menampilkan data
@@ -914,7 +985,7 @@ lanjut klaim dengan jeda kecil.
 | `SOLVE_TIMEOUT` | Tidak | `180` | Timeout satu solve (detik). |
 | `EXTRA_TASKS` | Tidak | `1` | `1` = Wheel/Hack/Faucet/Check-in/Mining nyala, `0` = mati. |
 | `MINING_COLLECT_INTERVAL_HOURS` | Tidak | `6` | Interval minimum antar Collect Mining (jam, minimal 1). |
-| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. Juga melindungi `POST /aviso/control`, `/kronaz/control`, `/seofast/control`, dan `/wmrfast/control`. |
+| `STATUS_TOKEN` | Tidak | (kosong) | Token pelindung `GET /` dan `/status` (header `X-Status-Token` atau `?token=`); kosong = publik. Juga melindungi `POST /aviso/control`, `/kronaz/control`, `/seofast/control`, `/wmrfast/control`, dan `/rollercoin/control`. |
 | `AVISO_USERNAME` | Tidak* | (kosong) | Username login aviso.bz. *Wajib kalau mau pakai engine Aviso. |
 | `AVISO_PASSWORD` | Tidak* | (kosong) | Password login aviso.bz. *Wajib kalau mau pakai engine Aviso. Tidak pernah ditulis ke log. |
 | `WARYONO_API_KEY` | Tidak | (kosong) | API key Waryono untuk captcha Aviso + Kronaz (hCaptcha/Turnstile). Kosong = task yang kena captcha di-skip / engine pause menunggu. BUKAN `SOLVER_API_KEY` (itu tetap untuk Satoshion/Skipcha). |
@@ -928,6 +999,8 @@ lanjut klaim dengan jeda kecil.
 | `WMRFAST_USERNAME` | Tidak* | (kosong) | Username login wmrfast.com. *Wajib kalau mau pakai engine WMRFast. Username disamarkan di log/JSON. |
 | `WMRFAST_PASSWORD` | Tidak* | (kosong) | Password login wmrfast.com. *Wajib kalau mau pakai engine WMRFast. Tidak pernah ditulis ke log. |
 | `WMRFAST_ENABLED` | Tidak | `0` | `0` = engine WMRFast STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
+| `ROLLERCOIN_EMAIL` | Tidak* | (kosong) | Email login rollercoin.com (TANPA password — login pakai kode dari email). *Wajib kalau mau pakai engine RollerCoin. Email disamarkan di log/JSON. |
+| `ROLLERCOIN_ENABLED` | Tidak | `0` | `0` = engine RollerCoin STOPPED setelah deploy (mode aman, start manual); `1` = auto-start. |
 | `PORT` | Tidak | `10000` | Diisi otomatis oleh Render / Railway. |
 
 > Belum punya `WARYONO_API_KEY`? Ketik `/dailycheckin` di bot [@ski_control_api_Bot](https://t.me/ski_control_api_Bot?start=_tgr_jb1rkpIzZmY1) untuk token gratis.

@@ -1590,3 +1590,68 @@ sungguhan): `GET /` -> `version 3.0.0`, `health "ok"`, `issues []`;
   spesifik (section hilang / timer hilang / timer JS).
 - Klaim Unlimited tidak disentuh — pastikan tetap jalan seperti
   sebelumnya (20 klaim / 1.4 sats sebelum perbaikan).
+
+---
+
+## v4.5.0 — Engine RollerCoin (9 Des 2026)
+
+Modul keenam: `RollerCoinClient` + `RollerCoinEngine` di `server.py`,
+`GET /` tambah key `rollercoin` (`module: rollercoin`), `POST
+/rollercoin/control` (`start`/`stop`/`request_code`/`code`/
+`set_games`/`toggle`), `GET|POST /rollercoin/web` (+ `__host__`),
+kartu ENGINE ROLLERCOIN di `/status`. Env var baru:
+`ROLLERCOIN_EMAIL` (wajib untuk engine ini), `ROLLERCOIN_ENABLED`
+(default `0` = STOPPED). Versi `4.4.4` -> `4.5.0`.
+
+### Test: 415/415 PASS (`python3 -m unittest test_server`, venv)
+
+- 24 test RollerCoin baru (tabel game/reward vs kedua file decode,
+  parser power/saldo, client API mock, kontrol engine, health JSON,
+  kartu /status, proxy rewrite) + 391 test lama (5 assertion versi
+  `4.4.4` di-update ke `4.5.0`).
+- Bug yang ketemu saat test: `captcha_status()` mengembalikan tuple
+  2-elemen saat error vs 3-elemen saat sukses -> diperbaiki jadi
+  3-tuple konsisten; parser power tidak menerima satuan `EH` tanpa
+  `/s` -> diperbaiki.
+
+### Verifikasi live (bukan mock)
+
+- JS bundle live rollercoin.com dianalisis: endpoint API ditemukan
+  (`captcha-status`, `email-auth`, `validate-auth-code`,
+  `resend-auth-code`, `user-power-data`, `user-profile-data`,
+  `encode-data` + WebSocket `game_end_request`).
+- `captcha_status()` ke situs asli: `('ok', True, <challenge>)` —
+  endpoint asli, captcha memang diwajibkan.
+- `request_code()` live: berhenti di `needs_captcha`, tidak ada email
+  terkirim, tidak ada `user_id`/`code_id`.
+- Server lokal (gunicorn, `ROLLERCOIN_EMAIL` terisi): `GET /` versi
+  `4.5.0` + `rollercoin` (15 game); `request_code` -> `waiting_captcha`;
+  Start -> loop `waiting_captcha`; Stop -> berhenti; `/rollercoin/web`
+  HTTP 200 + rewrite bersih (0 URL `rollercoin.com` langsung, CSS via
+  proxy HTTP 200; JSON-LD cacat RollerCoin diperbaiki prefix gandanya).
+
+### BELUM terverifikasi — butuh langkah berikut setelah deploy
+
+1. Deploy kode ini ke Railway (lihat bawah) — server live saat ini
+   masih v4.4.4 tanpa `rollercoin` di `GET /`.
+2. Login sungguhan: captcha diselesaikan lewat Tab Web, lalu
+   "Kirim Kode" -> kode dari email -> `validate-auth-code` ->
+   `user-power-data` terbaca (power akun bot saat ini 0 Gh/s).
+3. Live trace Coin Click: main 1x di browser sambil merekam
+   request + WebSocket untuk me-reverse fungsi encode
+   (`/api/game/encode-data/<uid>`) — baru setelah itu `play_game()`
+   bisa benar-benar submit skor.
+
+### Deploy — BELUM DILAKUKAN dari VM ini
+
+- `gh` tidak login dan tidak ada Railway CLI/token di VM ini, jadi
+  deploy TIDAK BISA dilakukan dari sini. Kode siap di workspace
+  (`server.py`, `test_server.py`, `README.md`, `TEST-REPORT.md`).
+- Cara deploy: push file-file di atas ke repo GitHub
+  `Bangpeegee/Apk-Scrypt-render-server` branch `main` (Railway
+  auto-deploy dari repo itu, seperti versi sebelumnya). Setelah
+  deploy, cek `GET https://web-production-0d1f2cb9.up.railway.app/`
+  — harus ada key `rollercoin` dan `"version": "4.5.0"`.
+- Env var yang sudah disetel user di Railway: `ROLLERCOIN_EMAIL`
+  (dan variabel lain); `ROLLERCOIN_ENABLED` biarkan `0` (start
+  manual dari APK / `/status`).

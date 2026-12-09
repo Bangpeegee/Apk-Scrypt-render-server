@@ -26,6 +26,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server  # noqa: E402
 from server import (  # noqa: E402
     Engine,
+    RollerCoinClient,
+    RollerCoinEngine,
     SatoshionClient,
     SeoFastClient,
     SkipchaSolver,
@@ -47,6 +49,8 @@ from server import (  # noqa: E402
     mask_email,
     parse_decimal_lenient,
     parse_rub,
+    rollercoin_parse_balance,
+    rollercoin_parse_power,
     reread_balance_after,
     resolve_url,
     strip_tags,
@@ -913,7 +917,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.4.4")
+        self.assertEqual(data["version"], "4.5.0")
 
 
 class TestHealth(unittest.TestCase):
@@ -2638,7 +2642,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.4")
+        self.assertEqual(data["version"], "4.5.0")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4363,7 +4367,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.4")
+        self.assertEqual(data["version"], "4.5.0")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5839,7 +5843,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.4")
+        self.assertEqual(data["version"], "4.5.0")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6900,7 +6904,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.4.4")
+        self.assertEqual(data["version"], "4.5.0")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -6956,6 +6960,380 @@ class TestWmrfastUnsupported(unittest.TestCase):
         html = client.get("/status").data.decode()
         self.assertIn("ENGINE WMRFAST", html)
         self.assertIn("TIDAK DIDUKUNG", html)
+
+
+
+# ---------------------------------------------------------------------------
+# RollerCoin (v4.5.0)
+# ---------------------------------------------------------------------------
+
+ROLLERCOIN_CAPTCHA_REQUIRED = {
+    "success": True,
+    "data": {"is_captcha_required": True, "challenge": "abc",
+             "width": "300px", "height": "300px", "max_dots": 5}}
+ROLLERCOIN_CAPTCHA_FREE = {
+    "success": True,
+    "data": {"is_captcha_required": False}}
+ROLLERCOIN_EMAIL_AUTH_OK = {
+    "success": True,
+    "data": {"email": "akhuncrypt005@gmail.com", "user_id": 123,
+             "confirm_code_id": "cc-1"}}
+ROLLERCOIN_VALIDATE_OK = {"success": True, "data": {}}
+ROLLERCOIN_POWER_OK = {
+    "success": True,
+    "data": {"games": 1200, "miners": 0, "total": 1200, "bonus": 0,
+             "power": 1200, "power_change": 0, "max_power": 1200,
+             "current_power": 1200, "racks": 0}}
+ROLLERCOIN_PROFILE_OK = {"success": True, "data": {"balance": 0.0}}
+
+
+def _rollercoin_api_json(payload, status_code=200):
+    return FakeResponse(json.dumps(payload), status_code=status_code)
+
+
+class TestRollerCoinClient(unittest.TestCase):
+    def _client(self, handler):
+        return server.RollerCoinClient(
+            lambda m: None, session=FakeSession(handler))
+
+    def test_request_code_captcha_required_blocks_without_email_auth(self):
+        session = FakeSession(
+            lambda m, u, **k: _rollercoin_api_json(
+                ROLLERCOIN_CAPTCHA_REQUIRED))
+        client = server.RollerCoinClient(lambda m: None, session=session)
+        kind, msg = client.request_code("akhuncrypt005@gmail.com")
+        self.assertEqual(kind, "needs_captcha")
+        self.assertIn("captcha", msg.lower())
+        self.assertTrue(all(m == "GET" for m, _u in session.calls))
+        self.assertNotIn("email-auth", "".join(u for _m, u in session.calls))
+
+    def test_request_code_captcha_status_429(self):
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": False, "error": "too many"}, status_code=429))
+        kind, msg = client.request_code("akhuncrypt005@gmail.com")
+        self.assertEqual(kind, "error")
+        self.assertIn("429", msg)
+
+    def test_request_code_sent_via_email_auth(self):
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            if "captcha-status" in url:
+                return _rollercoin_api_json(ROLLERCOIN_CAPTCHA_FREE)
+            seen["body"] = kwargs.get("json")
+            return _rollercoin_api_json(ROLLERCOIN_EMAIL_AUTH_OK)
+
+        client = self._client(handler)
+        kind, _msg = client.request_code("akhuncrypt005@gmail.com")
+        self.assertEqual(kind, "code_sent")
+        self.assertEqual(client.user_id, 123)
+        self.assertEqual(client.code_id, "cc-1")
+        self.assertEqual(seen["body"]["mail"], "akhuncrypt005@gmail.com")
+        self.assertEqual(seen["body"]["action"], "auth")
+
+    def test_request_code_email_auth_error(self):
+        def handler(method, url, **kwargs):
+            if "captcha-status" in url:
+                return _rollercoin_api_json(ROLLERCOIN_CAPTCHA_FREE)
+            return _rollercoin_api_json(
+                {"success": False, "error": "invalid_email"})
+
+        client = self._client(handler)
+        kind, msg = client.request_code("bukan-email")
+        self.assertEqual(kind, "error")
+        self.assertIn("invalid_email", msg)
+
+    def test_submit_code_ok(self):
+        def handler(method, url, **kwargs):
+            if "captcha-status" in url:
+                return _rollercoin_api_json(ROLLERCOIN_CAPTCHA_FREE)
+            if "email-auth" in url:
+                return _rollercoin_api_json(ROLLERCOIN_EMAIL_AUTH_OK)
+            return _rollercoin_api_json(ROLLERCOIN_VALIDATE_OK)
+
+        client = self._client(handler)
+        self.assertEqual(client.request_code("akhuncrypt005@gmail.com")[0],
+                         "code_sent")
+        kind, _msg = client.submit_code("123456")
+        self.assertEqual(kind, "ok")
+        self.assertTrue(client.logged_in)
+
+    def test_submit_code_without_request(self):
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(ROLLERCOIN_VALIDATE_OK))
+        kind, msg = client.submit_code("123456")
+        self.assertEqual(kind, "error")
+        self.assertIn("belum ada kode", msg)
+
+    def test_submit_code_rejected(self):
+        def handler(method, url, **kwargs):
+            if "captcha-status" in url:
+                return _rollercoin_api_json(ROLLERCOIN_CAPTCHA_FREE)
+            if "email-auth" in url:
+                return _rollercoin_api_json(ROLLERCOIN_EMAIL_AUTH_OK)
+            return _rollercoin_api_json(
+                {"success": False, "error": "wrong_code"})
+
+        client = self._client(handler)
+        client.request_code("akhuncrypt005@gmail.com")
+        kind, msg = client.submit_code("000000")
+        self.assertEqual(kind, "error")
+        self.assertIn("wrong_code", msg)
+        self.assertFalse(client.logged_in)
+
+    def test_resend_code_updates_code_id(self):
+        def handler(method, url, **kwargs):
+            if "captcha-status" in url:
+                return _rollercoin_api_json(ROLLERCOIN_CAPTCHA_FREE)
+            if "email-auth" in url:
+                return _rollercoin_api_json(ROLLERCOIN_EMAIL_AUTH_OK)
+            return _rollercoin_api_json(
+                {"success": True,
+                 "data": {"confirm_code_id": "cc-2"}})
+
+        client = self._client(handler)
+        client.request_code("akhuncrypt005@gmail.com")
+        kind, _msg = client.resend_code()
+        self.assertEqual(kind, "code_sent")
+        self.assertEqual(client.code_id, "cc-2")
+
+    def test_fetch_power_parses_api(self):
+        def handler(method, url, **kwargs):
+            if "user-power-data" in url:
+                return _rollercoin_api_json(ROLLERCOIN_POWER_OK)
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        power, balance = client.fetch_power()
+        self.assertEqual(power, 1200.0)
+        self.assertEqual(balance, 0.0)
+        self.assertTrue(client.logged_in)
+
+    def test_fetch_power_unauthorized_means_logged_out(self):
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": False, "error": "unauthorized"},
+                status_code=401))
+        power, balance = client.fetch_power()
+        self.assertIsNone(power)
+        self.assertIsNone(balance)
+        self.assertFalse(client.logged_in)
+
+    def test_play_game_blocked_with_precise_reason(self):
+        session = FakeSession(
+            lambda m, u, **k: _rollercoin_api_json(ROLLERCOIN_POWER_OK))
+        client = server.RollerCoinClient(lambda m: None, session=session)
+        client.logged_in = True
+        kind, detail = client.play_game(1)
+        self.assertEqual(kind, "blocked")
+        self.assertIn("encode-data", detail)
+        self.assertIn("live trace", detail)
+        self.assertTrue(all(m == "GET" for m, _u in session.calls))
+
+    def test_verify_power_delta(self):
+        # Aturan yang sama seperti reward lain: VERIFIED hanya dari delta.
+        self.assertEqual(
+            server.verify_reward(1200, 0.0, 1200.0, "ok"), "VERIFIED")
+        self.assertEqual(
+            server.verify_reward(1200, 0.0, 0.0, "ok"), "UNVERIFIED")
+        self.assertEqual(
+            server.verify_reward(1200, None, 1200.0, "ok"), "UNVERIFIED")
+        self.assertEqual(
+            server.verify_reward(0, 0.0, 0.0, "ok"), "ZERO_REWARD")
+
+
+class TestRollerCoinEngineControl(unittest.TestCase):
+    def setUp(self):
+        self._orig_token = server.Config.status_token
+        self._orig_email = server.Config.rollercoin_email
+        self._orig_enabled = server.Config.rollercoin_enabled
+        self._orig_engine = server.rollercoin_engine
+        server.Config.status_token = ""
+        server.Config.rollercoin_email = "akhuncrypt005@gmail.com"
+        server.Config.rollercoin_enabled = False
+
+    def tearDown(self):
+        try:
+            server.rollercoin_engine.request_stop()
+        except Exception:
+            pass
+        server.rollercoin_engine = self._orig_engine
+        server.Config.rollercoin_enabled = self._orig_enabled
+        server.Config.rollercoin_email = self._orig_email
+        server.Config.status_token = self._orig_token
+
+    def _stub_loop(self, eng):
+        def loop():
+            eng.running = True
+            eng.stop_event.wait()
+            eng.running = False
+        eng.run_loop = loop
+
+    def _wait(self, cond, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_default_stopped(self):
+        eng = server.RollerCoinEngine()
+        self.assertFalse(eng.running)
+        self.assertEqual(eng.phase, "stopped")
+        self.assertEqual(len(eng.enabled_games), 15)
+
+    def test_start_without_email_400(self):
+        server.Config.rollercoin_email = ""
+        server.rollercoin_engine = server.RollerCoinEngine()
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control", json={"action": "start"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("ROLLERCOIN_EMAIL", r.get_json()["message"])
+
+    def test_start_stop_json(self):
+        eng = server.RollerCoinEngine()
+        self._stub_loop(eng)
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control", json={"action": "start"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(self._wait(lambda: eng.running))
+        snap = r.get_json()["rollercoin"]
+        self.assertEqual(snap["module"], "rollercoin")
+        self.assertTrue(snap["enabled"])
+        self.assertEqual(snap["email"], "ak*****@gmail.com")
+        r2 = client.post("/rollercoin/control", json={"action": "stop"})
+        self.assertEqual(r2.status_code, 200)
+        self.assertTrue(self._wait(lambda: not eng.running))
+
+    def test_invalid_action_400(self):
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control", json={"action": "pause"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_code_action_when_not_waiting_400(self):
+        eng = server.RollerCoinEngine()
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control",
+                        json={"action": "code", "code": "123456"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("menunggu", r.get_json()["message"])
+
+    def test_request_code_captcha_sets_waiting_captcha(self):
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    ROLLERCOIN_CAPTCHA_REQUIRED)))
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control",
+                        json={"action": "request_code"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("captcha", r.get_json()["message"].lower())
+        self.assertEqual(eng.phase, "waiting_captcha")
+        self.assertTrue(eng.needs_captcha)
+
+    def test_set_games_and_toggle(self):
+        eng = server.RollerCoinEngine()
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control",
+                        json={"action": "set_games", "games": [1, 2]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(eng.enabled_games, {1, 2})
+        r = client.post("/rollercoin/control",
+                        json={"action": "toggle", "game": 3})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(3, eng.enabled_games)
+        r = client.post("/rollercoin/control",
+                        json={"action": "toggle", "game": 1})
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn(1, eng.enabled_games)
+        r = client.post("/rollercoin/control",
+                        json={"action": "set_games", "games": []})
+        self.assertEqual(r.status_code, 400)
+
+    def test_health_json_has_rollercoin_and_version(self):
+        client = server.app.test_client()
+        data = client.get("/").get_json()
+        self.assertEqual(data["version"], "4.5.0")
+        self.assertIn("rollercoin", data)
+        snap = data["rollercoin"]
+        self.assertEqual(snap["module"], "rollercoin")
+        self.assertEqual(snap["status"], "stopped")
+        self.assertEqual(len(snap["games"]), 15)
+        self.assertIn("withdraw", snap["unsupported"])
+        self.assertIn("buy_miner", snap["unsupported"])
+        self.assertTrue(any(u["key"] == "score-submit-endpoint"
+                            for u in snap["unverified"]))
+        # Engine lain tidak berubah.
+        self.assertIn("wmrfast", data)
+        self.assertIn("aviso", data)
+
+    def test_status_page_shows_rollercoin_card(self):
+        client = server.app.test_client()
+        html = client.get("/status").data.decode()
+        self.assertIn("ENGINE ROLLERCOIN", html)
+        self.assertIn("START ROLLERCOIN", html)
+        self.assertIn("KIRIM KODE LOGIN KE EMAIL", html)
+        self.assertIn("TIDAK DIDUKUNG", html)
+
+    def test_web_proxy_rewrites_urls(self):
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(lambda m, u, **k: FakeResponse(
+                '<a href="https://rollercoin.com/game">Game</a>'
+                '<a href="/miners">Miners</a>'
+                '<img src="/img/logo.png">',
+                headers={"Content-Type": "text/html"})))
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.get("/rollercoin/web")
+        self.assertEqual(r.status_code, 200)
+        body = r.data.decode()
+        self.assertIn("/rollercoin/web/game", body)
+        self.assertIn("/rollercoin/web/miners", body)
+        self.assertNotIn("https://rollercoin.com", body)
+
+    def test_web_proxy_rewrite_no_double_prefix_and_cdn_via_host(self):
+        html = (
+            '<link rel="canonical" href="https://rollercoin.com/">'
+            '<link rel="stylesheet" href="https://productionassets.'
+            'rollercoin.com/next-app/x.css">'
+            '<a href="/game">Game</a>'
+            '<a href="/rollercoin/web/game">Sudah proxy</a>'
+            # JSON-LD RollerCoin sendiri yang cacat (live 9 Des 2026).
+            '"url":"https://rollercoin.comhttps://productionassets.'
+            'rollercoin.com/next-app/y.jpeg"')
+        out = server._rollercoin_rewrite_html(html)
+        self.assertNotIn("https://rollercoin.com", out)
+        self.assertNotIn("https://productionassets.rollercoin.com", out)
+        self.assertNotIn("/rollercoin/web/rollercoin/web", out)
+        self.assertIn('href="/rollercoin/web/"', out)
+        self.assertIn(
+            "/rollercoin/web/__host__/productionassets.rollercoin.com/"
+            "next-app/x.css", out)
+        self.assertIn('href="/rollercoin/web/game"', out)
+
+    def test_web_proxy_rejects_non_rollercoin_host(self):
+        server.rollercoin_engine = server.RollerCoinEngine()
+        client = server.app.test_client()
+        r = client.get("/rollercoin/web/__host__/evil.example.com/x")
+        self.assertEqual(r.status_code, 400)
+
+    def test_snapshot_unsupported_and_health_ok(self):
+        eng = server.RollerCoinEngine()
+        snap = eng.snapshot()
+        self.assertIn("withdraw", snap["unsupported"])
+        self.assertIn("buy_miner", snap["unsupported"])
+        self.assertEqual(snap["health"], "ok")
+        self.assertEqual(snap["issues"], [])
 
 
 if __name__ == "__main__":
