@@ -917,7 +917,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.1")
+        self.assertEqual(data["version"], "4.5.2")
 
 
 class TestHealth(unittest.TestCase):
@@ -2642,7 +2642,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.1")
+        self.assertEqual(data["version"], "4.5.2")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4367,7 +4367,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.1")
+        self.assertEqual(data["version"], "4.5.2")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5843,7 +5843,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.1")
+        self.assertEqual(data["version"], "4.5.2")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6904,7 +6904,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.1")
+        self.assertEqual(data["version"], "4.5.2")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7261,7 +7261,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.1")
+        self.assertEqual(data["version"], "4.5.2")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -7417,6 +7417,77 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         client = server.app.test_client()
         r = client.get("/rollercoin/web/")
         self.assertEqual(r.status_code, 200)
+
+    def test_catchall_root_relative_spa_paths_proxied(self):
+        # "Setelah masuk kode malah gini" 9 Des 2026 18:39 WIB:
+        # /thank-you-verify RollerCoin berisi
+        # `setTimeout(() => { location.href = '/game'; }, 1000)` —
+        # navigasi HARD root-relative. Di WebView (origin Railway)
+        # '/game' jadi https://<railway>/game dan Flask 404 putih
+        # (live: /game, /thank-you-verify, /sign-in, /market semua
+        # 404; hanya /rollercoin/web/* yang 200). Catch-all v4.5.2
+        # mem-proxy path tak dikenal itu ke rollercoin.com.
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen.setdefault("urls", []).append(url)
+            return FakeResponse(
+                "<html><body>game</body></html>",
+                headers={"Content-Type": "text/html"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/game?starters_quests=true")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            seen["urls"][0],
+            "https://rollercoin.com/game?starters_quests=true")
+        r = client.get("/thank-you-verify")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen["urls"][1],
+                         "https://rollercoin.com/thank-you-verify")
+        r = client.get("/market")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen["urls"][2],
+                         "https://rollercoin.com/market")
+
+    def test_catchall_denylist_stays_flask_404(self):
+        # /telegram, /webhook, /start, /stop TETAP 404 Flask —
+        # jangan di-proxy ke RollerCoin (keputusan tanpa Telegram;
+        # test_no_telegram_routes juga mengunci ini).
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen["called"] = True
+            return FakeResponse("<html></html>",
+                                headers={"Content-Type": "text/html"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        for path in ("/telegram", "/webhook", "/start", "/stop"):
+            r = client.get(path)
+            self.assertEqual(r.status_code, 404)
+        self.assertNotIn("called", seen)
+
+    def test_catchall_thankyou_redirect_script_survives(self):
+        # Isi /thank-you-verify yang sebenarnya: redirect lewat
+        # VARIABEL (`let redirectPage = '/game'; ... location.href
+        # = redirectPage;`) — rewrite HTML TIDAK menangkap ini
+        # (rule href= hanya cocok kalau string '/...' langsung
+        # mengikuti `href =`), jadi navigasi berikutnya mendarat
+        # di /game root Railway dan HANYA catch-all yang
+        # menyelamatkannya (test di atas). Sebaliknya, assignment
+        # LANGSUNG `location.href = '/game'` SUDAH ditulis ulang
+        # rule (3) menjadi /rollercoin/web/game — buktikan di sini
+        # supaya perilaku rewrite ini terkunci.
+        def handler(method, url, **kwargs):
+            return FakeResponse(
+                "<script>location.href = '/game';</script>",
+                headers={"Content-Type": "text/html"})
+        self._stub_proxy_engine(handler)
+        client = server.app.test_client()
+        r = client.get("/thank-you-verify")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("location.href = '/rollercoin/web/game';",
+                      r.data.decode())
 
     def test_web_proxy_post_json_body_forwarded(self):
         # POST proxy v4.5.0 memakai request.form.to_dict() —

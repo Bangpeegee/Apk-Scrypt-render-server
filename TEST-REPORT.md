@@ -1779,3 +1779,80 @@ spinner dan tidak merespon, satu screenshot halaman
 - Login sungguhan lewat Tab Web (captcha -> kirim kode -> kode ->
   power terbaca) dan submit skor game (`play_game()` masih
   BLOCKED, encode belum di-reverse) tetap belum terverifikasi.
+
+## v4.5.2 — Catch-all 404 Tab Web: Not Found SETELAH masuk kode (9 Des 2026)
+
+Laporan NealZz 18:39 WIB: "Bisa selesain captcha dan masukin kode
+doang trus ky gtu" + screenshot Tab Web via Railway: halaman putih
+Flask "Not Found — The requested URL was not found on the server"
+(setelah captcha hamster + kode login berhasil di Tab Web).
+
+### Akar masalah (terverifikasi live dengan curl, bukan tebakan)
+
+- `/thank-you-verify` RollerCoin berisi script inline:
+  `window.addEventListener("load", () => setTimeout(() => { let
+  redirectPage = '/game'; ...; location.href = redirectPage; },
+  1000))` — navigasi HARD root-relative 1 detik setelah kode
+  diterima. Di WebView (origin Railway) '/game' jadi
+  `https://<railway>/game`, dan Flask TIDAK PUNYA route `/game`.
+- Live: `/game`, `/thank-you-verify`, `/sign-in`, `/sign-in/step-2`,
+  `/en`, `/en/sign-in`, `/market`, `/shop`, `/wallet`, `/profile`,
+  `/favicon.ico`, `/game?starters_quests=true` SEMUA Flask 404;
+  hanya `/rollercoin/web/*` yang 200. Jadi redirect setelah kode
+  (dan navigasi hard lain di SPA) pasti mendarat di halaman putih.
+- Rewrite HTML yang ada TIDAK menangkap redirect ini: rule (3)
+  hanya menulis ulang string '/...' yang langsung mengikuti
+  `href =` — sedangkan di sini '/game' disimpan dulu di variabel
+  `redirectPage`. (Assignment langsung `location.href = '/game'`
+  justru SUDAH ditulis ulang menjadi `/rollercoin/web/game` —
+  dikunci oleh test baru.)
+
+### Perbaikan (`server.py`, versi `4.5.1` -> `4.5.2`)
+
+- `@app.errorhandler(404)` `_rollercoin_catchall_404`: path apa
+  pun yang tidak punya route Flask di-proxy ke `rollercoin.com`
+  (sama seperti `/rollercoin/web/<path>`, query string
+  dipertahankan). Handler hanya jalan kalau tidak ada route yang
+  cocok, jadi `/`, `/status`, `/rollercoin/control`,
+  `/rollercoin/web*`, `/api/*` dan semua route engine lain tidak
+  tersentuh. Kalau RollerCoin sendiri 404 untuk path itu, status
+  404 dipertahankan — tapi isinya halaman NOTFOUND RollerCoin,
+  bukan halaman putih Flask. Hanya GET/POST yang di-proxy.
+- Denylist `_ROLLERCOIN_CATCHALL_DENY` = `/telegram`, `/webhook`,
+  `/start`, `/stop`: tetap 404 Flask eksplisit (keputusan tanpa
+  Telegram; `test_no_telegram_routes` tetap hijau).
+
+### Test: 428/428 PASS (`python3 -m unittest test_server`, venv)
+
+- 3 test baru: catch-all mem-proxy `/game?starters_quests=true`,
+  `/thank-you-verify`, `/market` ke URL RollerCoin yang benar;
+  denylist 4 path tetap Flask 404 tanpa memanggil proxy;
+  redirect script thank-you-verify + rewrite `location.href`
+  langsung. 6 asersi versi lama di-update ke `4.5.2`.
+- 1 kegagalan saat pengerjaan: ekspektasi test saya sendiri —
+  stub `location.href = '/game'` ternyata ditulis ulang rule (3)
+  menjadi `/rollercoin/web/game`; test diperbaiki menjadi asersi
+  rewrite itu (bukan bug server).
+
+### Verifikasi live lokal (gunicorn, sebelum push)
+
+- `GET /` -> `version: 4.5.2`, key `rollercoin` ada.
+- `GET /game` (sebelumnya Flask 404) -> **200**, isi halaman
+  RollerCoin asli; `GET /thank-you-verify` -> **200** (script
+  redirect `location.href = redirectPage` utuh);
+  `/game?starters_quests=true` -> **200**.
+
+### Deploy — (diisi setelah push)
+
+### BELUM terverifikasi — jujur
+
+- Alur penuh di HP (captcha -> kode di Tab Web -> /thank-you-verify
+  -> /game tampil, bukan putih) hanya bisa dibuktikan dari WebView
+  HP NealZz setelah deploy 4.5.2.
+- Sesi WebView Tab Web (cookie di WebView) TERPISAH dari sesi
+  engine server (`rollercoin_session.json`): login lewat Tab Web
+  tidak membuat engine ikut login — `POST /rollercoin/control
+  action=request_code` dari APK masih bisa minta captcha dulu.
+  Sinkronisasi cookie WebView -> engine belum dibuat.
+- Login sungguhan engine + submit skor game (`play_game()` masih
+  BLOCKED, encode belum di-reverse) tetap belum terverifikasi.

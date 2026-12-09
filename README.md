@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.1, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.2, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -637,6 +637,19 @@ resmi (tidak ada API publik):**
   RollerCoin sendiri) — JS memanggil `/api/*` relatif terhadap
   origin WebView (host Railway), jadi tanpa route origin tombol
   CONTINUE spinner selamanya dan file i18n `/locales/*` 404.
+- **v4.5.2 — catch-all 404 Tab Web** (laporan "Setelah masuk kode
+  malah gini" 9 Des 2026 18:39 WIB): `@app.errorhandler(404)`
+  mem-proxy path apa pun yang tidak punya route Flask ke
+  `rollercoin.com` (seperti `/rollercoin/web/<path>`). Akar masalah:
+  `/thank-you-verify` RollerCoin menjalankan
+  `setTimeout(() => { location.href = '/game'; }, 1000)` —
+  navigasi HARD root-relative yang di WebView (origin Railway)
+  jadi `https://<railway>/game`, dan Flask tidak punya route
+  `/game` (juga `/thank-you-verify`, `/sign-in`, `/market`, ... —
+  semua Flask 404, terverifikasi live). Denylist
+  `/telegram`, `/webhook`, `/start`, `/stop` tetap 404 Flask
+  (tanpa Telegram). Kalau RollerCoin sendiri 404, status 404
+  dipertahankan dengan halaman NOTFOUND RollerCoin, bukan putih.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

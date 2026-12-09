@@ -201,6 +201,21 @@ Python yang jalan di Render free tier:
     dengan curl: /api/auth/captcha-status via proxy root = 404
     Flask, via /rollercoin/web/api/... = 400 (jawaban RollerCoin
     sendiri).
+  - v4.5.2: catch-all 404 Tab Web (laporan "Setelah masuk kode
+    malah gini" 9 Des 2026 18:39 WIB — captcha + kode berhasil di
+    Tab Web, lalu halaman putih Flask 404). Akar masalah:
+    /thank-you-verify RollerCoin berisi script
+    `setTimeout(() => { location.href = '/game'; }, 1000)` —
+    navigasi HARD root-relative; di WebView (origin Railway)
+    '/game' jadi https://<railway>/game, dan Flask TIDAK PUNYA
+    route /game (juga /thank-you-verify, /sign-in, /market, ... —
+    semua 404 Flask, terverifikasi live). Perbaikan: errorhandler
+    404 yang mem-proxy path tak dikenal ke rollercoin.com (sama
+    seperti /rollercoin/web/<path>), kecuali denylist
+    /telegram, /webhook, /start, /stop yang TETAP 404 Flask
+    (keputusan tanpa Telegram + test test_no_telegram_routes).
+    Jadi redirect setelah kode (dan navigasi hard lain di SPA)
+    mendarat di halaman RollerCoin, bukan halaman putih Flask.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -10261,7 +10276,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.1",
+        "version": "4.5.2",
         **snap,
     })
 
@@ -10821,6 +10836,50 @@ def rollercoin_web(subpath=""):
         path += "?" + request.query_string.decode("utf-8", "replace")
     return _rollercoin_proxy_request(target_host + path)
 
+
+# Path yang TIDAK PERNAH di-proxy catch-all di bawah (tetap 404
+# Flask): keputusan tanpa Telegram (test test_no_telegram_routes).
+_ROLLERCOIN_CATCHALL_DENY = ("/telegram", "/webhook", "/start",
+                             "/stop")
+
+
+@app.errorhandler(404)
+def _rollercoin_catchall_404(exc):
+    """Catch-all Tab Web (v4.5.2): path apa pun yang tidak punya
+    route Flask di-proxy ke rollercoin.com — seolah-olah
+    /rollercoin/web/<path>. Tanpa ini, navigasi HARD root-relative
+    di SPA RollerCoin (mis. /thank-you-verify yang 1 detik setelah
+    load menjalankan `location.href = '/game'`) mendarat di
+    https://<railway>/game dan Flask menjawab 404 putih (laporan
+    9 Des 2026 18:39 WIB: captcha + kode berhasil, lalu Not Found).
+    Handler ini HANYA jalan kalau tidak ada route yang cocok, jadi
+    /, /status, /rollercoin/control, /rollercoin/web*, /api/* dan
+    semua route engine lain tidak tersentuh. Kalau RollerCoin
+    sendiri 404 untuk path itu, status 404 dipertahankan — tapi
+    isinya halaman NOTFOUND RollerCoin, bukan halaman putih Flask.
+    Hanya GET/POST yang di-proxy; method lain tetap 404 Flask."""
+    path = request.path
+    if path in _ROLLERCOIN_CATCHALL_DENY:
+        # Tetap 404 Flask biasa (bukan proxy): kembalikan respons
+        # 404 eksplisit, jangan `return exc` (perilaku itu
+        # tergantung versi Flask) dan jangan abort() di dalam
+        # errorhandler.
+        return ("<!doctype html><html><head><title>404 Not Found"
+                "</title></head><body><h1>Not Found</h1><p>The "
+                "requested URL was not found on the server. If you "
+                "entered the URL manually please check your spelling "
+                "and try again.</p></body></html>", 404)
+    if request.method not in ("GET", "POST"):
+        return ("<!doctype html><html><head><title>404 Not Found"
+                "</title></head><body><h1>Not Found</h1><p>The "
+                "requested URL was not found on the server. If you "
+                "entered the URL manually please check your spelling "
+                "and try again.</p></body></html>", 404)
+    target = ROLLERCOIN_HOST + path
+    if request.query_string:
+        target += ("?" + request.query_string.decode("utf-8",
+                                                      "replace"))
+    return _rollercoin_proxy_request(target)
 
 
 STATUS_HTML = """<!DOCTYPE html>
