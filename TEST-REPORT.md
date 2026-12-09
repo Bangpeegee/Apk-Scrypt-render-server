@@ -2083,3 +2083,40 @@ Sesi login TIDAK tersimpan setelah kode diverifikasi.
   engine ikut login. Sinkronisasi cookie WebView -> engine belum
   dibuat.
 - `play_game()` server tetap BLOCKED (encode skor belum di-reverse).
+
+### Deploy v4.5.4 (terverifikasi live)
+- Push: commit `bd1b22023e42444b54a8158d89df183810292bca` ("RollerCoin module v4.5.4", 4 file). Sync record 44 entri. Catatan: edit TEST-REPORT ini (bagian deploy) ditulis SETELAH push dan belum di-push lagi — ikut push berikutnya.
+- Railway auto-deploy: `GET /` -> `"version": "4.5.4"`, key `rollercoin` ada, status `stopped`, uptime 26 detik (deploy segar).
+- Verifikasi live: `/rollercoin/web/` -> 200, `/game` -> 200, `/api/auth/captcha-status` -> 200 JSON asli. `GET /api/profile/user-profile-data` dengan Bearer palsu -> JSON RollerCoin sendiri `{"error":"Not authorized to access this resource","success":false}` (request sampai ke RollerCoin, token palsu ditolak dengan benar — bukan error proxy).
+- Bukti final (login Tab Web bertahan di /game) hanya bisa dari WebView HP NealZz: Hapus Sesi Web -> login (captcha -> kode) -> harus masuk /game sebagai HENSON WALTER, bukan balik ke login.
+
+## v4.5.5 — Sinkronisasi sesi Tab Web -> engine + Tab Web full-screen (9 Des 2026)
+
+### Laporan user
+9 Des 2026 20:13 WIB, 2 screenshot (156787_171_pb4f.jpg, 156788_172_5mra.jpg): "Udah login di web tapi masih begitu gk ke save, tampilan web ny juga gak full". Screenshot 1: Tab Web via Railway menampilkan kamar game RollerCoin yang SUDAH login (saldo 0.000000, "Tap Edit to place your first miner.", Daily 0/7) — login Web berhasil setelah v4.5.4. Screenshot 2: Pengaturan masih "Belum login", toast "Login dulu di Pengaturan (Kirim Kode → Masuk)." menutupi tombol Simpan. WebView hanya setengah layar (kartu "Cara pakai" + "Trade-off" di bawah memakan tempat, game terpotong).
+
+### Akar masalah
+1. Sesi WebView (localStorage token) dan sesi engine server TERPISAH sejak awal dan tidak pernah disinkronkan — user mengira login di Web = login di APK. 2. `_api` server TIDAK mengirim header auth sama sekali (fetch_power engine hanya mengandalkan cookie session) — jadi token Web yang diimpor pun tidak akan bisa diverifikasi tanpa perbaikan ini. 3. Toast LENGTH_LONG "Login dulu..." di gerbang Start melayang di atas halaman Pengaturan dan menutupi tombol Simpan (regresi dari pola yang sama seperti bug 17:29 WIB).
+
+### Perbaikan server (`server.py`, versi `4.5.4` -> `4.5.5`)
+- Action baru `POST /rollercoin/control {"action": "set_session", "access_token", "refresh_token", "csrf_token?"}` -> `RollerCoinEngine.import_web_session()` -> `RollerCoinClient.import_web_session()`: token disimpan, lalu DIVERIFIKASI dengan `GET user-power-data` sebelum mengaku login; token palsu/kedaluwarsa (401) -> 400 dan token dibuang, bukan disimpan. Sesi yang lolos disimpan ke `rollercoin_session.json` (mode 0600). Token TIDAK PERNAH ditulis ke log.
+- `_api` kini mengirim `Authorization: Bearer <access_token>` + `CSRF-Token: <csrf_token>` di SETIAP panggilan kalau token ada (persis helper `j()` di JS RollerCoin).
+- Snapshot kini membawa `"logged_in"` supaya APK tahu engine sudah login.
+- Test baru (7): `test_api_sends_bearer_and_csrf_headers_when_token_set`, `test_import_web_session_ok_verifies_via_power`, `test_import_web_session_rejected_token_not_stored`, `test_import_web_session_missing_token`, `test_set_session_imports_web_login`, `test_set_session_missing_token_400`, `test_set_session_rejected_token_400`. 6 asersi versi di-update ke `4.5.5`.
+- Verifikasi lokal gunicorn sebelum push: `GET /` -> version 4.5.5, `logged_in: false`, status `stopped`; `POST set_session` token palsu -> ditolak ("token Web tidak bisa dipakai..."), `logged_in` tetap false; `/rollercoin/web/` -> 200.
+
+### Perbaikan APK (BuildInfo `2026-12-09-web-sync`)
+- Tab Web full-screen: WebView `layout_weight=1` mengisi seluruh area konten; kartu "Cara pakai" + "Trade-off" diganti tombol "Tentang Tab Web ⓘ" (collapsible, default tertutup); toolbar ringkas 3 tombol 36dp (Muat Ulang / Hapus Sesi Web / ✓ Pakai Login Ini); status sinkronisasi sebagai teks di dalam layout (bukan Toast); WebView pinch-zoom aktif.
+- Tombol "✓ Pakai Login Ini" (Tab Web) + "Pakai login Web ini untuk bot" (Pengaturan): baca token dari localStorage WebView via `evaluateJavascript`, kirim ke server via `ServerClient.importWebSession()` (HTTPS ke Railway user sendiri), token dihapus dari memori begitu panggilan selesai; hasil tampil di `webSyncStatus` / log.
+- `AuthFlow.onWebSessionImported()` -> LOGGED_IN + status "Sudah login (sesi Web dipakai untuk bot)"; `applyStatus()` menandai login otomatis kalau snapshot `logged_in` true; `AuthFlow.showNotice()` untuk pesan inline.
+- Gerbang Start di `startLoop()`: Toast "Login dulu..." dan "Isi URL server..." diganti teks status di dalam kartu login Pengaturan (`showNotice`) — tidak pernah lagi menutupi tombol Simpan.
+- Preview HTML ikut diperbarui (Tab Web full-screen simulasi + tombol sync + bantuan collapsible + label versi web-sync); JS preview lolos `node --check`, HTML tidak ada tag tak tertutup.
+- Test APK: 109/109 PASS (102 + 7 baru: 5 ServerClient + 2 AuthFlow). APK baru: 810.703 byte, SHA-256 `bf8b5ca41dedbecf23f66a299f0cc9c7e1003cd0db9e6ad9e8a786fe53a141cd`, package `id.retjeh.rollercoin.bot` v1.0.0, minSdk 26, targetSdk 36, sign v2+v3 lolos, 1 signer; DEX berisi `set_session` + `importWebSession` + `web-sync`; `resources.arsc` berisi "Pakai Login Ini" + "Tentang Tab Web".
+
+### BELUM terverifikasi — jujur
+- Alur penuh di HP hanya bisa dibuktikan dari HP NealZz: install APK baru -> Tab Web sudah login -> tekan "✓ Pakai Login Ini" -> Pengaturan menampilkan "Sudah login (sesi Web dipakai untuk bot)" -> PLAY tidak lagi diblokir toast. Kalau token Web kedaluwarsa, impor ditolak dengan pesan "login ulang di Tab Web".
+- Sesi engine TIDAK otomatis mengikuti logout WebView (Hapus Sesi Web / Keluar menghapus keduanya secara eksplisit).
+- `play_game()` server tetap BLOCKED (encode skor belum di-reverse). APK tetap NOT TESTED di HP.
+
+### Deploy v4.5.5 (terverifikasi live)
+- (diisi setelah push + verifikasi Railway)

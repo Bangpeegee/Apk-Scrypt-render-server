@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.4, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.5, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -686,6 +686,29 @@ resmi (tidak ada API publik):**
   `CSRF-Token`, `X-Timezone`, `X-Requested-With`. Cookie `x-csrf`
   sudah benar diteruskan sebelumnya (Domain= dibuang). APK tidak
   berubah (WebView sudah domStorageEnabled + cookie aktif).
+- **v4.5.5 — sinkronisasi sesi Tab Web → engine** (laporan "Udah
+  login di web tapi masih begitu gk ke save" 9 Des 2026 20:13
+  WIB — Tab Web sudah login sebagai HENSON WALTER, tapi Pengaturan
+  APK masih "Belum login" dan PLAY diblokir toast "Login dulu di
+  Pengaturan"). Akar masalah: sesi WebView (localStorage token)
+  dan sesi engine (`requests.Session` + `rollercoin_session.json`)
+  TERPISAH sejak awal. Perbaikan: action baru
+  `POST /rollercoin/control {"action": "set_session",
+  "access_token": "...", "refresh_token": "...", "csrf_token":
+  "..."}` — APK membaca token dari localStorage WebView lalu
+  mengirimnya ke server (HTTPS); server menyimpan token, lalu
+  MEMVERIFIKASI dengan `GET user-power-data` sebelum mengaku
+  login (token palsu/kedaluwarsa → 400). Agar verifikasi itu bisa
+  jalan, `_api` kini mengirim header `Authorization: Bearer
+  <token>` + `CSRF-Token` di setiap panggilan kalau token ada
+  (persis helper `j()` di JS; sebelumnya `_api` tidak mengirim
+  header auth sama sekali). Snapshot kini membawa `"logged_in"`
+  supaya APK tahu engine sudah login. Token TIDAK PERNAH ditulis
+  ke log. APK juga diperbaiki di ronde yang sama: Tab Web
+  full-screen (kartu Cara pakai/Trade-off jadi collapsible),
+  tombol "✓ Pakai Login Ini" + "Pakai login Web ini untuk bot",
+  dan toast "Login dulu" diganti teks status di dalam kartu
+  (tidak lagi menutupi tombol Simpan).
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

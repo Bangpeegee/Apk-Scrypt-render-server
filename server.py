@@ -262,6 +262,29 @@ Python yang jalan di Render free tier:
     Header Cookie WebView TIDAK ditimpa session engine — dibuktikan
     dengan tes requests.Session lokal (header Cookie eksplisit
     menang atas cookie jar).
+  - v4.5.5: sinkronisasi sesi Tab Web -> engine (laporan "Udah
+    login di web tapi masih begitu gk ke save" 9 Des 2026 20:13
+    WIB — Tab Web sudah login sebagai HENSON WALTER, tapi
+    Pengaturan APK masih "Belum login" dan PLAY diblokir toast
+    "Login dulu di Pengaturan"). Akar masalah: sesi WebView
+    (localStorage token) dan sesi engine server (requests.Session
+    + rollercoin_session.json) TERPISAH sejak awal dan tidak pernah
+    disinkronkan. Perbaikan: action baru /rollercoin/control
+    "set_session" {access_token, refresh_token, csrf_token?} —
+    APK membaca token dari localStorage WebView lalu mengirimnya
+    ke server (HTTPS, ke Railway user sendiri); server menyimpan
+    token, lalu MEMVERIFIKASI dengan GET user-power-data SEBELUM
+    mengaku login (token palsu/kedaluwarsa -> 400, bukan login
+    palsu). Agar verifikasi itu bisa jalan, _api kini mengirim
+    header `Authorization: Bearer <access_token>` +
+    `CSRF-Token: <csrf_token>` di SETIAP panggilan API kalau token
+    ada — persis helper j() di JS RollerCoin; sebelumnya _api
+    TIDAK mengirim header auth sama sekali (fetch_power engine
+    hanya mengandalkan cookie session, yang tidak ada untuk sesi
+    impor Web). Token TIDAK PERNAH ditulis ke log; snapshot kini
+    membawa "logged_in" supaya APK tahu engine sudah login dan
+    tidak lagi memblokir PLAY. Tab Web juga dibuat full-screen
+    di APK (kartu Cara pakai/Trade-off jadi collapsible).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -9527,14 +9550,28 @@ class RollerCoinClient:
     # -- HTTP dasar ------------------------------------------------------
     def _api(self, method, path, json_body=None, timeout=25):
         """-> (status_code, dict_atau_None). None kalau jaringan gagal
-        atau respons bukan JSON."""
+        atau respons bukan JSON.
+
+        Header auth (v4.5.5): kalau access_token sudah ada, SETIAP
+        panggilan dikirim dengan `Authorization: Bearer <token>` +
+        `CSRF-Token: <csrf_token>` — persis helper j() di JS
+        RollerCoin (ditemukan di bundle live). Tanpa ini, sesi yang
+        diimpor dari Tab Web (token localStorage, tanpa cookie
+        session) selalu 401 di fetch_power dan engine tidak pernah
+        mengaku login."""
+        headers = {}
+        if self.access_token:
+            headers["Authorization"] = "Bearer " + self.access_token
+        if self.csrf_token:
+            headers["CSRF-Token"] = self.csrf_token
         try:
             if method == "GET":
                 resp = self.session.get(ROLLERCOIN_HOST + path,
-                                        timeout=timeout)
+                                        headers=headers, timeout=timeout)
             else:
                 resp = self.session.post(ROLLERCOIN_HOST + path,
-                                         json=json_body, timeout=timeout)
+                                         headers=headers, json=json_body,
+                                         timeout=timeout)
         except Exception as exc:
             self.emit(f"RollerCoin: {method} {path} gagal: {exc}")
             return None, None
@@ -9644,6 +9681,36 @@ class RollerCoinClient:
             if data.get(key):
                 setattr(self, key, data[key])
         return ("ok", "kode diterima — login RollerCoin berhasil.")
+
+    def import_web_session(self, access_token, refresh_token,
+                           csrf_token=None):
+        """Pakai sesi login Tab Web (token localStorage WebView) untuk
+        engine — v4.5.5, laporan "Udah login di web tapi masih
+        begitu gk ke save" 9 Des 2026 20:13 WIB.
+        -> ("ok", pesan) | ("error", alasan). Token TIDAK PERNAH
+        ditulis ke log. Token DIVERIFIKASI dulu dengan
+        fetch_power() — token palsu/kedaluwarsa ditolak (401),
+        bukan disimpan lalu mengaku login."""
+        access_token = (access_token or "").strip()
+        refresh_token = (refresh_token or "").strip()
+        if len(access_token) < 20 or len(refresh_token) < 10:
+            return ("error", "sesi Web tidak terbaca — login dulu di "
+                             "Tab Web sampai kamar game tampil, lalu "
+                             "tekan tombol ini lagi.")
+        self.access_token = access_token
+        self.refresh_token = refresh_token
+        if csrf_token:
+            self.csrf_token = (csrf_token or "").strip() or None
+        self.logged_in = False
+        power, _balance = self.fetch_power()
+        if not self.logged_in:
+            self.access_token = None
+            self.refresh_token = None
+            return ("error", "token Web tidak bisa dipakai (sesi "
+                             "kedaluwarsa / ditolak RollerCoin) — "
+                             "login ulang di Tab Web, lalu coba lagi.")
+        return ("ok", "sesi Web dipakai untuk bot — engine ikut login "
+                      f"(power: {power if power is not None else '-'})")
 
     def is_logged(self, html_text):
         """Dipakai fetch_power versi lama — dipertahankan untuk
@@ -9949,6 +10016,29 @@ class RollerCoinEngine:
             return (False, f"{msg} Kirim ulang dengan kode terbaru "
                            "dari email.")
 
+    def import_web_session(self, access_token, refresh_token,
+                           csrf_token=None):
+        """Pakai sesi login Tab Web untuk engine (action
+        /rollercoin/control "set_session", v4.5.5). Token TIDAK
+        PERNAH ditulis ke log. -> (ok, pesan)."""
+        client = self._get_client()
+        kind, msg = client.import_web_session(
+            access_token, refresh_token, csrf_token)
+        with self.lock:
+            if kind == "ok":
+                self.needs_captcha = False
+                self.blocked_reason = None
+                self.blocked_task = None
+                if self.phase in ("stopped", "blocked", "login",
+                                  "waiting_code", "waiting_captcha"):
+                    self._set_phase("idle")
+                self._save_session()
+                self.emit("RollerCoin: sesi Web dipakai untuk bot — "
+                          "engine ikut login.")
+                return (True, msg)
+            self.emit(f"RollerCoin: impor sesi Web gagal: {msg}")
+            return (False, msg)
+
     def set_games(self, game_ids):
         """Atur game yang toggle ON (dari APK). game_ids: iterable int.
         -> (ok, pesan)."""
@@ -10214,6 +10304,8 @@ class RollerCoinEngine:
                 "enabled": self.enabled,
                 "running": self.running,
                 "status": self.phase,
+                "logged_in": bool(self.client is not None
+                                  and self.client.logged_in),
                 "configured": self.configured,
                 "email": self.email_masked,
                 "power_ghs": self.power,
@@ -10322,7 +10414,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.4",
+        "version": "4.5.5",
         **snap,
     })
 
@@ -10554,10 +10646,13 @@ def rollercoin_control():
     """Start/stop engine RollerCoin + alur kode login (v4.5.0).
     Body JSON {"action": "start"|"stop"|"request_code"|"code",
     "code": "..."} atau {"action": "set_games", "games": [1, 2, ...]}
-    atau {"action": "toggle", "game": 3}; form POST action=start|stop|
-    request_code|code|set_games|toggle (tombol + formulir di /status).
-    Dilindungi STATUS_TOKEN kalau di-set (header X-Status-Token atau
-    ?token=<redacted> JSON -> JSON; form -> redirect kembali ke /status.
+    atau {"action": "toggle", "game": 3} atau (v4.5.5) {"action":
+    "set_session", "access_token": "...", "refresh_token": "...",
+    "csrf_token": "..."} — pakai sesi login Tab Web (token
+    localStorage WebView) untuk engine, tanpa minta kode lagi.
+    Token TIDAK PERNAH ditulis ke log. Dilindungi STATUS_TOKEN
+    kalau di-set (header X-Status-Token atau ?token=<redacted> JSON
+    -> JSON; form -> redirect kembali ke /status.
     Kode login TIDAK PERNAH ditulis ke log."""
     if not _status_authorized():
         if request.is_json:
@@ -10569,12 +10664,18 @@ def rollercoin_control():
     code = None
     games = None
     game = None
+    access_token = None
+    refresh_token = None
+    csrf_token = None
     if request.is_json:
         data = request.get_json(silent=True) or {}
         action = data.get("action")
         code = data.get("code")
         games = data.get("games")
         game = data.get("game")
+        access_token = data.get("access_token")
+        refresh_token = data.get("refresh_token")
+        csrf_token = data.get("csrf_token")
     if not action:
         action = request.form.get("action")
     if not code:
@@ -10602,14 +10703,18 @@ def rollercoin_control():
     elif action == "toggle":
         ok, msg = rollercoin_engine.toggle_game(game)
         status = 200 if ok else 400
+    elif action == "set_session":
+        ok, msg = rollercoin_engine.import_web_session(
+            access_token, refresh_token, csrf_token)
+        status = 200 if ok else 400
     else:
         if request.is_json:
             return jsonify({"error": "action harus 'start', 'stop', "
                                     "'request_code', 'code', 'set_games', "
-                                    "atau 'toggle'"}), 400
+                                    "'toggle', atau 'set_session'"}), 400
         return ("<h1>400 Bad Request</h1>"
                 "<p>action harus 'start', 'stop', 'request_code', 'code', "
-                "'set_games', atau 'toggle'.</p>",
+                "'set_games', 'toggle', atau 'set_session'.</p>",
                 400, {"Content-Type": "text/html; charset=utf-8"})
     if request.is_json:
         return jsonify({"rollercoin": rollercoin_engine.snapshot(),

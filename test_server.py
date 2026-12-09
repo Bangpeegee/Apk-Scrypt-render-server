@@ -917,7 +917,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.4")
+        self.assertEqual(data["version"], "4.5.5")
 
 
 class TestHealth(unittest.TestCase):
@@ -2642,7 +2642,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.4")
+        self.assertEqual(data["version"], "4.5.5")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4367,7 +4367,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.4")
+        self.assertEqual(data["version"], "4.5.5")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5843,7 +5843,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.4")
+        self.assertEqual(data["version"], "4.5.5")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6904,7 +6904,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.4")
+        self.assertEqual(data["version"], "4.5.5")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7120,6 +7120,66 @@ class TestRollerCoinClient(unittest.TestCase):
         self.assertIsNone(balance)
         self.assertFalse(client.logged_in)
 
+    def test_api_sends_bearer_and_csrf_headers_when_token_set(self):
+        # REGRESI v4.5.5: _api WAJIB mengirim Authorization Bearer +
+        # CSRF-Token kalau token ada (persis helper j() di JS) — tanpa
+        # ini sesi impor dari Tab Web selalu 401 di fetch_power.
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen["headers"] = dict(kwargs.get("headers") or {})
+            if "user-power-data" in url:
+                return _rollercoin_api_json(ROLLERCOIN_POWER_OK)
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        client.access_token = "acc-token-1234567890"
+        client.csrf_token = "csrf-123"
+        power, _bal = client.fetch_power()
+        self.assertEqual(power, 1200.0)
+        self.assertEqual(seen["headers"].get("Authorization"),
+                         "Bearer acc-token-1234567890")
+        self.assertEqual(seen["headers"].get("CSRF-Token"), "csrf-123")
+
+    def test_import_web_session_ok_verifies_via_power(self):
+        # v4.5.5: token Web diverifikasi dengan user-power-data
+        # SEBELUM mengaku login — token valid -> ok + logged_in.
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            seen["headers"] = dict(kwargs.get("headers") or {})
+            if "user-power-data" in url:
+                return _rollercoin_api_json(ROLLERCOIN_POWER_OK)
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        kind, _msg = client.import_web_session(
+            "a" * 30, "r" * 30, "csrf-1")
+        self.assertEqual(kind, "ok")
+        self.assertTrue(client.logged_in)
+        self.assertEqual(seen["headers"].get("Authorization"),
+                         "Bearer " + "a" * 30)
+
+    def test_import_web_session_rejected_token_not_stored(self):
+        # Token kedaluwarsa/ditolak (401) -> error DAN token dibuang,
+        # bukan disimpan lalu mengaku login.
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": False, "error": "unauthorized"},
+                status_code=401))
+        kind, msg = client.import_web_session("a" * 30, "r" * 30)
+        self.assertEqual(kind, "error")
+        self.assertFalse(client.logged_in)
+        self.assertIsNone(client.access_token)
+        self.assertIn("login ulang", msg)
+
+    def test_import_web_session_missing_token(self):
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(ROLLERCOIN_POWER_OK))
+        kind, _msg = client.import_web_session("", "")
+        self.assertEqual(kind, "error")
+        self.assertFalse(client.logged_in)
+
     def test_play_game_blocked_with_precise_reason(self):
         session = FakeSession(
             lambda m, u, **k: _rollercoin_api_json(ROLLERCOIN_POWER_OK))
@@ -7254,6 +7314,55 @@ class TestRollerCoinEngineControl(unittest.TestCase):
                         json={"action": "toggle", "game": 1})
         self.assertEqual(r.status_code, 200)
         self.assertNotIn(1, eng.enabled_games)
+
+    def test_set_session_imports_web_login(self):
+        # v4.5.5 (laporan "Udah login di web tapi masih begitu gk ke
+        # save" 9 Des 2026 20:13 WIB): token localStorage Tab Web
+        # dipakai engine lewat action set_session — diverifikasi
+        # dengan user-power-data, snapshot logged_in True.
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    ROLLERCOIN_POWER_OK if "user-power-data" in u
+                    else ROLLERCOIN_PROFILE_OK)))
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control", json={
+            "action": "set_session",
+            "access_token": "a" * 30, "refresh_token": "r" * 30,
+            "csrf_token": "csrf-1"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["rollercoin"]["logged_in"])
+        self.assertEqual(eng.phase, "idle")
+
+    def test_set_session_missing_token_400(self):
+        eng = server.RollerCoinEngine()
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control",
+                        json={"action": "set_session"})
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse(r.get_json()["rollercoin"]["logged_in"])
+
+    def test_set_session_rejected_token_400(self):
+        # Token ditolak RollerCoin (401 di user-power-data) -> 400,
+        # engine TIDAK mengaku login.
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    {"success": False, "error": "unauthorized"},
+                    status_code=401)))
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control", json={
+            "action": "set_session",
+            "access_token": "a" * 30, "refresh_token": "r" * 30})
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse(r.get_json()["rollercoin"]["logged_in"])
         r = client.post("/rollercoin/control",
                         json={"action": "set_games", "games": []})
         self.assertEqual(r.status_code, 400)
@@ -7261,7 +7370,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.4")
+        self.assertEqual(data["version"], "4.5.5")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
