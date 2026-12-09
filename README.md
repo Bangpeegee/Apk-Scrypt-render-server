@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.7, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.8, 9 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -755,6 +755,31 @@ resmi (tidak ada API publik):**
   terbaca. Backoff 5-gagal-beruntun → 10 menit tetap ada (by
   design); yang diperbaiki adalah penyebab gagalnya, bukan
   backoff-nya.
+- **v4.5.8 — perbaikan loop macet di game 4–8 + format power**
+  (laporan "Gmna?" 9 Des 2026 21:24 WIB + "Klo bisa power ny di
+  konvert biar gk gede begitu" 21:28 WIB). Bukti live: game 1–3
+  VERIFIED (Coin Click +1200, Token Blaster +6552, Flappy Rocket
+  +2376), game 4/5/7/8 gagal "tidak ada game_finished_accepted",
+  game 6 "belum login", lalu backoff 10 menit. Akar masalah:
+  (1) `play_game()` tidur BUTA selama durasi game — WS game
+  ditutup server karena ping tidak dijawab (pola waktu: durasi
+  40 dtk lolos, 60–70 dtk gagal semua di finish); perbaikan:
+  recv() 1 dtk sekali selama tunggu (menjawab ping jadi pong),
+  ping tiap 10 dtk, reconnect kalau WS putus, finish dicoba
+  sekali lagi lewat WS baru. (2) `fetch_power` sempat
+  BrokenPipe dan langsung set `logged_in=False` — gangguan
+  jaringan sesaat membunuh loop; perbaikan: kegagalan jaringan /
+  respons bukan JSON TIDAK mengubah `logged_in`, pakai bacaan
+  power terakhir; `play_game` + `_play_one_game` mencoba refresh
+  token dulu sebelum menyerah "belum login". (3) APK: badge per
+  game di tab Games mengikuti status VERIFIED dari server
+  (`snapshot.games[].verified`), pesan error DNS tidak lagi
+  dilabeli "modul belum terpasang", Loop memakai `loop_count`
+  dari server (sebelumnya selalu 0), dan Total Power dikonversi
+  H/s → satuan enak dibaca (282.869.221 H/s → "282,87 MH/s")
+  di Dashboard, widget, dan Statistik — hanya format tampilan,
+  logika verifikasi TIDAK berubah (field server `power_ghs`
+  sebenarnya berisi H/s).
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

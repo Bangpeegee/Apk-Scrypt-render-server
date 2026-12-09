@@ -331,6 +331,29 @@ Python yang jalan di Render free tier:
     otomatis refresh + ulangi saat 401; diagnostik bentuk
     respons user-power-data ditulis ke log kalau total/games
     tidak terbaca.
+  - v4.5.8: perbaikan loop macet di game 4-8 (laporan "Gmna?"
+    9 Des 2026 21:24 WIB — game 1-3 VERIFIED, game 4/5/7/8
+    gagal "tidak ada game_finished_accepted", game 6 "belum
+    login", lalu backoff 10 menit). Akar masalah: (1) play_game
+    tidur BUTA selama durasi game — WS game ditutup server
+    karena ping tidak dijawab; bukti pola waktu: game durasi
+    40 dtk (1-3) lolos, game durasi 60-70 dtk (4/5/7/8) gagal
+    semua di finish. Perbaikan: selama tunggu durasi, recv()
+    1 dtk sekali (menjawab ping jadi pong), ping tiap 10 dtk,
+    reconnect kalau WS putus, dan finish dicoba sekali lagi
+    lewat WS baru kalau tidak terjawab. (2) fetch_power sempat
+    BrokenPipe (14:20:26 WIB) dan langsung set logged_in=False
+    — gangguan jaringan sesaat membunuh loop dan dihitung
+    "belum login". Perbaikan: kegagalan jaringan / respons
+    bukan JSON TIDAK mengubah logged_in, pakai bacaan power
+    terakhir; play_game + _play_one_game mencoba refresh token
+    dulu sebelum menyerah "belum login". (3) APK: badge per
+    game di tab Games kini mengikuti status VERIFIED dari
+    server (sebelumnya statis Unverified — Dashboard sudah
+    Verified tapi tab Games masih Unverified semua), pesan
+    error DNS tidak lagi dilabeli "modul belum terpasang",
+    dan Loop kini memakai loop_count dari server (sebelumnya
+    selalu 0 — "data pada nol").
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -9965,6 +9988,15 @@ class RollerCoinClient:
         masalahnya terlihat di log, bukan sekadar None."""
         status, payload = self._api(
             "GET", "/api/profile/user-power-data")
+        if status is None:
+            # v4.5.8: jaringan gagal (mis. BrokenPipe saat loop game 6,
+            # 14:20:26 WIB) — JANGAN set logged_in=False: itu bukan
+            # sesi mati, hanya request ini yang gagal. Pakai bacaan
+            # terakhir supaya satu putusnya koneksi tidak membunuh
+            # seluruh loop dan dihitung sebagai "belum login".
+            self.emit("RollerCoin: user-power-data gagal (jaringan) — "
+                      "pakai bacaan power terakhir.")
+            return (self.last_total_power, None)
         if status in (401, 403) or (
                 isinstance(payload, dict) and not payload.get("success")):
             if not _retried and self.refresh_access_token():
@@ -9972,8 +10004,11 @@ class RollerCoinClient:
             self.logged_in = False
             return (None, None)
         if not isinstance(payload, dict):
-            self.logged_in = False
-            return (None, None)
+            # Respons 200 tapi bukan JSON — gangguan sesaat, bukan
+            # sesi mati: jangan flip logged_in (alasan sama di atas).
+            self.emit("RollerCoin: user-power-data bukan JSON — pakai "
+                      "bacaan power terakhir.")
+            return (self.last_total_power, None)
         data = payload.get("data") or {}
         self.logged_in = True
         if not isinstance(data, dict):
@@ -10221,8 +10256,18 @@ class RollerCoinClient:
         dari kode JS asli, 5 test vector sepakat byte-for-byte)."""
         name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
         if not self.logged_in:
-            return ("error", f"{name}: belum login — login dulu dengan "
-                             "kode dari email.")
+            # v4.5.8: jangan langsung menyerah — token impor Web bisa
+            # kedaluwarsa di tengah loop (game 6, 14:20:26 WIB, jatuh
+            # ke "belum login" padahal snapshot logged_in=True karena
+            # fetch_power sempat BrokenPipe). Coba refresh + baca
+            # power dulu; baru menyerah kalau tetap tidak login.
+            recovered = False
+            if self.access_token and self.refresh_access_token():
+                self.fetch_power()
+                recovered = self.logged_in
+            if not recovered:
+                return ("error", f"{name}: belum login — login dulu "
+                                 "dengan kode dari email.")
         if game_id not in ROLLERCOIN_GAME_NAMES:
             return ("error", f"Tidak ada game {game_id}.")
         uid = self.get_uid()
@@ -10259,12 +10304,63 @@ class RollerCoinClient:
                 ROLLERCOIN_SCORE_MAX[game_id][1]
             duration = ROLLERCOIN_GAME_DURATION_S.get(game_id, 40)
             end = time.time() + duration
+            last_ping = 0.0
             while time.time() < end:
                 if stop_fn is not None and stop_fn():
                     return ("error", f"{name}: dihentikan (Stop).")
-                time.sleep(min(1.0, end - time.time()))
+                # v4.5.8: JANGAN tidur buta selama durasi game — WS
+                # game mati kalau dibiarkan diam. Bukti live: game
+                # 1-3 (durasi 40 dtk) lolos, game 4/5/7/8 (60-70 dtk)
+                # gagal "tidak ada game_finished_accepted" — WS
+                # ditutup server karena ping-nya tidak dijawab selama
+                # tidur. recv() 1 dtk sekali (menjawab ping otomatis
+                # jadi pong), kirim ping tiap 10 dtk, reconnect kalau
+                # putus — game tetap jalan di server (user_game_id),
+                # finish nanti dikirim lewat WS baru.
+                try:
+                    ws.settimeout(1.0)
+                    ws.recv()
+                except Exception as exc:
+                    exc_name = type(exc).__name__
+                    if exc_name == "WebSocketTimeoutException" or \
+                            "timed out" in str(exc).lower() or \
+                            "timeout" in str(exc).lower():
+                        pass
+                    else:
+                        self.emit(f"RollerCoin: WS game putus saat "
+                                  f"menunggu {name} — reconnect.")
+                        try:
+                            ws.close()
+                        except Exception:
+                            pass
+                        ws = self._ws_game_connect()
+                        if ws is None:
+                            return ("error", f"{name}: WS game putus "
+                                            "dan reconnect gagal.")
+                if time.time() - last_ping >= 10:
+                    last_ping = time.time()
+                    try:
+                        ws.ping()
+                    except Exception:
+                        pass
             kind, result = self._game_finish(ws, uid, game_id,
                                              user_game_id, score, 3)
+            if kind != "ok" and \
+                    "tidak ada game_finished_accepted" in str(result):
+                # v4.5.8: finish tidak terjawab kemungkinan WS mati
+                # persis di ujung — coba sekali lagi lewat WS baru
+                # (encode ulang, user_game_id sama).
+                ws2 = self._ws_game_connect()
+                if ws2 is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    ws = ws2
+                    self.emit(f"RollerCoin: finish {name} tidak "
+                              "terjawab — coba lagi lewat WS baru.")
+                    kind, result = self._game_finish(
+                        ws, uid, game_id, user_game_id, score, 3)
             if kind != "ok":
                 return (kind, result)
             return ("ok", f"{name}: hasil diterima RollerCoin "
@@ -10311,6 +10407,9 @@ class RollerCoinEngine:
         self.blocked_task = None
         self.current_game = None
         self.last_refresh_at = None
+        self.loop_count = 0  # putaran penuh 1-15 yang selesai (v4.5.8:
+        # APK menampilkan Loop: 0 selamanya karena server tidak
+        # mengirim hitungan loop — "data pada nol" 9 Des 2026 21:26)
         self.needs_captcha = False
         self.enabled_games = set(ROLLERCOIN_GAME_NAMES)
         self.task_counts = {}
@@ -10443,6 +10542,10 @@ class RollerCoinEngine:
                                            daemon=True,
                                            name="rollercoin-loop")
             self.thread.start()
+            # v4.5.8: loop dimulai/dihentikan masuk recent_log supaya
+            # Activity Log APK lengkap (bukan hanya hasil game).
+            self.emit(f"RollerCoin: loop dimulai — "
+                      f"{len(self.enabled_games)} game aktif.")
             return (True, "Engine RollerCoin dimulai.")
 
     def request_stop(self):
@@ -10452,6 +10555,7 @@ class RollerCoinEngine:
             self.enabled = False
             self.stop_event.set()
             self.code_event.set()
+            self.emit("RollerCoin: loop dihentikan.")
             return (True, "Engine RollerCoin dihentikan.")
 
     def request_send_code(self):
@@ -10685,15 +10789,33 @@ class RollerCoinEngine:
             metric_name = "total"
         kind, detail = client.play_game(
             game_id, stop_fn=lambda: self.stop_event.is_set())
+        if kind == "error" and "belum login" in detail:
+            # v4.5.8: gagal "belum login" di tengah loop sering hanya
+            # token yang kedaluwarsa / satu request jaringan yang
+            # putus (game 6) — refresh + coba sekali lagi sebelum
+            # dihitung gagal (supaya tidak memicu backoff 5-gagal).
+            if client.refresh_access_token():
+                client.fetch_power()
+                if client.logged_in:
+                    kind, detail = client.play_game(
+                        game_id,
+                        stop_fn=lambda: self.stop_event.is_set())
         if kind == "blocked":
             self._set_last_game(game_id, "blocked", detail)
             self.blocked_reason = detail
             self.blocked_task = "rollercoin-game"
+            # v4.5.8: hasil tiap game HARUS masuk recent_log — APK
+            # menampilkan log server, dan user protes "log juga gak
+            # lengkap gak ad log berhasil game" (9 Des 2026 21:31 WIB):
+            # sebelumnya hanya last_tasks yang diisi, recent_log
+            # tidak pernah berisi hasil game.
+            self.emit(f"RollerCoin: {detail}")
             return "blocked"
         if kind == "error":
             self.total_failed += 1
             self.consecutive_fails += 1
             self._set_last_game(game_id, "failed", detail)
+            self.emit(f"RollerCoin: {detail}")
             return "failed"
         # Sukses submit (baru mungkin setelah live trace membuktikan
         # endpointnya): verifikasi lewat delta power, baca-ulang
@@ -10729,6 +10851,8 @@ class RollerCoinEngine:
             self._set_last_game(game_id, "verified",
                                 f"{name}: +{reported} power terverifikasi",
                                 extra)
+            self.emit(f"RollerCoin: {name}: +{reported} power "
+                      "terverifikasi (VERIFIED)")
             return "ok"
         self.total_failed += 1
         self.consecutive_fails += 1
@@ -10746,6 +10870,7 @@ class RollerCoinEngine:
             reason = (f"{name}: power {metric_name} tidak naik sebesar "
                       f"{reported} ({verification})")
         self._set_last_game(game_id, "unverified", reason, extra)
+        self.emit(f"RollerCoin: {reason}")
         return "unverified"
 
     def run_loop(self):
@@ -10796,6 +10921,9 @@ class RollerCoinEngine:
                     continue
                 if not played:
                     self._sleep_interruptible(60)
+                else:
+                    # Satu putaran penuh selesai tanpa blocked/backoff.
+                    self.loop_count += 1
                 # Loop selesai satu putaran penuh -> ulang dari awal.
         finally:
             self.running = False
@@ -10850,6 +10978,7 @@ class RollerCoinEngine:
                 "power_ghs": self.power,
                 "balance": self.balance,
                 "current_game": self.current_game,
+                "loop_count": self.loop_count,
                 "games": games,
                 "games_enabled": sorted(self.enabled_games),
                 "total_verified_games": self.total_verified_games,
@@ -10953,7 +11082,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.7",
+        "version": "4.5.8",
         **snap,
     })
 

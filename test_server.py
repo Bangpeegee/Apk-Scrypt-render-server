@@ -936,7 +936,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.7")
+        self.assertEqual(data["version"], "4.5.8")
 
 
 class TestHealth(unittest.TestCase):
@@ -2661,7 +2661,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.7")
+        self.assertEqual(data["version"], "4.5.8")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4386,7 +4386,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.7")
+        self.assertEqual(data["version"], "4.5.8")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5862,7 +5862,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.7")
+        self.assertEqual(data["version"], "4.5.8")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6923,7 +6923,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.7")
+        self.assertEqual(data["version"], "4.5.8")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7441,6 +7441,231 @@ class TestRollerCoinClient(unittest.TestCase):
         self.assertEqual(kind, "error")
         self.assertIn("encode-start-game-data", detail)
 
+    def test_fetch_power_network_error_keeps_logged_in(self):
+        # v4.5.8: BrokenPipe di tengah loop (game 6, 14:20:26 WIB)
+        # JANGAN set logged_in=False — itu gangguan jaringan sesaat,
+        # bukan sesi mati. Bacaan terakhir dipakai, loop lanjut.
+        def handler(method, url, **kwargs):
+            raise ConnectionError("Broken pipe")
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.last_total_power = 500.0
+        client.last_games_power = 500.0
+        power, balance = client.fetch_power()
+        self.assertEqual(power, 500.0)
+        self.assertIsNone(balance)
+        self.assertTrue(client.logged_in)
+
+    def test_fetch_power_non_json_keeps_logged_in(self):
+        # Respons 200 tapi bukan JSON — gangguan sesaat juga, bukan
+        # sesi mati.
+        client = self._client(
+            lambda m, u, **k: FakeResponse("bukan json"))
+        client.logged_in = True
+        client.last_total_power = 700.0
+        power, _balance = client.fetch_power()
+        self.assertEqual(power, 700.0)
+        self.assertTrue(client.logged_in)
+
+    def test_play_game_recovers_login_via_refresh(self):
+        # v4.5.8: logged_in False tapi token ada -> refresh dulu,
+        # baru menyerah "belum login".
+        def handler(method, url, **kwargs):
+            if "auth/refresh" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"access_token": "tok-2",
+                              "refresh_token": "r-2"}})
+            if "user-power-data" in url:
+                return _rollercoin_api_json(ROLLERCOIN_POWER_OK)
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"id": "12345", "name": "HENSON WALTER"}})
+            return _rollercoin_api_json(
+                {"success": True, "data": "enc-data-xyz"})
+
+        class FakeWS:
+            def __init__(self):
+                self.queue = [
+                    json.dumps({"cmd": "games_data_response",
+                                "cmdval": [{"game_number": 1,
+                                            "level": {"level": 1},
+                                            "cool_down": 0}]}),
+                    json.dumps({"cmd": "game_start_response",
+                                "cmdval": {"user_game_id": 777,
+                                           "game_number": 1,
+                                           "level": {"level": 1},
+                                           "cool_down": 0}}),
+                    json.dumps({"cmd": "game_finished_accepted",
+                                "cmdval": {"power": 1200}}),
+                ]
+
+            def send(self, _raw):
+                pass
+
+            def recv(self):
+                return self.queue.pop(0)
+
+            def settimeout(self, _s):
+                pass
+
+            def ping(self):
+                pass
+
+            def close(self):
+                pass
+
+        client = self._client(handler)
+        client.logged_in = False
+        client.access_token = "tok-1"
+        client.refresh_token = "r-1"
+        client._ws_game_connect = lambda timeout=20: FakeWS()
+        orig_duration = server.ROLLERCOIN_GAME_DURATION_S[1]
+        server.ROLLERCOIN_GAME_DURATION_S[1] = 0
+        try:
+            kind, detail = client.play_game(1)
+        finally:
+            server.ROLLERCOIN_GAME_DURATION_S[1] = orig_duration
+        self.assertEqual(kind, "ok")
+        self.assertEqual(client.access_token, "tok-2")
+
+    def test_play_game_keeps_ws_alive_during_long_wait(self):
+        # v4.5.8: game durasi 60-70 dtk gagal karena WS diam selama
+        # tidur buta. Selama tunggu, play_game harus recv() (jawab
+        # ping) + ping berkala — WS tidak boleh putus.
+        class TimeoutExc(Exception):
+            pass
+
+        TimeoutExc.__name__ = "WebSocketTimeoutException"
+
+        class FakeWS:
+            def __init__(self):
+                self.queue = [
+                    json.dumps({"cmd": "games_data_response",
+                                "cmdval": [{"game_number": 1,
+                                            "level": {"level": 1},
+                                            "cool_down": 0}]}),
+                    json.dumps({"cmd": "game_start_response",
+                                "cmdval": {"user_game_id": 777,
+                                           "game_number": 1,
+                                           "level": {"level": 1},
+                                           "cool_down": 0}}),
+                ]
+                self.pings = 0
+                self.sent = []
+
+            def send(self, raw):
+                self.sent.append(json.loads(raw))
+                if json.loads(raw).get("cmd") == "game_end_request":
+                    self.queue.append(json.dumps(
+                        {"cmd": "game_finished_accepted",
+                         "cmdval": {"power": 1200}}))
+
+            def recv(self):
+                if self.queue:
+                    return self.queue.pop(0)
+                raise TimeoutExc("timed out")
+
+            def settimeout(self, _s):
+                pass
+
+            def ping(self):
+                self.pings += 1
+
+            def close(self):
+                pass
+
+        def handler(method, url, **kwargs):
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"id": "12345", "name": "HENSON WALTER"}})
+            return _rollercoin_api_json(
+                {"success": True, "data": "enc-data-xyz"})
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.access_token = "tok-123"
+        fake_ws = FakeWS()
+        client._ws_game_connect = lambda timeout=20: fake_ws
+        orig_duration = server.ROLLERCOIN_GAME_DURATION_S[1]
+        server.ROLLERCOIN_GAME_DURATION_S[1] = 2
+        try:
+            kind, detail = client.play_game(1)
+        finally:
+            server.ROLLERCOIN_GAME_DURATION_S[1] = orig_duration
+        self.assertEqual(kind, "ok")
+        self.assertGreaterEqual(fake_ws.pings, 1)
+
+    def test_play_game_finish_retries_on_new_ws(self):
+        # v4.5.8: finish tidak terjawab di WS pertama (mati di ujung)
+        # -> coba sekali lagi lewat WS baru, encode ulang.
+        class TimeoutExc(Exception):
+            pass
+
+        TimeoutExc.__name__ = "WebSocketTimeoutException"
+
+        class FakeWS:
+            def __init__(self, accept_on_end):
+                self.accept_on_end = accept_on_end
+                self.queue = [
+                    json.dumps({"cmd": "games_data_response",
+                                "cmdval": [{"game_number": 1,
+                                            "level": {"level": 1},
+                                            "cool_down": 0}]}),
+                    json.dumps({"cmd": "game_start_response",
+                                "cmdval": {"user_game_id": 777,
+                                           "game_number": 1,
+                                           "level": {"level": 1},
+                                           "cool_down": 0}}),
+                ]
+
+            def send(self, raw):
+                if json.loads(raw).get("cmd") == "game_end_request" \
+                        and self.accept_on_end:
+                    self.queue.append(json.dumps(
+                        {"cmd": "game_finished_accepted",
+                         "cmdval": {"power": 1200}}))
+
+            def recv(self):
+                if self.queue:
+                    return self.queue.pop(0)
+                raise TimeoutExc("timed out")
+
+            def settimeout(self, _s):
+                pass
+
+            def ping(self):
+                pass
+
+            def close(self):
+                pass
+
+        def handler(method, url, **kwargs):
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"id": "12345", "name": "HENSON WALTER"}})
+            return _rollercoin_api_json(
+                {"success": True, "data": "enc-data-xyz"})
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.access_token = "tok-123"
+        sockets = [FakeWS(False), FakeWS(True)]
+        client._ws_game_connect = (
+            lambda timeout=20: sockets.pop(0))
+        orig_duration = server.ROLLERCOIN_GAME_DURATION_S[1]
+        server.ROLLERCOIN_GAME_DURATION_S[1] = 0
+        try:
+            kind, detail = client.play_game(1)
+        finally:
+            server.ROLLERCOIN_GAME_DURATION_S[1] = orig_duration
+        self.assertEqual(kind, "ok")
+        self.assertEqual(sockets, [])
+
     def test_verify_power_delta(self):
         # Aturan yang sama seperti reward lain: VERIFIED hanya dari delta.
         self.assertEqual(
@@ -7652,6 +7877,12 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         self.assertEqual(info["power_metric"], "games")
         self.assertEqual(info["power_before"], 0.0)
         self.assertEqual(info["power_after"], 1200.0)
+        # v4.5.8: hasil game HARUS masuk recent_log (Activity Log APK
+        # menampilkan log server — "log berhasil game" harus ada).
+        recent = eng.snapshot()["recent_log"]
+        self.assertTrue(any("Coin Click" in line and "VERIFIED" in line
+                            for line in recent))
+        self.assertTrue(any("+1200" in line for line in recent))
 
     def test_play_one_game_unit_mismatch_is_not_verified(self):
         # Delta 1.2e12 untuk reward 1200 = satuan tidak cocok
@@ -7668,15 +7899,53 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         eng = self._engine_with_stub_client([(None, None), (None, None)])
         self.assertEqual(eng._play_one_game(1), "unverified")
         self.assertIn("tidak terbaca", eng.last_tasks["1"]["detail"])
+        # v4.5.8: kegagalan juga masuk recent_log.
+        recent = eng.snapshot()["recent_log"]
+        self.assertTrue(any("tidak terbaca" in line for line in recent))
+
+    def test_play_one_game_retries_after_login_recovery(self):
+        # v4.5.8: gagal "belum login" di tengah loop -> refresh +
+        # coba sekali lagi sebelum dihitung gagal (game 6).
+        class RetryStub:
+            def __init__(self):
+                self._reads = [(0.0, 0.0), (0.0, 0.0), (1200.0, 1200.0)]
+                self.last_total_power = None
+                self.last_games_power = None
+                self.logged_in = True
+                self._plays = 0
+
+            def fetch_power(self):
+                total, games = self._reads.pop(0)
+                self.last_total_power = total
+                self.last_games_power = games
+                return (total, 0.0)
+
+            def refresh_access_token(self):
+                self.logged_in = True
+                return True
+
+            def play_game(self, game_id, stop_fn=None):
+                self._plays += 1
+                if self._plays == 1:
+                    return ("error", "Coin Click: belum login — login "
+                                     "dulu dengan kode dari email.")
+                return ("ok", "diterima")
+
+        eng = server.RollerCoinEngine()
+        eng.client = RetryStub()
+        self.assertEqual(eng._play_one_game(1), "ok")
+        self.assertEqual(eng.total_verified_games, 1)
+        self.assertEqual(eng.consecutive_fails, 0)
 
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.7")
+        self.assertEqual(data["version"], "4.5.8")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
         self.assertEqual(snap["status"], "stopped")
+        self.assertEqual(snap["loop_count"], 0)  # v4.5.8: hitungan loop
         self.assertEqual(len(snap["games"]), 15)
         self.assertIn("withdraw", snap["unsupported"])
         self.assertIn("buy_miner", snap["unsupported"])
