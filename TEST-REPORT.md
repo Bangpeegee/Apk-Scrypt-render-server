@@ -1747,15 +1747,20 @@ spinner dan tidak merespon, satu screenshot halaman
   langsung ke `rollercoin.com` — lihat "BELUM terverifikasi"
   di bawah).
 
-### Deploy
+### Deploy — SELESAI 9 Des 2026 18:19 WIB
 
-- Push file-file ini ke repo GitHub
-  `Bangpeegee/Apk-Scrypt-render-server` branch `main` (Railway
-  auto-deploy). Setelah deploy, cek `GET
-  https://web-production-0d1f2cb9.up.railway.app/` — harus ada key
-  `rollercoin` dan `"version": "4.5.1"`, dan
-  `/api/auth/captcha-status?fingerprint=x&action=auth` via proxy
-  root harus menjawab 400 (RollerCoin), bukan 404 Flask.
+- Push via konektor GitHub `push-files` ke
+  `Bangpeegee/Apk-Scrypt-render-server` branch `main`, commit
+  `a22eabc0b158fec8ab80b644bbd7a79114870607` (4 file, ~1,09 MB).
+  Sync record diperbarui (38 entri).
+- Railway auto-deploy: `GET /` -> `"version": "4.5.1"`, key
+  `rollercoin` ada, status `stopped`, uptime 16 (restart fresh).
+- Verifikasi live di Railway: `/api/auth/captcha-status` -> **200
+  JSON asli** (`is_captcha_required: true`, challenge baru);
+  `/rollercoin/web/` -> **200**; `/static/img/icon/hamster.svg`
+  -> **200**; `/rollercoin/web/sign-in` -> **200**;
+  `/locales/auth/en.json` -> **404** (RollerCoin sendiri —
+  lihat "BELUM terverifikasi" di bawah).
 
 ### BELUM terverifikasi — jujur
 
