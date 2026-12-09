@@ -1848,6 +1848,16 @@ Flask "Not Found — The requested URL was not found on the server"
   `Bangpeegee/Apk-Scrypt-render-server` branch `main`, commit
   `2ee24eb3ed610ccbcc0a015d5fbc99acb8a15782` (4 file, ~1,10 MB).
   Sync record diperbarui (40 entri).
+- Push susulan TEST-REPORT (catatan deploy ini), commit
+  `930ef465b3a74038173857c8933bd19d4a13464b`. Sync record 41 entri.
+- Railway auto-deploy: `GET /` -> `"version": "4.5.2"`, key
+  `rollercoin` ada, status `stopped`.
+- Verifikasi live di Railway: `/game` -> **200** (sebelumnya Flask
+  404), `/thank-you-verify` -> **200** (script redirect
+  `location.href = redirectPage` utuh),
+  `/game?starters_quests=true` -> **200**, `/sign-in` -> **200**,
+  `/telegram` + `/webhook` -> **404** (denylist),
+  `/rollercoin/web/game` + `/rollercoin/web/` -> **200**.
 
 ### BELUM terverifikasi — jujur
 
