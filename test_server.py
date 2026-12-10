@@ -24,6 +24,18 @@ os.environ["SATOSHION_ENGINE_AUTOSTART"] = "0"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import server  # noqa: E402
+
+# v4.5.15: isolasi file sesi/statistik RollerCoin selama test.
+# Engine baru (__init__) memuat rollercoin_stats.json dari path sesi;
+# tanpa ini, test yang memainkan game menulis counter ke file di
+# samping server.py dan engine di test berikutnya memuat counter itu
+# (polusi antar-test: total_verified_games 9, bukan 1). Test sesi
+# yang mengatur env sendiri tetap menimpa di setUp dan
+# mengembalikannya di tearDown.
+_ROLLERCOIN_TEST_TMP = tempfile.TemporaryDirectory()
+os.environ.setdefault(
+    "ROLLERCOIN_SESSION_PATH",
+    os.path.join(_ROLLERCOIN_TEST_TMP.name, "rollercoin_session.json"))
 from server import (  # noqa: E402
     Engine,
     RollerCoinClient,
@@ -936,7 +948,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.13")
+        self.assertEqual(data["version"], "4.5.15")
 
 
 class TestHealth(unittest.TestCase):
@@ -2661,7 +2673,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.13")
+        self.assertEqual(data["version"], "4.5.15")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4386,7 +4398,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.13")
+        self.assertEqual(data["version"], "4.5.15")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5862,7 +5874,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.13")
+        self.assertEqual(data["version"], "4.5.15")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6923,7 +6935,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.13")
+        self.assertEqual(data["version"], "4.5.15")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -8103,6 +8115,13 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         server.Config.status_token = ""
         server.Config.rollercoin_email = "akhuncrypt005@gmail.com"
         server.Config.rollercoin_enabled = False
+        # v4.5.15: isolasi file statistik per test — engine baru
+        # memuat rollercoin_stats.json; tanpa direktori segar per
+        # test, counter dari test sebelumnya terbaca lagi.
+        self._tmp_stats = tempfile.TemporaryDirectory()
+        self._orig_session_path = os.environ.get("ROLLERCOIN_SESSION_PATH")
+        os.environ["ROLLERCOIN_SESSION_PATH"] = os.path.join(
+            self._tmp_stats.name, "rollercoin_session.json")
 
     def tearDown(self):
         try:
@@ -8113,6 +8132,11 @@ class TestRollerCoinEngineControl(unittest.TestCase):
         server.Config.rollercoin_enabled = self._orig_enabled
         server.Config.rollercoin_email = self._orig_email
         server.Config.status_token = self._orig_token
+        if self._orig_session_path is None:
+            os.environ.pop("ROLLERCOIN_SESSION_PATH", None)
+        else:
+            os.environ["ROLLERCOIN_SESSION_PATH"] = self._orig_session_path
+        self._tmp_stats.cleanup()
 
     def _stub_loop(self, eng):
         def loop():
@@ -8432,7 +8456,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.13")
+        self.assertEqual(data["version"], "4.5.15")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -9044,6 +9068,102 @@ class TestRollerCoinSessionDurability(unittest.TestCase):
         self.assertFalse(eng._restore_saved_session())
 
 
+class TestRollerCoin4515StatsPersistence(unittest.TestCase):
+    """v4.5.15 (10 Des 2026): statistik kumulatif RollerCoin
+    PERSISTEN (keluhan NealZz 16:29 WIB — "trus reset", "gak
+    tersimpan smua data nya"). Counter total_verified_games /
+    loop_count / total_verified_power selama ini hanya di memori
+    engine — tiap redeploy/restart proses, snapshot kembali 0."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._path = os.path.join(self._tmp.name, "rollercoin_session.json")
+        self._stats_path = os.path.join(self._tmp.name, "rollercoin_stats.json")
+        self._orig_env = os.environ.get("ROLLERCOIN_SESSION_PATH")
+        os.environ["ROLLERCOIN_SESSION_PATH"] = self._path
+
+    def tearDown(self):
+        if self._orig_env is None:
+            os.environ.pop("ROLLERCOIN_SESSION_PATH", None)
+        else:
+            os.environ["ROLLERCOIN_SESSION_PATH"] = self._orig_env
+        self._tmp.cleanup()
+
+    def _engine_with_counters(self):
+        eng = server.RollerCoinEngine()
+        eng.total_verified_games = 49
+        eng.total_verified_power = 59433.0
+        eng.total_failed = 2
+        eng.total_lost_games = 5
+        eng.loop_count = 3
+        eng.task_counts = {"1": {"verified": 4}, "5": {"verified": 3}}
+        eng.game_levels = {1: 2, 5: 3}
+        return eng
+
+    def test_stats_path_next_to_session_file(self):
+        self.assertEqual(server.rollercoin_stats_path(), self._stats_path)
+
+    def test_stats_save_load_roundtrip_survives_restart(self):
+        # Simpan counter (engine 1) -> engine BARU muat dari file yang
+        # sama: counter harus sama persis (simulasi restart proses).
+        eng1 = self._engine_with_counters()
+        eng1._save_stats()
+        self.assertTrue(os.path.isfile(self._stats_path))
+        self.assertFalse(os.path.exists(self._stats_path + ".tmp"))
+        self.assertEqual(oct(os.stat(self._stats_path).st_mode & 0o777), "0o600")
+        eng2 = server.RollerCoinEngine()
+        self.assertEqual(eng2.total_verified_games, 49)
+        self.assertAlmostEqual(eng2.total_verified_power, 59433.0)
+        self.assertEqual(eng2.total_failed, 2)
+        self.assertEqual(eng2.total_lost_games, 5)
+        self.assertEqual(eng2.loop_count, 3)
+        self.assertEqual(eng2.task_counts["1"]["verified"], 4)
+        self.assertEqual(eng2.game_levels[1], 2)
+        self.assertEqual(eng2.game_levels[5], 3)
+        # Snapshot engine baru membawa counter pulihan (bukan 0).
+        snap = eng2.snapshot()
+        self.assertEqual(snap["total_verified_games"], 49)
+        self.assertEqual(snap["loop_count"], 3)
+
+    def test_stats_missing_file_starts_at_zero(self):
+        eng = server.RollerCoinEngine()
+        self.assertEqual(eng.total_verified_games, 0)
+        self.assertEqual(eng.loop_count, 0)
+        self.assertEqual(eng.total_verified_power, 0.0)
+
+    def test_stats_corrupt_file_starts_at_zero_no_crash(self):
+        with open(self._stats_path, "w") as fh:
+            fh.write("{bukan json valid")
+        eng = server.RollerCoinEngine()
+        self.assertEqual(eng.total_verified_games, 0)
+        self.assertEqual(eng.loop_count, 0)
+
+    def test_stats_file_has_no_tokens(self):
+        eng1 = self._engine_with_counters()
+        eng1._save_stats()
+        with open(self._stats_path) as fh:
+            raw = fh.read()
+        self.assertNotIn("access_token", raw)
+        self.assertNotIn("refresh_token", raw)
+
+    def test_save_session_also_saves_stats(self):
+        # _save_session (refresh/login/import) ikut menyimpan stats.
+        eng = self._engine_with_counters()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    ROLLERCOIN_POWER_OK)))
+        eng.client.access_token = "a" * 30
+        eng.client.refresh_token = "r" * 30
+        eng.client.csrf_token = "csrf-1"
+        eng._save_session()
+        self.assertTrue(os.path.isfile(self._stats_path))
+        eng2 = server.RollerCoinEngine()
+        self.assertEqual(eng2.total_verified_games, 49)
+        self.assertEqual(eng2.loop_count, 3)
+
+
 class TestRollerCoin4513AntiDetectAndSessionSync(unittest.TestCase):
     """v4.5.13 (10 Des 2026): sesi Tab Web (get_session_tokens + log
     rotasi) + anti-detect manual (SATU persentase skor manual user,
@@ -9056,6 +9176,12 @@ class TestRollerCoin4513AntiDetectAndSessionSync(unittest.TestCase):
         self._orig_engine = server.rollercoin_engine
         server.Config.status_token = ""
         server.Config.rollercoin_email = "akhuncrypt005@gmail.com"
+        # v4.5.15: isolasi file statistik per test (lihat
+        # TestRollerCoinEngineControl — counter antar-test).
+        self._tmp_stats = tempfile.TemporaryDirectory()
+        self._orig_session_path = os.environ.get("ROLLERCOIN_SESSION_PATH")
+        os.environ["ROLLERCOIN_SESSION_PATH"] = os.path.join(
+            self._tmp_stats.name, "rollercoin_session.json")
 
     def tearDown(self):
         try:
@@ -9065,6 +9191,11 @@ class TestRollerCoin4513AntiDetectAndSessionSync(unittest.TestCase):
         server.rollercoin_engine = self._orig_engine
         server.Config.rollercoin_email = self._orig_email
         server.Config.status_token = self._orig_token
+        if self._orig_session_path is None:
+            os.environ.pop("ROLLERCOIN_SESSION_PATH", None)
+        else:
+            os.environ["ROLLERCOIN_SESSION_PATH"] = self._orig_session_path
+        self._tmp_stats.cleanup()
 
     # -- persentase skor manual --------------------------------------
     def test_adjusted_score_follows_manual_pct(self):

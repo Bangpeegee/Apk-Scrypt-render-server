@@ -2320,3 +2320,58 @@ Perintah NealZz 14:40 WIB "Perbaiki back off jgn lama. Buat bisa di atur di apk 
 - Push: commit `c469e4ec2a84038e247123405146d010d4b1f0eb` ("backoff: cooldown=skip, backoff adjustable from APK, shorter cap", 4 file: server.py, test_server.py, README.md, TEST-REPORT.md) via konektor GitHub; Railway redeploy otomatis.
 - Verifikasi live: `GET /` HTTP 200, snapshot RollerCoin membawa `anti_detect.backoff_base_min: 5.0` / `backoff_cap_min: 15.0` (bukti kode baru jalan); `backoff_cycle: 0`, `consecutive_fails: 0`.
 - Konsekuensi yang sudah diperingatkan TERJADI: redeploy membunuh loop — `running: False`, `logged_in: False`, `phase: stopped`. Loop TIDAK jalan lagi sendiri: APK tidak auto-start loop server dan tidak auto-restore sesi (restore hanya manual lewat "Pakai Login Ini" dari Tab Web). NealZz harus: buka APK Admin/user -> mode Server -> tekan START (bila sesi minta kode, login ulang via Tab Web lalu "Pakai Login Ini", atau minta kode baru ke email).
+
+## v4.5.15 — Statistik kumulatif RollerCoin PERSISTEN (10 Des 2026, BELUM DI-DEPLOY)
+
+Keluhan NealZz 16:29 WIB: "Tapi itu trus reset" + "Gak tersimpan smua data nya" (screenshot Home Admin
+v1.0.5, grafik Total Power dilingkari merah).
+
+### Perbaikan server (`server.py`)
+- Akar masalah: `total_verified_games` / `total_verified_power` / `loop_count` / `total_failed` /
+  `total_lost_games` / `task_counts` / `game_levels` hanya field memori `RollerCoinEngine`
+  (`__init__`: semua 0, `history = []`) — TIDAK PERNAH disimpan ke file, tidak seperti token sesi
+  (`rollercoin_session.json`, v4.5.11). Tiap redeploy/restart proses, snapshot kembali 0 dan APK
+  (yang memetakan snapshot 1:1) ikut menampilkan 0.
+- Baru: `rollercoin_stats_path()` — file `rollercoin_stats.json` di DIREKTORI YANG SAMA dengan file
+  sesi (jadi ikut Volume Railway `/data` kalau dipasang, atau env `ROLLERCOIN_SESSION_PATH`).
+  `RollerCoinEngine._save_stats()` (atomik tmp + `os.replace`, mode 0600, best-effort) +
+  `_load_stats()` (dipanggil di `__init__`; file hilang/rusak = mulai 0 tanpa crash). Disimpan tiap
+  game VERIFIED (`_play_one_game`), tiap loop selesai (`run_loop`), dan tiap `_save_session`
+  (refresh/login/import). TIDAK ADA token di file ini — hanya angka counter.
+- String versi `GET /` diperbaiki `4.5.13` -> `4.5.15` (selama ini tertinggal walau kode sudah v4.5.14).
+- Lapis pengaman utama tetap high-water mark di APK Admin v1.0.6 (grafik + kumulatif di HP) — tanpa
+  Volume, file ini sama ephemeral-nya dengan file sesi.
+- Test baru v4.5.15 (6, total 507): `test_stats_path_next_to_session_file`,
+  `test_stats_save_load_roundtrip_survives_restart`, `test_stats_missing_file_starts_at_zero`,
+  `test_stats_corrupt_file_starts_at_zero_no_crash`, `test_stats_file_has_no_tokens`,
+  `test_save_session_also_saves_stats`. Catatan test: 6 asersi versi `GET /` diperbarui 4.5.13 ->
+  4.5.15; isolasi file sesi/statistik per test ditambahkan (engine baru memuat stats file — tanpa
+  direktori segar per test, counter antar-test saling mencemari: `TestRollerCoinEngineControl` +
+  `TestRollerCoin4513AntiDetectAndSessionSync` + tempdir modul).
+- Verifikasi lokal: `.venv/bin/python -m unittest test_server` -> **507/507 PASS**.
+
+### Perbaikan APK (Admin v1.0.6 — sudah di-build, lihat README admin)
+- Grafik power persisten di HP (`PowerHistoryStore`, file `power_history.txt`); statistik kumulatif
+  high-water mark di SharedPreferences (tidak pernah turun walau snapshot server 0); auto-restore
+  sesi engine dari cadangan token (1x/5 mnt, port perilaku APK user v1.2.0); sinkron token WebView
+  30 dtk -> 10 dtk; CookieManager flush di onPause/onDestroy; restore sesi Tab Web dari cadangan
+  di onPageFinished; "Hapus Sesi Web" minta konfirmasi; load `/game` (bukan `/sign-in`) kalau ada
+  cadangan token. APK: 4.481.015 byte, SHA-256
+  `0e46756d371c97609a382c83d0748aa0b7f782b4fb3b90c1bf4099c6ebcea254`, v1.0.6 (code 7), test 159/159 PASS.
+
+### Deploy — BELUM DI-DEPLOY (menunggu persetujuan NealZz)
+- File berubah (lokal, BELUM di-push ke GitHub, BELUM di-deploy ke Railway): `server.py`,
+  `test_server.py`, `README.md`, `TEST-REPORT.md` di `~/workspace/satoshion-server-render/`.
+- Cara deploy setelah disetujui (sama seperti v4.5.14): push 4 file itu ke repo GitHub
+  `Bangpeegee/Apk-Scrypt-render-server` (branch main) via konektor GitHub; Railway redeploy otomatis.
+  Verifikasi live: `GET /` HTTP 200, `"version": "4.5.15"`, snapshot RollerCoin membawa
+  `total_verified_games` / `loop_count` dari sebelum redeploy (bukan 0 — HANYA kalau Volume `/data`
+  sudah dipasang di Railway; tanpa Volume, file stats hilang saat redeploy dan angka pulih dari
+  high-water mark APK, bukan dari server).
+- Konsekuensi deploy yang SUDAH diperingatkan: redeploy membunuh loop yang sedang jalan
+  (`running: False`, `logged_in: False`, `phase: stopped`) + menghapus state in-memory. Loop TIDAK
+  jalan lagi sendiri: NealZz harus tekan START lagi dari APK (sesi engine dipulihkan otomatis dari
+  cadangan token HP maks 1x/5 mnt oleh Admin v1.0.6; kalau cadangan pun kedaluwarsa, login ulang via
+  Tab Web lalu "Pakai Login Ini").
+- Langkah manual (opsional, 1x, disarankan): supaya file sesi + stats selamat dari redeploy TANPA
+  mengandalkan HP — di Railway dashboard: service -> Volumes -> New Volume -> mount path `/data`.

@@ -457,6 +457,26 @@ Python yang jalan di Render free tier:
     default baru base 5 mnt / cap 15 mnt -> [5, 10, 15]; APK
     mengirim nilai dari Pengaturan tiap poll, mode Lokal memakai
     nilai yang sama dari EnginePrefs.
+  - v4.5.15 (10 Des 2026): statistik kumulatif RollerCoin
+    PERSISTEN (keluhan NealZz 16:29 WIB — "trus reset", "gak
+    tersimpan smua data nya"). Akar masalah: `total_verified_games`
+    / `total_verified_power` / `loop_count` / `task_counts` /
+    `game_levels` hanya field memori `RollerCoinEngine` (__init__:
+    semua 0) — TIDAK PERNAH disimpan ke file, tidak seperti token
+    sesi (`rollercoin_session.json`, v4.5.11). Tiap redeploy /
+    restart proses, snapshot kembali 0 dan APK (yang memetakan
+    snapshot 1:1) ikut menampilkan 0. Perbaikan: file baru
+    `rollercoin_stats.json` DI DIREKTORI YANG SAMA dengan file sesi
+    (jadi ikut Volume /data kalau dipasang, atau env
+    `ROLLERCOIN_SESSION_PATH`) — simpan atomik (tmp + os.replace,
+    mode 0600), muat di `__init__` (best-effort, file hilang/rusak
+    = mulai 0 tanpa crash); disimpan tiap game VERIFIED, tiap loop
+    selesai, dan tiap `_save_session`. TIDAK ADA token di file ini
+    (hanya angka). Lapis pengaman utama tetap high-water mark di
+    APK Admin v1.0.6 — tanpa Volume, file ini sama ephemeral-nya
+    dengan file sesi. (Catatan: string versi GET / selama ini
+    "4.5.13" walau kode sudah v4.5.14 — diperbaiki ke "4.5.15"
+    di sini.)
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -9689,6 +9709,25 @@ def rollercoin_session_path():
     if os.path.isdir("/data"):
         return "/data/rollercoin_session.json"
     return ROLLERCOIN_SESSION_FILE
+
+
+def rollercoin_stats_path():
+    """Lokasi file statistik kumulatif RollerCoin — v4.5.15 (Bug 1:
+    counter `total_verified_games` / `loop_count` /
+    `total_verified_power` selama ini hanya di memori engine, jadi
+    tiap redeploy/restart proses APK menampilkan 0 lagi).
+
+    File `rollercoin_stats.json` di direktori YANG SAMA dengan file
+    sesi — jadi ikut selamat kalau sesi selamat (Volume Railway
+    /data, atau env ROLLERCOIN_SESSION_PATH). Tanpa volume, file ini
+    sama ephemeral-nya dengan file sesi; lapis pengaman utama tetap
+    high-water mark di APK (Admin v1.0.6). Token TIDAK PERNAH ada di
+    file ini — hanya angka counter. Tulis atomik (tmp + os.replace),
+    baca best-effort (file rusak/hilang = mulai dari 0, tanpa crash).
+    """
+    return os.path.join(
+        os.path.dirname(rollercoin_session_path()),
+        "rollercoin_stats.json")
 # Satuan reward (lihat batas jujur di atas): diasumsikan Gh/s, sama
 # dengan "My power: Total: X Gh/s" di profil. BELUM terverifikasi.
 ROLLERCOIN_REWARD_UNIT_NOTE = (
@@ -10989,6 +11028,10 @@ class RollerCoinEngine:
         # loop) — tampil di snapshot + log supaya terlihat.
         self.loop_order = []
         self.total_lost_games = 0
+        # v4.5.15: pulihkan counter kumulatif dari file (best-effort)
+        # — lihat _load_stats: tanpa ini tiap restart proses semua
+        # counter mulai 0 lagi (akar Bug 1).
+        self._load_stats()
 
     # -- log & state ------------------------------------------------------
     def emit(self, text):
@@ -11119,6 +11162,9 @@ class RollerCoinEngine:
                 json.dump(data, fh)
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
+            # v4.5.15: tiap sesi disimpan, statistik kumulatif ikut
+            # disimpan (refresh/login/import = titik simpan gratis).
+            self._save_stats()
         except Exception as exc:
             self.emit(f"RollerCoin: simpan sesi gagal (best-effort): {exc}")
 
@@ -11146,6 +11192,70 @@ class RollerCoinEngine:
                           "mencoba pulihkan login tanpa kode baru.")
         except Exception as exc:
             self.emit(f"RollerCoin: muat sesi gagal (best-effort): {exc}")
+
+    # -- statistik kumulatif (file, v4.5.15 — Bug 1) ----------------------
+    def _save_stats(self):
+        """Simpan counter kumulatif ke rollercoin_stats.json (atomik,
+        mode 0600, best-effort — gagal simpan tidak boleh mengganggu
+        loop). Dipanggil tiap game VERIFIED, tiap loop selesai, dan
+        tiap _save_session (refresh/login/import). Hanya angka — TIDAK
+        ADA token di file ini."""
+        try:
+            with self.lock:
+                data = {
+                    "total_verified_games": int(self.total_verified_games),
+                    "total_verified_power": float(self.total_verified_power),
+                    "total_failed": int(self.total_failed),
+                    "total_lost_games": int(self.total_lost_games),
+                    "loop_count": int(self.loop_count),
+                    "task_counts": {
+                        str(k): {"verified": int(v.get("verified", 0))}
+                        for k, v in self.task_counts.items()
+                    },
+                    "game_levels": {
+                        str(k): int(v) for k, v in self.game_levels.items()
+                    },
+                }
+            path = rollercoin_stats_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(data, fh)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except Exception as exc:
+            self.emit(f"RollerCoin: simpan statistik gagal (best-effort): {exc}")
+
+    def _load_stats(self):
+        """Pulihkan counter kumulatif dari rollercoin_stats.json
+        (dipanggil di __init__). File hilang/rusak = mulai dari 0
+        (tanpa crash) — nilai lama yang tidak terselamatkan tetap
+        ditutup high-water mark APK (Admin v1.0.6)."""
+        try:
+            with open(rollercoin_stats_path()) as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return
+            with self.lock:
+                self.total_verified_games = int(data.get("total_verified_games", 0) or 0)
+                self.total_verified_power = float(data.get("total_verified_power", 0.0) or 0.0)
+                self.total_failed = int(data.get("total_failed", 0) or 0)
+                self.total_lost_games = int(data.get("total_lost_games", 0) or 0)
+                self.loop_count = int(data.get("loop_count", 0) or 0)
+                counts = data.get("task_counts") or {}
+                if isinstance(counts, dict):
+                    self.task_counts = {
+                        str(k): {"verified": int((v or {}).get("verified", 0))}
+                        for k, v in counts.items()
+                        if isinstance(v, dict)
+                    }
+                levels = data.get("game_levels") or {}
+                if isinstance(levels, dict):
+                    self.game_levels = {
+                        int(k): int(v) for k, v in levels.items()
+                        if str(k).isdigit()
+                    }
+        except Exception:
+            return
 
     def _restore_saved_session(self):
         """Pulihkan login dari sesi tersimpan (file) — v4.5.11.
@@ -11725,6 +11835,9 @@ class RollerCoinEngine:
                                 extra)
             self.emit(f"RollerCoin: {name}: +{reported} power "
                       "terverifikasi (VERIFIED)")
+            # v4.5.15: simpan counter langsung — kalau proses mati
+            # sebelum refresh berikutnya, game ini tetap tercatat.
+            self._save_stats()
             return "ok"
         self.total_failed += 1
         self.consecutive_fails += 1
@@ -11848,6 +11961,8 @@ class RollerCoinEngine:
                 else:
                     # Satu putaran penuh selesai tanpa blocked/backoff.
                     self.loop_count += 1
+                    # v4.5.15: simpan counter langsung.
+                    self._save_stats()
                 # Loop selesai satu putaran penuh -> ulang dari awal.
         finally:
             self.running = False
@@ -12053,7 +12168,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.13",
+        "version": "4.5.15",
         **snap,
     })
 

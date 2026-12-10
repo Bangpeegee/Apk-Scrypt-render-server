@@ -886,7 +886,7 @@ resmi (tidak ada API publik):**
   BUKAN tidak bisa dideteksi — jangan klaim 100% aman.** Nilai
   win_status kalah (1) BELUM terverifikasi dari bundle live (chunk
   game dimuat lazy, tidak ada di bundle homepage). Test server
-  494/494 PASS (termasuk 16 test baru v4.5.13), test APK 159/159
+  494/494 PASS (termasuk 16 test baru v4.5.13), test APK 159/159 PASS.
 - **v4.5.14 — backoff diperbaiki: cooldown=skip + backoff bisa diatur
   dari APK** (10 Des 2026, perintah NealZz 14:40 WIB "Perbaiki back
   off jgn lama. Buat bisa di atur di apk saja"). (A) Game yang
@@ -912,7 +912,26 @@ resmi (tidak ada API publik):**
   refresh token terenkripsi APK (max 1x/5 mnt) atau login ulang
   via Tab Web bila perlu.** Test server 501/501 PASS (termasuk
   7 test baru v4.5.14).
-  PASS.
+- **v4.5.15 — statistik kumulatif RollerCoin PERSISTEN** (10 Des 2026,
+  keluhan NealZz 16:29 WIB "trus reset", "gak tersimpan smua data
+  nya"). Akar masalah: `total_verified_games` / `total_verified_power`
+  / `loop_count` / `task_counts` / `game_levels` hanya field memori
+  `RollerCoinEngine` — TIDAK PERNAH disimpan ke file (tidak seperti
+  token sesi di `rollercoin_session.json`, v4.5.11); tiap redeploy /
+  restart proses, snapshot kembali 0 dan APK ikut menampilkan 0.
+  Perbaikan: file baru `rollercoin_stats.json` di DIREKTORI YANG SAMA
+  dengan file sesi (ikut Volume `/data` kalau dipasang, atau env
+  `ROLLERCOIN_SESSION_PATH`) — simpan atomik (tmp + `os.replace`,
+  mode 0600), muat di `__init__` (best-effort, file hilang/rusak =
+  mulai 0 tanpa crash); disimpan tiap game VERIFIED, tiap loop
+  selesai, dan tiap `_save_session`. TIDAK ADA token di file ini
+  (hanya angka). Lapis pengaman utama tetap high-water mark di APK
+  Admin v1.0.6 — tanpa Volume, file ini sama ephemeral-nya dengan
+  file sesi. String versi `GET /` diperbaiki ke `4.5.15` (selama ini
+  tertinggal di `4.5.13` walau kode sudah v4.5.14). Test server
+  507/507 PASS (termasuk 6 test baru v4.5.15).
+  **BELUM DI-DEPLOY — menunggu persetujuan NealZz (lihat
+  TEST-REPORT.md § v4.5.15).**
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**
