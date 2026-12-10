@@ -932,6 +932,23 @@ resmi (tidak ada API publik):**
   507/507 PASS (termasuk 6 test baru v4.5.15).
   **BELUM DI-DEPLOY — menunggu persetujuan NealZz (lihat
   TEST-REPORT.md § v4.5.15).**
+- **v4.5.18 — flag captcha nyangkut dibersihkan** (10 Des 2026,
+  perintah NealZz 21:31 WIB "Perbaiki semua yg masih eror"). Live
+  21:30 WIB: `needs_captcha` True + `blocked_reason` captcha padahal
+  status running + game VERIFIED terus. Akar: `_ensure_login` hanya
+  menyalakan flag saat login mati, cabang "login hidup" tidak pernah
+  membersihkannya. Perbaikan: `_clear_login_block()` tiap kali login
+  terkonfirmasi hidup; snapshot melaporkan `needs_captcha` = flag DAN
+  belum login; `last_token_death_reason` dibersihkan saat token hidup
+  lagi (refresh/impor/submit sukses). Koreksi diagnosis: snapshot
+  tidak pernah punya key `loop`/`verified_games` — key benar
+  `loop_count`/`total_verified_games` adalah angka hidup (live: 0 +
+  6), bukan None; widget mentok di 45 karena counter reset tiap
+  redeploy (tanpa Volume `/data`) + high-water mark APK. Test server
+  543/543 PASS (termasuk 8 test baru v4.5.18).
+  **Konsekuensi deploy: sama seperti biasa — redeploy membunuh loop +
+  menghapus state in-memory; NealZz harus login ulang via Tab Web +
+  "Pakai Login Ini" + START lagi.**
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

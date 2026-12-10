@@ -948,7 +948,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.17")
+        self.assertEqual(data["version"], "4.5.18")
 
 
 class TestHealth(unittest.TestCase):
@@ -2673,7 +2673,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.17")
+        self.assertEqual(data["version"], "4.5.18")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4398,7 +4398,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.17")
+        self.assertEqual(data["version"], "4.5.18")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5874,7 +5874,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.17")
+        self.assertEqual(data["version"], "4.5.18")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6935,7 +6935,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.17")
+        self.assertEqual(data["version"], "4.5.18")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -8598,7 +8598,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.17")
+        self.assertEqual(data["version"], "4.5.18")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -10018,6 +10018,176 @@ class TestRollerCoinWaryonoCaptcha(unittest.TestCase):
         self.assertFalse(any("captcha-status" in u
                              for _m, u in
                              client.session.calls))
+
+
+class TestRollerCoin4518CaptchaFlag(unittest.TestCase):
+    """v4.5.18 — flag captcha nyangkut + snapshot counter (live 10 Des
+    2026 21:30 WIB: needs_captcha True + blocked_reason captcha
+    padahal status running + game VERIFIED terus; widget mentok di 45
+    karena key snapshot yang dibaca parent salah — key benar
+    loop_count/total_verified_games adalah angka hidup, bukan None)."""
+
+    def setUp(self):
+        self._orig_enabled = server.Config.rollercaptcha_enabled
+        server.Config.rollercaptcha_enabled = False
+
+    def tearDown(self):
+        server.Config.rollercaptcha_enabled = self._orig_enabled
+
+    class _StubClient:
+        """Client stub: fetch_power + play_game tanpa network."""
+
+        def __init__(self, reads):
+            self._reads = list(reads)
+            self.last_total_power = None
+            self.last_games_power = None
+            self.last_miners_power = None
+            self.logged_in = True
+
+        def fetch_power(self):
+            if self._reads:
+                total, games = self._reads.pop(0)
+            else:
+                total, games = (self.last_total_power or 0.0,
+                                self.last_games_power or 0.0)
+            self.last_total_power = total
+            self.last_games_power = games
+            return (total, 0.0)
+
+        def play_game(self, game_id, stop_fn=None,
+                      score_pct=None, force_loss=False):
+            self.last_score = None
+            self.last_win_status = None
+            return ("ok", "diterima")
+
+    def test_snapshot_counters_are_live_ints(self):
+        # Error 1 (koreksi diagnosis): snapshot TIDAK PERNAH punya
+        # key "loop"/"verified_games" — key benar loop_count /
+        # total_verified_games, dan keduanya angka hidup dari memori
+        # engine (bukan None). Game VERIFIED -> counter naik dan
+        # snapshot ikut naik; loop_count 0 = putaran pertama belum
+        # selesai (bukan "0 palsu").
+        eng = server.RollerCoinEngine()
+        eng.client = self._StubClient([(0.0, 0.0), (1200.0, 1200.0)])
+        self.assertEqual(eng._play_one_game(1), "ok")
+        self.assertEqual(eng.total_verified_games, 1)
+        snap = eng.snapshot()
+        self.assertIsInstance(snap["loop_count"], int)
+        self.assertIsInstance(snap["total_verified_games"], int)
+        self.assertEqual(snap["total_verified_games"], 1)
+        self.assertEqual(snap["loop_count"], 0)
+        eng.total_verified_games = 6
+        self.assertEqual(eng.snapshot()["total_verified_games"], 6)
+
+    def test_ensure_login_clears_stale_captcha_flag(self):
+        # Akar Error 2: _ensure_login hanya MENYALAKAN flag saat
+        # login mati, tapi cabang "login hidup" tidak pernah
+        # membersihkannya — episode captcha yang pulih sendiri
+        # (refresh sukses di percobaan berikut) meninggalkan flag
+        # basi selamanya. Skenario persis live 21:30 WIB.
+        eng = server.RollerCoinEngine()
+        eng.client = self._StubClient([(51728.0, 10069.0)])
+        eng.needs_captcha = True
+        eng.blocked_reason = ("captcha verifikasi (klik-gambar "
+                              "hamster) sedang diwajibkan RollerCoin")
+        eng.blocked_task = "rollercoin-login"
+        eng.phase = "waiting_captcha"
+        self.assertTrue(eng._ensure_login())
+        self.assertFalse(eng.needs_captcha)
+        self.assertIsNone(eng.blocked_reason)
+        self.assertIsNone(eng.blocked_task)
+
+    def test_ensure_login_keeps_captcha_flag_when_really_needed(self):
+        # Kebalikan test di atas: login benar-benar mati + captcha
+        # diwajibkan -> flag HARUS nyala (perbaikan tidak boleh
+        # mematikan flag yang sah).
+        def handler(method, url, **kwargs):
+            if "captcha-status" in url:
+                return _rollercoin_api_json(ROLLERCOIN_CAPTCHA_REQUIRED)
+            return _rollercoin_api_json(
+                {"success": False, "error": "unauthorized"},
+                status_code=401)
+
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None, session=FakeSession(handler))
+        self.assertFalse(eng._ensure_login())
+        self.assertTrue(eng.needs_captcha)
+        self.assertEqual(eng.phase, "waiting_captcha")
+        self.assertEqual(eng.blocked_task, "rollercoin-login")
+
+    def test_snapshot_needs_captcha_false_when_logged_in(self):
+        # Sabuk pengaman kedua: walau flag internal basi True,
+        # snapshot melaporkan False saat sesi hidup — APK tidak boleh
+        # dipaksa ke /sign-in. Saat logout + flag nyala -> True.
+        eng = server.RollerCoinEngine()
+        eng.client = self._StubClient([(51728.0, 10069.0)])
+        eng.needs_captcha = True
+        snap = eng.snapshot()
+        self.assertTrue(snap["logged_in"])
+        self.assertFalse(snap["needs_captcha"])
+        eng.client.logged_in = False
+        self.assertTrue(eng.snapshot()["needs_captcha"])
+
+    def test_clear_login_block_preserves_game_block(self):
+        # _clear_login_block hanya membersihkan blokir LOGIN —
+        # blokir game ("rollercoin-game") tidak boleh ikut terhapus.
+        eng = server.RollerCoinEngine()
+        eng.client = self._StubClient([(51728.0, 10069.0)])
+        eng.needs_captcha = True
+        eng.blocked_reason = "game 8 blocked"
+        eng.blocked_task = "rollercoin-game"
+        self.assertTrue(eng._ensure_login())
+        self.assertFalse(eng.needs_captcha)
+        self.assertEqual(eng.blocked_task, "rollercoin-game")
+        self.assertEqual(eng.blocked_reason, "game 8 blocked")
+
+    def test_last_token_death_reason_cleared_on_refresh_success(self):
+        # Alasan basi "tidak ada refresh token" (dari fase sebelum
+        # login) harus hilang begitu token hidup lagi.
+        client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json({
+                    "success": True,
+                    "data": {"access_token": "new-access-1234567890",
+                             "refresh_token": "new-refresh-1234567890"}})))
+        client.refresh_token = "o" * 30
+        client.last_token_death_reason = ("refresh token gagal: "
+                                          "tidak ada refresh token")
+        self.assertTrue(client.refresh_access_token())
+        self.assertIsNone(client.last_token_death_reason)
+
+    def test_last_token_death_reason_cleared_on_import_success(self):
+        client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    ROLLERCOIN_POWER_OK if "user-power-data" in u
+                    else ROLLERCOIN_PROFILE_OK)))
+        client.last_token_death_reason = ("refresh token gagal: "
+                                          "tidak ada refresh token")
+        kind, _msg = client.import_web_session("a" * 30, "r" * 30)
+        self.assertEqual(kind, "ok")
+        self.assertIsNone(client.last_token_death_reason)
+
+    def test_last_token_death_reason_cleared_on_submit_code(self):
+        client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"access_token": "a" * 30,
+                              "refresh_token": "r" * 30,
+                              "csrf_token": "c" * 10}})))
+        client.user_id = 123
+        client.code_id = "cc-1"
+        client.last_token_death_reason = ("refresh token gagal: "
+                                          "tidak ada refresh token")
+        kind, _msg = client.submit_code("123456")
+        self.assertEqual(kind, "ok")
+        self.assertTrue(client.logged_in)
+        self.assertIsNone(client.last_token_death_reason)
 
 
 if __name__ == "__main__":

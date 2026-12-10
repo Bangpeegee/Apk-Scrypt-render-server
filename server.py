@@ -512,6 +512,32 @@ Python yang jalan di Render free tier:
     token_refresh_count, token_import_failed_count,
     last_token_death_reason (tanpa nilai token). Solver Waryono
     TIDAK diubah (kill-switch default 0 tetap).
+  - v4.5.18 (10 Des 2026): flag captcha nyangkut + alasan kematian
+    token basi (perintah NealZz 21:31 WIB "Perbaiki semua yg masih
+    eror"). Live 21:30 WIB: needs_captcha True + blocked_reason
+    captcha padahal status running + game VERIFIED terus. Akar
+    masalah: _ensure_login hanya MENYALAKAN flag saat login mati,
+    tapi cabang "login hidup" tidak pernah membersihkannya — episode
+    captcha yang pulih sendiri (refresh sukses di percobaan
+    berikut) meninggalkan flag basi selamanya, dan APK memakai flag
+    itu untuk memaksa Tab Web ke /sign-in. Perbaikan: (1)
+    _clear_login_block() dipanggil setiap kali login terkonfirmasi
+    hidup (_ensure_login 2 cabang + _restore_saved_session); hanya
+    blokir LOGIN yang dibersihkan, blokir game tidak disentuh. (2)
+    Snapshot melaporkan needs_captcha = flag internal DAN belum
+    login (sabuk pengaman — flag basi tidak sampai ke APK). (3)
+    last_token_death_reason dibersihkan saat token hidup lagi
+    (refresh sukses / impor sesi sukses / submit kode sukses) —
+    alasan "tidak ada refresh token" dari fase sebelum login tidak
+    lagi menyesatkan. KOREKSI DIAGNOSIS: snapshot TIDAK PERNAH punya
+    key "loop"/"verified_games" (key benar loop_count /
+    total_verified_games) — nilai live loop_count 0 +
+    total_verified_games 6 adalah angka hidup dari memori engine,
+    BUKAN None dan BUKAN regresi v4.5.17; widget mentok di 45 karena
+    counter server reset 0 tiap redeploy (tanpa Volume /data) +
+    high-water mark APK max(45, 6) = 45 — angka naik lagi begitu
+    server melewati 45. Logika game / P0 / solver / license / APK
+    TIDAK diubah.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -10385,6 +10411,9 @@ class RollerCoinClient:
             if data.get(key):
                 setattr(self, key, data[key])
         self.token_obtained_at = time.time()
+        # v4.5.18: login baru berhasil -> alasan kematian token lama
+        # basi.
+        self.last_token_death_reason = None
         return ("ok", "kode diterima — login RollerCoin berhasil.")
 
     def import_web_session(self, access_token, refresh_token,
@@ -10442,6 +10471,9 @@ class RollerCoinClient:
         self.csrf_token = probe.csrf_token
         self.token_obtained_at = probe.token_obtained_at
         self.logged_in = True
+        # v4.5.18: token Web terverifikasi + diadopsi -> alasan
+        # kematian token lama basi.
+        self.last_token_death_reason = None
         return ("ok", "sesi Web dipakai untuk bot — engine ikut login "
                       f"(power: {power if power is not None else '-'})")
 
@@ -10503,6 +10535,10 @@ class RollerCoinClient:
         self.token_obtained_at = time.time()
         # v4.5.17: hitung rotasi sukses (diagnostik umur sesi).
         self.token_refresh_count += 1
+        # v4.5.18: token hidup lagi -> alasan kematian token yang
+        # lama basi (mis. "tidak ada refresh token" dari fase
+        # sebelum login) — jangan biarkan menyesatkan.
+        self.last_token_death_reason = None
         return True
 
     def access_token_expires_in(self):
@@ -11172,6 +11208,29 @@ class RollerCoinEngine:
         with self.lock:
             self.phase = phase
 
+    def _clear_login_block(self):
+        """Bersihkan status blokir LOGIN yang basi (v4.5.18).
+
+        needs_captcha / blocked_reason / blocked_task hanya bermakna
+        saat engine BENAR-BENAR butuh captcha/kode untuk lanjut.
+        Begitu login terkonfirmasi hidup (fetch_power lolos, sesi
+        tersimpan pulih, game terverifikasi), ketiganya harus bersih
+        — kalau tidak, flag nyangkut True sementara game jalan dan
+        APK memaksa Tab Web ke /sign-in walau sesi hidup (live 10 Des
+        2026 21:30 WIB: needs_captcha True + blocked_reason captcha
+        padahal status running + VERIFIED terus). Akarnya:
+        _ensure_login hanya MENYALAKAN flag saat login mati, tapi
+        cabang "login hidup" tidak pernah membersihkannya — jadi
+        episode captcha yang pulih sendiri (refresh sukses pada
+        percobaan berikutnya) meninggalkan flag basi selamanya.
+        Hanya membersihkan blokir LOGIN ("rollercoin-login"); blokir
+        game ("rollercoin-game") tidak disentuh."""
+        with self.lock:
+            self.needs_captcha = False
+            if self.blocked_task in (None, "rollercoin-login"):
+                self.blocked_reason = None
+                self.blocked_task = None
+
     def _set_power(self, power, balance, games_power=None,
                    miners_power=None):
         with self.lock:
@@ -11413,6 +11472,8 @@ class RollerCoinEngine:
             self._set_power(power, balance, client.last_games_power,
                             client.last_miners_power)
             self._save_session()
+            # v4.5.18: sesi hidup lagi -> blokir login basi dibersihkan.
+            self._clear_login_block()
             self.emit("RollerCoin: sesi tersimpan dipulihkan — login "
                       "tanpa kode baru.")
             return True
@@ -11828,8 +11889,11 @@ class RollerCoinEngine:
         power, balance = client.fetch_power()
         if client.logged_in:
             # Login hidup -> throttle solver direset (episode captcha
-            # berikutnya mulai bersih).
+            # berikutnya mulai bersih) DAN status blokir login yang
+            # basi dibersihkan (v4.5.18: flag captcha dari episode
+            # sebelumnya tidak boleh nyangkut saat sesi sudah hidup).
             self._captcha_solver_next_retry_at = 0.0
+            self._clear_login_block()
             self._set_power(power, balance, client.last_games_power,
                             client.last_miners_power)
             return True
@@ -11870,6 +11934,10 @@ class RollerCoinEngine:
             return False
         power, balance = client.fetch_power()
         if client.logged_in:
+            # v4.5.18: login terkonfirmasi sesudah kode -> blokir
+            # login basi (mis. captcha dari percobaan sebelumnya)
+            # dibersihkan, seperti cabang login-hidup di atas.
+            self._clear_login_block()
             self._set_power(power, balance, client.last_games_power,
                             client.last_miners_power)
             self._save_session()
@@ -12282,14 +12350,21 @@ class RollerCoinEngine:
                 counts = self.task_counts.get(gid, {})
                 info["verified"] = counts.get("verified", 0)
                 games[str(gid)] = info
+            # v4.5.18: kebutuhan captcha di snapshot diturunkan dari
+            # keadaan saat ini — captcha hanya relevan saat auth;
+            # kalau sesi hidup, flag internal yang basi tidak boleh
+            # sampai ke APK (APK memakainya untuk mengarahkan Tab Web
+            # ke /sign-in — flag basi = Tab Web dipaksa login walau
+            # sesi hidup).
+            snap_logged_in = bool(
+                self.client is not None and self.client.logged_in)
             return {
                 "module": "rollercoin",
                 "health": health,
                 "enabled": self.enabled,
                 "running": self.running,
                 "status": self.phase,
-                "logged_in": bool(self.client is not None
-                                  and self.client.logged_in),
+                "logged_in": snap_logged_in,
                 "configured": self.configured,
                 "email": self.email_masked,
                 "power_ghs": self.power,
@@ -12343,7 +12418,8 @@ class RollerCoinEngine:
                 "reward_unit_note": ROLLERCOIN_REWARD_UNIT_NOTE,
                 "blocked_reason": self.blocked_reason,
                 "blocked_task": self.blocked_task,
-                "needs_captcha": self.needs_captcha,
+                "needs_captcha": (self.needs_captcha
+                                  and not snap_logged_in),
                 "waiting_code": self.phase == "waiting_code",
                 # v4.5.17: diagnostik umur sesi (counter ringan di
                 # client — reset tiap restart proses, TIDAK PERNAH
@@ -12443,7 +12519,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.17",
+        "version": "4.5.18",
         **snap,
     })
 

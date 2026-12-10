@@ -2375,3 +2375,26 @@ v1.0.5, grafik Total Power dilingkari merah).
   Tab Web lalu "Pakai Login Ini").
 - Langkah manual (opsional, 1x, disarankan): supaya file sesi + stats selamat dari redeploy TANPA
   mengandalkan HP — di Railway dashboard: service -> Volumes -> New Volume -> mount path `/data`.
+
+## v4.5.18 — Flag captcha nyangkut + alasan kematian token basi (10 Des 2026)
+
+Perintah NealZz 21:31 WIB: "Perbaiki semua yg masih eror".
+
+### Temuan live (21:30 WIB, v4.5.17)
+- Snapshot: `running: True`, `logged_in: True`, game VERIFIED terus (Flappy Rocket +2541 jam 21:28, Crypto Hamster +5807 jam 21:30) — TAPI `needs_captcha: True`, `blocked_reason` = "captcha verifikasi (klik-gambar hamster) sedang diwajibkan...", `blocked_task: "rollercoin-login"`, `last_token_death_reason: "refresh token gagal: tidak ada refresh token"`.
+- KOREKSI DIAGNOSIS Error 1: `loop: None, verified_games: None` dari pengecekan sebelumnya adalah SALAH BACA KEY — snapshot tidak pernah punya key `loop`/`verified_games`. Key benar: `loop_count: 0` (benar — putaran pertama belum selesai, 8/15 game) dan `total_verified_games: 6` (angka hidup dari memori engine, bertambah tiap VERIFIED). BUKAN regresi v4.5.17. Widget mentok di 45 = counter server reset 0 tiap redeploy (tanpa Volume `/data`) + high-water mark APK `max(45, 6)` = 45; naik lagi begitu server melewati 45. APK membaca key yang benar (`ServerClient.kt:480-481`).
+
+### Akar masalah Error 2 (nyata, di kode)
+- `_ensure_login()`: saat login mati, `request_code` -> needs_captcha menyalakan `needs_captcha=True` + `blocked_reason`/`blocked_task`; tapi cabang "login hidup" (early return sesudah `fetch_power`) hanya mereset throttle solver — TIDAK PERNAH membersihkan ketiganya. Episode captcha yang pulih sendiri (refresh sukses di percobaan 30-detik berikut) meninggalkan flag basi selamanya. APK memakai flag itu untuk mengarahkan Tab Web ke `/sign-in` — Tab Web dipaksa login walau sesi hidup.
+- `last_token_death_reason` hanya pernah diisi saat gagal, tidak pernah dibersihkan saat sukses — "tidak ada refresh token" itu dari fase sebelum login (engine start tanpa token).
+
+### Perbaikan server (`server.py`)
+- Baru: `RollerCoinEngine._clear_login_block()` — bersihkan `needs_captcha` + (hanya bila `blocked_task` None/`"rollercoin-login"`) `blocked_reason`/`blocked_task`; blokir game tidak disentuh. Dipanggil di `_ensure_login` (2 cabang login-hidup) dan `_restore_saved_session` (sukses).
+- Snapshot: `"needs_captcha": self.needs_captcha and not snap_logged_in` (sabuk pengaman — flag basi tidak sampai ke APK); `"logged_in"` memakai variabel yang sama.
+- `RollerCoinClient`: `last_token_death_reason = None` saat refresh sukses, impor sesi Web sukses, dan submit kode sukses.
+- Logika game / P0 v4.5.17 / solver Waryono / license / APK TIDAK diubah. String versi `GET /` diperbaiki `4.5.17` -> `4.5.18`.
+- Test baru v4.5.18 (8, total 543): `test_snapshot_counters_are_live_ints`, `test_ensure_login_clears_stale_captcha_flag`, `test_ensure_login_keeps_captcha_flag_when_really_needed`, `test_snapshot_needs_captcha_false_when_logged_in`, `test_clear_login_block_preserves_game_block`, `test_last_token_death_reason_cleared_on_refresh_success`, `test_last_token_death_reason_cleared_on_import_success`, `test_last_token_death_reason_cleared_on_submit_code`.
+- Verifikasi lokal: `.venv/bin/python -m unittest test_server` -> **543/543 PASS**.
+
+### Deploy
+- (diisi setelah push + verifikasi live)
