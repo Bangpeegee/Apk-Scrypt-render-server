@@ -408,6 +408,39 @@ Python yang jalan di Render free tier:
     error DNS tidak lagi dilabeli "modul belum terpasang",
     dan Loop kini memakai loop_count dari server (sebelumnya
     selalu 0 — "data pada nol").
+  - v4.5.13 (10 Des 2026): perbaikan sesi Tab Web cepat habis +
+    anti-detect manual (RALAT NealZz 06:07 WIB — SATU persentase
+    manual, BUKAN mode event/normal). Akar penyebab TERBUKTI
+    (screenshot 05:44 WIB = 2 menit setelah refresh engine
+    22:42:10 UTC): refresh token dirotasi — engine dan WebView
+    berebut satu pasang token; refresh proaktif engine sebelum tiap
+    game bikin token WebView basi -> API 401 -> clearTokens() ->
+    logout. localStorage WebView persisten (domStorageEnabled=true),
+    bukan masalah storage. PAGE NOT FOUND muncul karena SPA
+    RollerCoin punya route catch-all [...notFound] — pathname
+    berawalan prefix proxy (/rollercoin/web...) tidak cocok route
+    apa pun. Perbaikan: (A) endpoint baru POST /rollercoin/control
+    {"action": "get_session_tokens"} (dilindungi STATUS_TOKEN sama
+    seperti action control lain; token TIDAK PERNAH masuk GET /
+    snapshot) — APK membaca token engine tiap poll 10 dtk dan
+    menulis pasangan segar ke localStorage WebView + salinan
+    SecureStore kalau beda; (B) penjaga 404 di APK (judul
+    "404 | RollerCoin.com" / teks "PAGE NOT FOUND" + URL
+    /rollercoin/web -> /rollercoin/web/game kalau login, atau
+    /sign-in kalau tidak; muatan awal Tab Web langsung ke
+    /rollercoin/web/game saat engine login); (C) refresh_access_token
+    mencatat "refresh_token rotated: yes/no" (bandingkan token lama
+    vs baru, TANPA nilai token). Anti-detect: SATU persentase skor
+    manual yang diatur user (50-100%, default 85%) — server memakai
+    itu untuk SEMUA game (tidak ada deteksi event, tidak ada mode
+    event/normal); skor = skor_maks_level x persentase, diacak
+    sedikit +/-2% di sekitarnya; jeda antar game acak 10-60 dtk
+    (rentang bisa diatur user, default 10-60); urutan 15 game
+    di-shuffle tiap loop (semua game ON tepat 1x per loop).
+    Verifikasi power tetap delta power — reward yang diharapkan ikut
+    menyesuaikan persentase (skor/5). BATAS JUJUR: ini hanya membuat
+    pola lebih manusiawi, BUKAN tidak bisa dideteksi — jangan klaim
+    anti-detect 100% aman.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -9695,6 +9728,130 @@ def rollercoin_reward_at_level(game_id, level):
     return score // 5
 
 
+# Anti-detect manual (v4.5.13, RALAT NealZz 10 Des 2026 06:07 WIB:
+# "buatkan saja ad seting manual mau di brp persen").
+# SATU persentase skor manual yang diatur user di Pengaturan APK —
+# TIDAK ADA mode event/normal, TIDAK ADA deteksi event otomatis.
+# Default 85% (di bawah 100% supaya tidak sekonsisten mesin, tapi
+# tetap dekat maksimal); rentang yang diizinkan 50-100%.
+ROLLERCOIN_SCORE_PCT_DEFAULT = 85
+ROLLERCOIN_SCORE_PCT_MIN = 50
+ROLLERCOIN_SCORE_PCT_MAX = 100
+# Jitter kecil di sekitar persentase manual (+/-2%) supaya skor
+# tidak persis sama tiap game — tetap dalam kendali persentase
+# user, BUKAN acak lebar 70-85%.
+ROLLERCOIN_SCORE_JITTER_PCT = 2.0
+# Jeda antar game diacak dalam rentang ini (v4.5.13, dulu 5-15 dtk
+# tetap); rentang bisa diatur user, default 10-60 dtk, jeda tetap
+# ada (tidak pernah 0 dtk).
+ROLLERCOIN_DELAY_MIN_DEFAULT_S = 10.0
+ROLLERCOIN_DELAY_MAX_DEFAULT_S = 60.0
+
+
+def rollercoin_clamp_score_pct(pct):
+    """Persentase skor manual -> int dalam 50-100 (v4.5.13).
+    Nilai tidak valid / di luar rentang dijepit; None / bukan angka
+    -> default 85."""
+    try:
+        value = int(float(pct))
+    except (TypeError, ValueError):
+        return ROLLERCOIN_SCORE_PCT_DEFAULT
+    return max(ROLLERCOIN_SCORE_PCT_MIN,
+               min(ROLLERCOIN_SCORE_PCT_MAX, value))
+
+
+def rollercoin_adjusted_score(max_score, pct, jitter_pct=None):
+    """Skor yang dikirim untuk satu game (v4.5.13): skor maks level
+    itu x persentase manual user, diacak sedikit +/-jitter_pct di
+    sekitar persentase itu (default 2%). -> int >= 1.
+    Contoh: maks 6000, pct 85 -> ~5100 (4998-5220). pct 100 -> ~6000.
+    Power yang diberikan RollerCoin = skor/5, jadi reward yang
+    diharapkan ikut menyesuaikan persentase (lihat _play_one_game)."""
+    if jitter_pct is None:
+        jitter_pct = ROLLERCOIN_SCORE_JITTER_PCT
+    pct_eff = rollercoin_clamp_score_pct(pct)
+    try:
+        jitter = float(jitter_pct)
+    except (TypeError, ValueError):
+        jitter = ROLLERCOIN_SCORE_JITTER_PCT
+    pct_eff = pct_eff + random.uniform(-abs(jitter), abs(jitter))
+    pct_eff = max(1.0, min(100.0, pct_eff))
+    return max(1, int(round((max_score or 0) * pct_eff / 100.0)))
+
+
+def rollercoin_shuffle_games(game_ids):
+    """Urutan game satu loop, diacak (v4.5.13): tiap loop baru urutan
+    15 game di-shuffle; semua game yang diberikan tetap muncul tepat
+    1x (tidak ada yang kelewat / dobel). -> list baru (input tidak
+    diubah)."""
+    order = list(game_ids)
+    random.shuffle(order)
+    return order
+
+
+# Kalah disengaja (v4.5.13, permintaan NealZz 10 Des 2026 06:08 WIB:
+# "Main game jgn win trus yaa, ada kalah ny juga"). Manusia tidak
+# menang 100% terus — sebagian kecil game sengaja dibuat KALAH
+# supaya polanya tidak sempurna. Peluang kalah BISA DIATUR user
+# (seperti persentase skor manual), default 15%, rentang 0-30%
+# (jangan terlalu sering — power game jadi tidak ada gunanya).
+ROLLERCOIN_LOSE_PCT_DEFAULT = 15
+ROLLERCOIN_LOSE_PCT_MIN = 0
+ROLLERCOIN_LOSE_PCT_MAX = 30
+# Skor game yang kalah: sengaja RENDAH, 5-15% dari skor maks level
+# itu (acak dalam rentang itu) — seperti main yang buruk, bukan
+# seperti mesin yang selalu sempurna. win_status yang dikirim = 1
+# (kalah; 3 = menang — satu-satunya nilai yang terdokumentasi dari
+# bundle adalah 3=menang, lihat _game_finish).
+# BATAS JUJUR: nilai win_status=1 sebagai "kalah" BELUM terverifikasi
+# dari bundle live — chunk game RollerCoin dimuat lazy saat masuk
+# game dan TIDAK ADA di bundle homepage (dicek 10 Des 2026: tidak
+# ada "win_status"/"user_game_id" di 17 chunk homepage), jadi nilai
+# kalah pastinya belum bisa dipastikan tanpa trace live. Kalau
+# RollerCoin menolak finish itu, game tersebut TETAP tercatat kalah
+# (bukan VERIFIED, bukan gagal yang memicu backoff) — hasil akhirnya
+# sama: tidak ada reward penuh dari game itu.
+ROLLERCOIN_LOSE_SCORE_MIN_PCT = 5
+ROLLERCOIN_LOSE_SCORE_MAX_PCT = 15
+ROLLERCOIN_WIN_STATUS_WIN = 3
+ROLLERCOIN_WIN_STATUS_LOSE = 1
+
+
+def rollercoin_clamp_lose_pct(pct):
+    """Peluang kalah manual -> int dalam 0-30 (v4.5.13).
+    Nilai tidak valid / di luar rentang dijepit; None / bukan angka
+    -> default 15."""
+    try:
+        value = int(float(pct))
+    except (TypeError, ValueError):
+        return ROLLERCOIN_LOSE_PCT_DEFAULT
+    return max(ROLLERCOIN_LOSE_PCT_MIN,
+               min(ROLLERCOIN_LOSE_PCT_MAX, value))
+
+
+def rollercoin_lose_score(max_score):
+    """Skor untuk game yang sengaja kalah (v4.5.13): 5-15% dari skor
+    maks level itu, acak. -> int >= 1."""
+    pct = random.uniform(ROLLERCOIN_LOSE_SCORE_MIN_PCT,
+                         ROLLERCOIN_LOSE_SCORE_MAX_PCT)
+    return max(1, int(round((max_score or 0) * pct / 100.0)))
+
+
+def rollercoin_decide_loss(lose_pct):
+    """Acak apakah game ini sengaja kalah (v4.5.13): True dengan
+    peluang lose_pct% (0% = tidak pernah kalah, 30% = paling sering).
+    Satu roll per game, independen antar game."""
+    try:
+        pct = float(lose_pct)
+    except (TypeError, ValueError):
+        pct = ROLLERCOIN_LOSE_PCT_DEFAULT
+    if pct <= 0:
+        return False
+    if pct >= 100:
+        return True
+    return random.random() < pct / 100.0
+
+
 # Durasi permainan (detik) per game level 1 — dari daftar game bundle
 # (field `time` / setTime) + scene Phaser (gameTime). Dipakai sebagai
 # jeda start -> finish supaya delta waktu masuk akal; Coin Click 40 dtk.
@@ -9786,6 +9943,13 @@ ROLLERCOIN_UNVERIFIED = [
      "reason": "Refresh sesi dilakukan dengan membuka ulang "
                "user-power-data; endpoint refresh khusus belum "
                "terverifikasi."},
+    {"key": "anti-detect",
+     "reason": "Anti-detect v4.5.13 HANYA membuat pola lebih manusiawi "
+               "(skor = maks x persentase manual user +/-2%, jeda acak "
+               "10-60 dtk, urutan di-shuffle, sebagian kecil game sengaja "
+               "kalah) — BUKAN jaminan tidak terdeteksi. Nilai win_status "
+               "kalah (1) BELUM terverifikasi dari bundle live (chunk game "
+               "dimuat lazy). Login tetap dari IP datacenter Railway."},
     {"key": "web-proxy-spa",
      "reason": "Proxy Tab Web (/rollercoin/web + route origin /api, "
                "/locales, /static, /fav, /pwa, /_next) meneruskan "
@@ -9903,6 +10067,11 @@ class RollerCoinClient:
         # memakainya untuk verifikasi + snapshot, tanpa WS ulang.
         # {} = belum pernah main / belum diketahui (bukan Lv1).
         self.game_levels = {}
+        # v4.5.13: skor + win_status TERAKHIR yang dikirim
+        # (play_game) — engine memakainya untuk menghitung reward
+        # yang diharapkan (skor/5) + mencatat kalah/menang.
+        self.last_score = None
+        self.last_win_status = None
 
     # -- HTTP dasar ------------------------------------------------------
     def _api(self, method, path, json_body=None, timeout=25, auth=True):
@@ -10120,8 +10289,16 @@ class RollerCoinClient:
                       "tidak membawa access_token baru.")
             return False
         self.access_token = new_access
-        if data.get("refresh_token"):
-            self.refresh_token = data["refresh_token"]
+        # v4.5.13: catat ROTASI refresh token — bandingkan token lama
+        # vs baru, TANPA nilai token: "refresh_token rotated: yes/no".
+        # Ini bukti apakah refresh engine yang bikin token WebView
+        # basi (akar penyebab sesi Tab Web cepat habis).
+        new_refresh = data.get("refresh_token")
+        rotated = bool(new_refresh) and new_refresh != self.refresh_token
+        if new_refresh:
+            self.refresh_token = new_refresh
+        self.emit("RollerCoin: refresh_token rotated: "
+                  + ("yes" if rotated else "no"))
         self.token_obtained_at = time.time()
         return True
 
@@ -10461,16 +10638,22 @@ class RollerCoinClient:
                              "dari RollerCoin.")
         return ("ok", val.get("power"))
 
-    def play_game(self, game_id, level=1, stop_fn=None):
+    def play_game(self, game_id, level=1, stop_fn=None, score_pct=None,
+                  force_loss=False):
         """Mainkan satu game penuh seperti client web:
         WS connect -> games_data (level + cool_down) -> start ->
         tunggu durasi game -> finish -> tunggu accepted.
         -> ("ok", detail) | ("blocked", alasan) | ("error", alasan).
         "ok" di sini baru berarti submit DITERIMA RollerCoin;
         VERIFIED/UNVERIFIED diputuskan engine dari DELTA POWER
-        (lihat _play_one_game). Skor yang dikirim = skor MAKSIMUM
-        level itu (Se[game][level] — persis seperti menang sempurna
-        di client: semua koin/poin didapat), win_status 3 (menang).
+        (lihat _play_one_game) — KECUALI game yang sengaja kalah
+        (force_loss): itu dicatat "lost", bukan VERIFIED.
+        Skor yang dikirim (v4.5.13, persentase manual user):
+        skor maks level itu x persentase manual (+/-2%), win_status
+        3 (menang). Kalau force_loss: skor RENDAH (5-15% dari maks)
+        + win_status 1 (kalah) — lihat ROLLERCOIN_LOSE_* (nilai
+        kalah 1 BELUM terverifikasi dari bundle; kalau RollerCoin
+        menolak finish itu, game tetap tercatat kalah).
         Jeda start -> finish = durasi nominal game supaya delta
         waktu masuk akal; stop_fn() True = berhenti (Stop dari APK).
         TIDAK ADA skor yang dikirim sebelum encode terbukti di sini —
@@ -10550,8 +10733,22 @@ class RollerCoinClient:
             # v4.5.12: level ASLI dari game_start_response disimpan —
             # engine + snapshot memakainya (bukan asumsi Lv1).
             self.game_levels[game_id] = lvl
-            score = ROLLERCOIN_SCORE_MAX[game_id].get(lvl) or \
+            # v4.5.13: skor = maks level x persentase manual user
+            # (+/-2%); game yang sengaja kalah = skor rendah 5-15%
+            # + win_status 1 (bukan 3).
+            max_score = ROLLERCOIN_SCORE_MAX[game_id].get(lvl) or \
                 ROLLERCOIN_SCORE_MAX[game_id][1]
+            if force_loss:
+                score = rollercoin_lose_score(max_score)
+                win_status = ROLLERCOIN_WIN_STATUS_LOSE
+            else:
+                score = rollercoin_adjusted_score(
+                    max_score,
+                    ROLLERCOIN_SCORE_PCT_DEFAULT
+                    if score_pct is None else score_pct)
+                win_status = ROLLERCOIN_WIN_STATUS_WIN
+            self.last_score = score
+            self.last_win_status = win_status
             duration = ROLLERCOIN_GAME_DURATION_S.get(game_id, 40)
             end = time.time() + duration
             last_ping = 0.0
@@ -10612,7 +10809,7 @@ class RollerCoinClient:
                     pass
                 ws = ws2
             kind, result = self._game_finish(ws, uid, game_id,
-                                             user_game_id, score, 3)
+                                             user_game_id, score, win_status)
             if kind != "ok" and "Not authorized" in str(result):
                 # v4.5.10: finish ditolak 401 padahal start lolos
                 # (game 8 Coin Flip, 15:28:46 WIB) — refresh +
@@ -10630,7 +10827,7 @@ class RollerCoinClient:
                                   "(token kedaluwarsa) — refresh + "
                                   "coba lagi lewat WS baru.")
                         kind, result = self._game_finish(
-                            ws, uid, game_id, user_game_id, score, 3)
+                            ws, uid, game_id, user_game_id, score, win_status)
             if kind != "ok" and \
                     "tidak ada game_finished_accepted" in str(result):
                 # v4.5.8: finish tidak terjawab kemungkinan WS mati
@@ -10646,11 +10843,14 @@ class RollerCoinClient:
                     self.emit(f"RollerCoin: finish {name} tidak "
                               "terjawab — coba lagi lewat WS baru.")
                     kind, result = self._game_finish(
-                        ws, uid, game_id, user_game_id, score, 3)
+                        ws, uid, game_id, user_game_id, score, win_status)
             if kind != "ok":
                 return (kind, result)
+            outcome_note = (" (KALAH disengaja — skor rendah)"
+                            if force_loss else "")
             return ("ok", f"{name}: hasil diterima RollerCoin "
-                          f"(skor {score}, power WS: {result})")
+                          f"(skor {score}, power WS: {result})"
+                          f"{outcome_note}")
         finally:
             try:
                 ws.close()
@@ -10710,6 +10910,19 @@ class RollerCoinEngine:
         # diisi tiap play_game) — {} = belum diketahui, tampil
         # "Lv —" di APK, bukan Lv1 palsu.
         self.game_levels = {}
+        # v4.5.13: anti-detect manual (diatur user di Pengaturan APK,
+        # dikirim via /rollercoin/control action=set_anti_detect).
+        # SATU persentase skor manual (50-100%, default 85%) — tidak
+        # ada mode event/normal; peluang kalah (0-30%, default 15%);
+        # jeda antar game acak (default 10-60 dtk).
+        self.score_pct = ROLLERCOIN_SCORE_PCT_DEFAULT
+        self.lose_pct = ROLLERCOIN_LOSE_PCT_DEFAULT
+        self.delay_min_s = ROLLERCOIN_DELAY_MIN_DEFAULT_S
+        self.delay_max_s = ROLLERCOIN_DELAY_MAX_DEFAULT_S
+        # Urutan game loop yang sedang berjalan (di-shuffle tiap
+        # loop) — tampil di snapshot + log supaya terlihat.
+        self.loop_order = []
+        self.total_lost_games = 0
 
     # -- log & state ------------------------------------------------------
     def emit(self, text):
@@ -11060,6 +11273,70 @@ class RollerCoinEngine:
         return (True, f"{name}: {state} "
                       f"({len(self.enabled_games)}/15 aktif).")
 
+    def set_anti_detect(self, score_pct=None, lose_pct=None,
+                        delay_min_s=None, delay_max_s=None):
+        """Atur anti-detect manual dari APK (v4.5.13,
+        /rollercoin/control action=set_anti_detect).
+        - score_pct: persentase skor manual user (50-100%, default
+          85) — dipakai SEMUA game, tidak ada mode event/normal.
+        - lose_pct: peluang tiap game sengaja KALAH (0-30%, default
+          15) — game kalah = skor rendah 5-15% + win_status 1.
+        - delay_min_s / delay_max_s: rentang jeda acak antar game
+          (detik, default 10-60; min dijepit 1-300, max dijepit
+          min-300). Nilai yang tidak diberikan (None) tidak diubah.
+        -> (ok, pesan). Disimpan di engine (in-memory); hilang saat
+        redeploy — APK mengirim ulang pengaturannya tiap poll kalau
+        berbeda (lihat MainActivity)."""
+        with self.lock:
+            if score_pct is not None:
+                self.score_pct = rollercoin_clamp_score_pct(score_pct)
+            if lose_pct is not None:
+                self.lose_pct = rollercoin_clamp_lose_pct(lose_pct)
+            if delay_min_s is not None or delay_max_s is not None:
+                try:
+                    new_min = float(delay_min_s) \
+                        if delay_min_s is not None else self.delay_min_s
+                except (TypeError, ValueError):
+                    new_min = self.delay_min_s
+                try:
+                    new_max = float(delay_max_s) \
+                        if delay_max_s is not None else self.delay_max_s
+                except (TypeError, ValueError):
+                    new_max = self.delay_max_s
+                new_min = max(1.0, min(300.0, new_min))
+                new_max = max(new_min, min(300.0, new_max))
+                self.delay_min_s = new_min
+                self.delay_max_s = new_max
+            msg = (f"Anti-detect: skor {self.score_pct}%, kalah "
+                   f"{self.lose_pct}%, jeda {self.delay_min_s:.0f}-"
+                   f"{self.delay_max_s:.0f} dtk.")
+        self.emit(f"RollerCoin: {msg}")
+        return (True, msg)
+
+    def get_session_tokens(self):
+        """Ambil pasangan token engine untuk sinkronisasi ke Tab Web
+        (v4.5.13, /rollercoin/control action=get_session_tokens).
+        Dipakai APK tiap poll status: kalau token WebView beda dengan
+        token engine (refresh engine merotasi token), APK menulis
+        pasangan segar ke localStorage WebView + salinan SecureStore.
+        Token HANYA keluar lewat endpoint control ini (dilindungi
+        STATUS_TOKEN sama seperti action lain) — TIDAK PERNAH masuk
+        GET / snapshot atau log. -> (ok, dict/pesan)."""
+        client = self._get_client()
+        with self.lock:
+            if not getattr(client, "logged_in", False):
+                return (False, "Engine belum login — tidak ada sesi "
+                               "yang bisa disinkronkan ke Tab Web.")
+            if not client.access_token or not client.refresh_token:
+                return (False, "Engine login tapi token tidak terbaca "
+                               "— login ulang di Tab Web lalu tekan "
+                               "'Pakai Login Ini'.")
+            return (True, {
+                "access_token": client.access_token,
+                "refresh_token": client.refresh_token,
+                "csrf_token": client.csrf_token,
+            })
+
     def start(self):
         """Jalur boot (ROLLERCOIN_ENABLED=1). Tidak jalan kalau email
         kosong — phase idle + pesan, bukan crash."""
@@ -11163,9 +11440,9 @@ class RollerCoinEngine:
             return False
         return True
 
-    def _play_one_game(self, game_id):
+    def _play_one_game(self, game_id, force_loss=False):
         """Mainkan 1 game + verifikasi delta power.
-        -> "ok" | "unverified" | "failed" | "blocked".
+        -> "ok" | "unverified" | "failed" | "blocked" | "lost".
 
         Metrik verifikasi (v4.5.7): delta power GAMES dulu
         (last_games_power dari user-power-data — hanya berubah saat
@@ -11175,7 +11452,21 @@ class RollerCoinEngine:
         lebih besar dari reward (>100x), itu pertanda satuan power
         tidak cocok (mis. mentah H/s vs reward Gh/s) — JANGAN
         klaim VERIFIED, laporkan sebagai UNVERIFIED dengan alasan
-        satuan."""
+        satuan.
+
+        v4.5.13: skor yang dikirim = skor maks level x persentase
+        manual user (play_game, via client.last_score) — reward yang
+        diharapkan = skor/5, BUKAN lagi reward level penuh. Game yang
+        sengaja kalah (force_loss=True): submit skor rendah +
+        win_status 1; hasilnya dicatat "lost" (JUJUR — bukan
+        VERIFIED, bukan gagal): tidak menambah total_verified,
+        tidak menambah consecutive_fails (tidak memicu backoff),
+        dan loop lanjut ke game berikut. Kalau submit kalah itu
+        DITOLAK RollerCoin (mis. win_status 1 belum terverifikasi),
+        hasilnya tetap "lost" — tidak ada reward penuh dari game
+        itu, sama seperti kalah beneran. Pengecualian: masalah
+        LOGIN ("belum login"/"Not authorized") dan "blocked" tetap
+        ditangani seperti biasa — sesi mati bukan kalah."""
         name = ROLLERCOIN_GAME_NAMES.get(game_id, f"game {game_id}")
         client = self._get_client()
         # v4.5.12: reward yang diverifikasi = reward LEVEL ASLI akun
@@ -11194,11 +11485,22 @@ class RollerCoinEngine:
         else:
             metric_before = power_before
             metric_name = "total"
+        # v4.5.13: reset skor terakhir — kalau play_game gagal
+        # sebelum start, last_score basi dari game sebelumnya JANGAN
+        # dipakai untuk menghitung `reported`.
+        client.last_score = None
+        client.last_win_status = None
         kind, detail = client.play_game(
-            game_id, stop_fn=lambda: self.stop_event.is_set())
+            game_id, stop_fn=lambda: self.stop_event.is_set(),
+            score_pct=self.score_pct, force_loss=force_loss)
         _lvl = self._sync_game_level(game_id)
         if _lvl is not None:
             reported = rollercoin_reward_at_level(game_id, _lvl)
+        # v4.5.13: reward yang diharapkan = skor yang BENAR-BENAR
+        # dikirim / 5 (skor sudah dikali persentase manual / skor
+        # rendah kalau kalah) — bukan reward level penuh.
+        if client.last_score is not None:
+            reported = client.last_score // 5
         if kind == "error" and ("belum login" in detail or
                                 "Not authorized" in detail):
             # v4.5.8: gagal "belum login" di tengah loop sering hanya
@@ -11214,10 +11516,14 @@ class RollerCoinEngine:
                 if client.logged_in:
                     kind, detail = client.play_game(
                         game_id,
-                        stop_fn=lambda: self.stop_event.is_set())
+                        stop_fn=lambda: self.stop_event.is_set(),
+                        score_pct=self.score_pct,
+                        force_loss=force_loss)
                     _lvl = self._sync_game_level(game_id)
                     if _lvl is not None:
                         reported = rollercoin_reward_at_level(game_id, _lvl)
+                    if client.last_score is not None:
+                        reported = client.last_score // 5
                     # Token hasil refresh (termasuk refresh_token
                     # yang dirotasi) disimpan supaya selamat dari
                     # restart engine dalam satu container.
@@ -11233,6 +11539,36 @@ class RollerCoinEngine:
             # tidak pernah berisi hasil game.
             self.emit(f"RollerCoin: {detail}")
             return "blocked"
+        if force_loss and kind in ("ok", "error"):
+            # v4.5.13: game kalah disengaja — masalah login sudah
+            # ditangani di atas (masih "belum login"/"Not authorized"
+            # setelah retry = sesi mati, BUKAN kalah — jatuh ke
+            # penanganan error biasa di bawah). Selain itu: submit
+            # diterima ATAU ditolak RollerCoin -> tetap "lost".
+            if kind == "error" and ("belum login" in detail or
+                                    "Not authorized" in detail):
+                pass
+            else:
+                self.total_lost_games += 1
+                lost_extra = {
+                    "reported_power": reported,
+                    "score": client.last_score,
+                    "win_status": client.last_win_status,
+                    "verification": "LOST",
+                }
+                if kind == "ok":
+                    lost_detail = (f"{name}: KALAH disengaja "
+                                   f"(skor {client.last_score}, "
+                                   f"power kecil +{reported}) — "
+                                   f"bukan VERIFIED")
+                else:
+                    lost_detail = (f"{name}: KALAH disengaja — "
+                                   f"submit kalah ditolak RollerCoin "
+                                   f"({detail}) — bukan VERIFIED")
+                self._set_last_game(game_id, "lost", lost_detail,
+                                    lost_extra)
+                self.emit(f"RollerCoin: {lost_detail}")
+                return "lost"
         if kind == "error":
             self.total_failed += 1
             self.consecutive_fails += 1
@@ -11322,18 +11658,53 @@ class RollerCoinEngine:
                     continue
                 played = False
                 blocked = False
-                for gid in sorted(self.enabled_games):
+                # v4.5.13: urutan game di-SHUFFLE tiap loop (bukan
+                # 1-15 berurutan terus) — semua game ON tetap main
+                # tepat 1x per loop, cuma urutannya beda-beda. Urutan
+                # dicatat di log + snapshot (loop_order) supaya
+                # terlihat.
+                order = rollercoin_shuffle_games(
+                    sorted(self.enabled_games))
+                with self.lock:
+                    self.loop_order = list(order)
+                order_names = " → ".join(
+                    ROLLERCOIN_GAME_NAMES[g] for g in order)
+                self.emit(f"RollerCoin: urutan loop "
+                          f"{self.loop_count + 1}: {order_names} "
+                          f"(skor {self.score_pct}%, kalah "
+                          f"{self.lose_pct}%, jeda "
+                          f"{self.delay_min_s:.0f}-"
+                          f"{self.delay_max_s:.0f} dtk)")
+                for gid in order:
                     if self.stop_event.is_set():
                         break
                     self.current_game = gid
-                    outcome = self._play_one_game(gid)
+                    # v4.5.13: sebagian kecil game sengaja KALAH
+                    # (peluang lose_pct% per game, independen) —
+                    # manusia tidak menang 100% terus.
+                    force_loss = rollercoin_decide_loss(self.lose_pct)
+                    if force_loss:
+                        self.emit(f"RollerCoin: "
+                                  f"{ROLLERCOIN_GAME_NAMES[gid]}: game "
+                                  f"ini sengaja KALAH (peluang kalah "
+                                  f"{self.lose_pct}%)")
+                    outcome = self._play_one_game(gid,
+                                                  force_loss=force_loss)
                     played = True
                     if outcome == "blocked":
                         blocked = True
                         break
                     if self.consecutive_fails >= 5:
                         break
-                    delay = random.uniform(5, 15)
+                    # v4.5.13: jeda antar game diacak dari rentang
+                    # yang diatur user (default 10-60 dtk, bukan
+                    # 5-15 tetap); jeda tetap ada, tidak pernah 0.
+                    delay = random.uniform(self.delay_min_s,
+                                           self.delay_max_s)
+                    self.emit(f"RollerCoin: jeda {delay:.0f} dtk "
+                              f"(acak {self.delay_min_s:.0f}-"
+                              f"{self.delay_max_s:.0f}) sebelum game "
+                              f"berikut")
                     if not self._sleep_interruptible(delay):
                         break
                 self.current_game = None
@@ -11438,6 +11809,23 @@ class RollerCoinEngine:
                 "total_verified_games": self.total_verified_games,
                 "total_verified_power": round(self.total_verified_power, 4),
                 "total_failed": self.total_failed,
+                # v4.5.13: anti-detect manual (SATU persentase skor
+                # manual user — tidak ada mode event/normal, tidak
+                # ada deteksi event) + peluang kalah + rentang jeda
+                # + urutan loop berjalan. TIDAK PERNAH berisi token
+                # (token hanya keluar lewat POST /rollercoin/control
+                # action=get_session_tokens).
+                "anti_detect": {
+                    "score_pct": self.score_pct,
+                    "lose_pct": self.lose_pct,
+                    "delay_min_s": self.delay_min_s,
+                    "delay_max_s": self.delay_max_s,
+                    "loop_order": list(self.loop_order),
+                    "loop_order_names": [
+                        ROLLERCOIN_GAME_NAMES.get(g, "?")
+                        for g in self.loop_order],
+                },
+                "total_lost_games": self.total_lost_games,
                 "consecutive_fails": self.consecutive_fails,
                 "backoff_cycle": self.backoff_cycle,
                 "backoff_until": self.backoff_until,
@@ -11536,7 +11924,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.12",
+        "version": "4.5.13",
         **snap,
     })
 
@@ -11772,6 +12160,11 @@ def rollercoin_control():
     "set_session", "access_token": "...", "refresh_token": "...",
     "csrf_token": "..."} — pakai sesi login Tab Web (token
     localStorage WebView) untuk engine, tanpa minta kode lagi.
+    Atau (v4.5.13) {"action": "get_session_tokens"} — ambil pasangan
+    token engine untuk disinkronkan APK ke localStorage WebView
+    (arah sebaliknya: engine -> Web); {"action": "set_anti_detect",
+    "score_pct": 85, "lose_pct": 15, "delay_min_s": 10,
+    "delay_max_s": 60} — atur anti-detect manual user.
     Token TIDAK PERNAH ditulis ke log. Dilindungi STATUS_TOKEN
     kalau di-set (header X-Status-Token atau ?token=<redacted> JSON
     -> JSON; form -> redirect kembali ke /status.
@@ -11789,6 +12182,10 @@ def rollercoin_control():
     access_token = None
     refresh_token = None
     csrf_token = None
+    score_pct = None
+    lose_pct = None
+    delay_min_s = None
+    delay_max_s = None
     if request.is_json:
         data = request.get_json(silent=True) or {}
         action = data.get("action")
@@ -11798,6 +12195,10 @@ def rollercoin_control():
         access_token = data.get("access_token")
         refresh_token = data.get("refresh_token")
         csrf_token = data.get("csrf_token")
+        score_pct = data.get("score_pct")
+        lose_pct = data.get("lose_pct")
+        delay_min_s = data.get("delay_min_s")
+        delay_max_s = data.get("delay_max_s")
     if not action:
         action = request.form.get("action")
     if not code:
@@ -11807,6 +12208,15 @@ def rollercoin_control():
                  request.form.get("games", "").split(",") if g.strip()]
     if game is None:
         game = request.form.get("game")
+    if score_pct is None:
+        score_pct = request.form.get("score_pct")
+    if lose_pct is None:
+        lose_pct = request.form.get("lose_pct")
+    if delay_min_s is None:
+        delay_min_s = request.form.get("delay_min_s")
+    if delay_max_s is None:
+        delay_max_s = request.form.get("delay_max_s")
+    session_tokens = None
     if action == "start":
         ok, msg = rollercoin_engine.request_start()
         status = 200 if ok else 400
@@ -11829,18 +12239,40 @@ def rollercoin_control():
         ok, msg = rollercoin_engine.import_web_session(
             access_token, refresh_token, csrf_token)
         status = 200 if ok else 400
+    elif action == "get_session_tokens":
+        # v4.5.13: token engine -> APK -> localStorage WebView.
+        # Token HANYA di jawaban JSON ini, TIDAK PERNAH di GET /
+        # snapshot atau log.
+        ok, result = rollercoin_engine.get_session_tokens()
+        if ok:
+            session_tokens = result
+            msg = "Token engine dibaca — sinkronkan ke Tab Web."
+        else:
+            msg = result
+        status = 200 if ok else 400
+    elif action == "set_anti_detect":
+        ok, msg = rollercoin_engine.set_anti_detect(
+            score_pct=score_pct, lose_pct=lose_pct,
+            delay_min_s=delay_min_s, delay_max_s=delay_max_s)
+        status = 200 if ok else 400
     else:
         if request.is_json:
             return jsonify({"error": "action harus 'start', 'stop', "
                                     "'request_code', 'code', 'set_games', "
-                                    "'toggle', atau 'set_session'"}), 400
+                                    "'toggle', 'set_session', "
+                                    "'get_session_tokens', atau "
+                                    "'set_anti_detect'"}), 400
         return ("<h1>400 Bad Request</h1>"
                 "<p>action harus 'start', 'stop', 'request_code', 'code', "
-                "'set_games', 'toggle', atau 'set_session'.</p>",
+                "'set_games', 'toggle', 'set_session', "
+                "'get_session_tokens', atau 'set_anti_detect'.</p>",
                 400, {"Content-Type": "text/html; charset=utf-8"})
     if request.is_json:
-        return jsonify({"rollercoin": rollercoin_engine.snapshot(),
-                        "message": msg}), status
+        body = {"rollercoin": rollercoin_engine.snapshot(),
+                "message": msg}
+        if session_tokens is not None:
+            body["session_tokens"] = session_tokens
+        return jsonify(body), status
     qs = ""
     tok = request.args.get("token")
     if tok:

@@ -936,7 +936,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.12")
+        self.assertEqual(data["version"], "4.5.13")
 
 
 class TestHealth(unittest.TestCase):
@@ -2661,7 +2661,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.12")
+        self.assertEqual(data["version"], "4.5.13")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4386,7 +4386,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.12")
+        self.assertEqual(data["version"], "4.5.13")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5862,7 +5862,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.12")
+        self.assertEqual(data["version"], "4.5.13")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6923,7 +6923,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.12")
+        self.assertEqual(data["version"], "4.5.13")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7567,7 +7567,12 @@ class TestRollerCoinClient(unittest.TestCase):
         finally:
             server.ROLLERCOIN_GAME_DURATION_S[2] = orig_duration
         self.assertEqual(kind, "ok")
-        self.assertIn("skor 38610", detail)
+        # v4.5.13: skor = maks Lv3 (38610) x 85% (+/-2%) = 32046-33591.
+        import re as _re
+        _m = _re.search(r"skor (\d+)", detail)
+        self.assertIsNotNone(_m, detail)
+        self.assertGreaterEqual(int(_m.group(1)), 32046)
+        self.assertLessEqual(int(_m.group(1)), 33591)
         self.assertEqual(client.game_levels.get(2), 3)
 
     def test_play_game_requires_login(self):
@@ -7634,7 +7639,13 @@ class TestRollerCoinClient(unittest.TestCase):
         finally:
             server.ROLLERCOIN_GAME_DURATION_S[1] = orig_duration
         self.assertEqual(kind, "ok")
-        self.assertIn("skor 6000", detail)
+        # v4.5.13: skor = maks Lv1 (6000) x persentase manual
+        # default 85% (+/-2%) = 4980-5220, bukan lagi 6000 mentah.
+        import re as _re
+        _m = _re.search(r"skor (\d+)", detail)
+        self.assertIsNotNone(_m, detail)
+        self.assertGreaterEqual(int(_m.group(1)), 4980)
+        self.assertLessEqual(int(_m.group(1)), 5220)
         start_posts = [p for p in seen["posts"]
                        if "encode-start-game-data" in p[0]]
         self.assertEqual(len(start_posts), 1)
@@ -8208,7 +8219,10 @@ class TestRollerCoinEngineControl(unittest.TestCase):
                 self.last_games_power = games
                 return (total, 0.0)
 
-            def play_game(self, game_id, stop_fn=None):
+            def play_game(self, game_id, stop_fn=None,
+                          score_pct=None, force_loss=False):
+                self.last_score = None
+                self.last_win_status = None
                 return ("ok", "diterima")
 
         eng = server.RollerCoinEngine()
@@ -8272,7 +8286,10 @@ class TestRollerCoinEngineControl(unittest.TestCase):
                 self.logged_in = True
                 return True
 
-            def play_game(self, game_id, stop_fn=None):
+            def play_game(self, game_id, stop_fn=None,
+                          score_pct=None, force_loss=False):
+                self.last_score = None
+                self.last_win_status = None
                 self._plays += 1
                 if self._plays == 1:
                     return ("error", "Coin Click: belum login — login "
@@ -8308,7 +8325,10 @@ class TestRollerCoinEngineControl(unittest.TestCase):
                 self.logged_in = True
                 return True
 
-            def play_game(self, game_id, stop_fn=None):
+            def play_game(self, game_id, stop_fn=None,
+                          score_pct=None, force_loss=False):
+                self.last_score = None
+                self.last_win_status = None
                 self._plays += 1
                 if self._plays == 1:
                     return ("error", "Coin Click: encode-data ditolak: "
@@ -8325,7 +8345,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.12")
+        self.assertEqual(data["version"], "4.5.13")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -8935,6 +8955,299 @@ class TestRollerCoinSessionDurability(unittest.TestCase):
         eng.client.access_token = "a" * 30
         eng.client.refresh_token = None
         self.assertFalse(eng._restore_saved_session())
+
+
+class TestRollerCoin4513AntiDetectAndSessionSync(unittest.TestCase):
+    """v4.5.13 (10 Des 2026): sesi Tab Web (get_session_tokens + log
+    rotasi) + anti-detect manual (SATU persentase skor manual user,
+    kalah disengaja, jeda acak, shuffle). RALAT NealZz 06:07 WIB:
+    TIDAK ADA mode event/normal, TIDAK ADA deteksi event."""
+
+    def setUp(self):
+        self._orig_token = server.Config.status_token
+        self._orig_email = server.Config.rollercoin_email
+        self._orig_engine = server.rollercoin_engine
+        server.Config.status_token = ""
+        server.Config.rollercoin_email = "akhuncrypt005@gmail.com"
+
+    def tearDown(self):
+        try:
+            server.rollercoin_engine.request_stop()
+        except Exception:
+            pass
+        server.rollercoin_engine = self._orig_engine
+        server.Config.rollercoin_email = self._orig_email
+        server.Config.status_token = self._orig_token
+
+    # -- persentase skor manual --------------------------------------
+    def test_adjusted_score_follows_manual_pct(self):
+        # Jitter 0 -> nilai eksak; jitter default (+/-2%) -> rentang.
+        self.assertEqual(
+            server.rollercoin_adjusted_score(6000, 85, jitter_pct=0),
+            5100)
+        self.assertEqual(
+            server.rollercoin_adjusted_score(6000, 100, jitter_pct=0),
+            6000)
+        self.assertEqual(
+            server.rollercoin_adjusted_score(6000, 50, jitter_pct=0),
+            3000)
+        for _ in range(50):
+            s = server.rollercoin_adjusted_score(6000, 85)
+            self.assertGreaterEqual(s, 4980)  # 6000 x 83%
+            self.assertLessEqual(s, 5220)  # 6000 x 87%
+        for _ in range(20):
+            s = server.rollercoin_adjusted_score(32760, 100)
+            self.assertGreaterEqual(s, 32104)  # 32760 x 98%
+            self.assertLessEqual(s, 32760)
+
+    def test_clamp_score_pct(self):
+        self.assertEqual(server.rollercoin_clamp_score_pct(120), 100)
+        self.assertEqual(server.rollercoin_clamp_score_pct(10), 50)
+        self.assertEqual(server.rollercoin_clamp_score_pct(85), 85)
+        self.assertEqual(server.rollercoin_clamp_score_pct(None), 85)
+        self.assertEqual(server.rollercoin_clamp_score_pct("abc"), 85)
+        self.assertEqual(server.rollercoin_clamp_score_pct("70"), 70)
+
+    # -- kalah disengaja ----------------------------------------------
+    def test_clamp_lose_pct(self):
+        self.assertEqual(server.rollercoin_clamp_lose_pct(99), 30)
+        self.assertEqual(server.rollercoin_clamp_lose_pct(-5), 0)
+        self.assertEqual(server.rollercoin_clamp_lose_pct(15), 15)
+        self.assertEqual(server.rollercoin_clamp_lose_pct(None), 15)
+        self.assertEqual(server.rollercoin_clamp_lose_pct("x"), 15)
+
+    def test_lose_score_is_low(self):
+        for _ in range(100):
+            s = server.rollercoin_lose_score(6000)
+            self.assertGreaterEqual(s, 300)  # 6000 x 5%
+            self.assertLessEqual(s, 900)  # 6000 x 15%
+
+    def test_decide_loss_probability(self):
+        self.assertFalse(server.rollercoin_decide_loss(0))
+        self.assertTrue(server.rollercoin_decide_loss(100))
+        results = [server.rollercoin_decide_loss(15)
+                   for _ in range(200)]
+        # 15% dari 200 ~ 30 kalah — pasti ada kalah DAN ada menang.
+        self.assertGreater(sum(results), 0)
+        self.assertLess(sum(results), 200)
+
+    # -- shuffle ---------------------------------------------------------
+    def test_shuffle_keeps_all_games_once(self):
+        games = list(range(1, 16))
+        for _ in range(50):
+            order = server.rollercoin_shuffle_games(games)
+            self.assertEqual(sorted(order), games)
+            self.assertEqual(len(order), 15)
+        # Input tidak diubah oleh shuffle.
+        self.assertEqual(games, list(range(1, 16)))
+
+    def test_shuffle_order_varies(self):
+        orders = {tuple(server.rollercoin_shuffle_games(range(1, 16)))
+                  for _ in range(20)}
+        self.assertGreater(len(orders), 1)
+
+    # -- set_anti_detect -------------------------------------------------
+    def test_set_anti_detect_validation(self):
+        eng = server.RollerCoinEngine()
+        ok, _msg = eng.set_anti_detect(score_pct=120, lose_pct=99,
+                                       delay_min_s=90, delay_max_s=30)
+        self.assertTrue(ok)
+        self.assertEqual(eng.score_pct, 100)
+        self.assertEqual(eng.lose_pct, 30)
+        # max dijepit ke min kalau min > max.
+        self.assertEqual(eng.delay_min_s, 90.0)
+        self.assertEqual(eng.delay_max_s, 90.0)
+        ok, _msg = eng.set_anti_detect(score_pct=85, lose_pct=15,
+                                       delay_min_s=10, delay_max_s=60)
+        self.assertTrue(ok)
+        self.assertEqual(eng.score_pct, 85)
+        self.assertEqual(eng.lose_pct, 15)
+        self.assertEqual(eng.delay_min_s, 10.0)
+        self.assertEqual(eng.delay_max_s, 60.0)
+        # None = tidak diubah.
+        eng.set_anti_detect(score_pct=70)
+        self.assertEqual(eng.score_pct, 70)
+        self.assertEqual(eng.lose_pct, 15)
+        self.assertEqual(eng.delay_min_s, 10.0)
+
+    def test_snapshot_has_anti_detect_and_no_tokens(self):
+        eng = server.RollerCoinEngine()
+        snap = eng.snapshot()
+        ad = snap["anti_detect"]
+        self.assertEqual(ad["score_pct"], 85)
+        self.assertEqual(ad["lose_pct"], 15)
+        self.assertEqual(ad["delay_min_s"], 10.0)
+        self.assertEqual(ad["delay_max_s"], 60.0)
+        self.assertEqual(ad["loop_order"], [])
+        self.assertEqual(snap["total_lost_games"], 0)
+        self.assertNotIn("access_token", json.dumps(snap))
+        self.assertNotIn("refresh_token", json.dumps(snap))
+
+    # -- get_session_tokens ----------------------------------------------
+    def _logged_in_engine(self):
+        eng = server.RollerCoinEngine()
+
+        class _StubClient:
+            logged_in = True
+            access_token = "acc-token-1234567890abcdef"
+            refresh_token = "ref-token-1234567890abcdef"
+            csrf_token = "csrf-token-1234"
+            last_games_power = None
+            last_miners_power = None
+
+            def fetch_power(self):
+                return (None, None)
+
+        eng.client = _StubClient()
+        return eng
+
+    def test_get_session_tokens_requires_login(self):
+        eng = server.RollerCoinEngine()
+        ok, msg = eng.get_session_tokens()
+        self.assertFalse(ok)
+        self.assertIn("belum login", msg)
+
+    def test_get_session_tokens_returns_pair(self):
+        eng = self._logged_in_engine()
+        ok, tokens = eng.get_session_tokens()
+        self.assertTrue(ok)
+        self.assertEqual(tokens["access_token"],
+                         "acc-token-1234567890abcdef")
+        self.assertEqual(tokens["refresh_token"],
+                         "ref-token-1234567890abcdef")
+        self.assertEqual(tokens["csrf_token"], "csrf-token-1234")
+
+    def test_control_get_session_tokens_and_set_anti_detect(self):
+        eng = self._logged_in_engine()
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control",
+                        json={"action": "get_session_tokens"})
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertEqual(data["session_tokens"]["access_token"],
+                         "acc-token-1234567890abcdef")
+        # Token TIDAK BOLEH bocor ke GET / snapshot.
+        body = client.get("/").get_data(as_text=True)
+        self.assertNotIn("acc-token-1234567890abcdef", body)
+        self.assertNotIn("ref-token-1234567890abcdef", body)
+        r2 = client.post("/rollercoin/control",
+                         json={"action": "set_anti_detect",
+                               "score_pct": 70, "lose_pct": 20,
+                               "delay_min_s": 5, "delay_max_s": 45})
+        self.assertEqual(r2.status_code, 200)
+        snap = r2.get_json()["rollercoin"]
+        self.assertEqual(snap["anti_detect"]["score_pct"], 70)
+        self.assertEqual(snap["anti_detect"]["lose_pct"], 20)
+        self.assertEqual(snap["anti_detect"]["delay_min_s"], 5.0)
+        self.assertEqual(snap["anti_detect"]["delay_max_s"], 45.0)
+        self.assertIn("skor 70%", r2.get_json()["message"])
+
+    # -- log rotasi token (tanpa nilai token) ------------------------------
+    def test_refresh_logs_rotation_without_token_values(self):
+        emitted = []
+
+        def handler(method, url, **kwargs):
+            return _rollercoin_api_json({
+                "success": True,
+                "data": {"access_token": "new-access-1234567890",
+                         "refresh_token": "new-refresh-1234567890"}})
+
+        client = server.RollerCoinClient(
+            emitted.append, session=FakeSession(handler))
+        client.refresh_token = "old-refresh-1234567890"
+        self.assertTrue(client.refresh_access_token())
+        joined = " ".join(emitted)
+        self.assertIn("refresh_token rotated: yes", joined)
+        self.assertNotIn("old-refresh-1234567890", joined)
+        self.assertNotIn("new-refresh-1234567890", joined)
+        self.assertNotIn("new-access-1234567890", joined)
+        # Refresh yang TIDAK merotasi refresh_token -> "no".
+        emitted.clear()
+
+        def handler2(method, url, **kwargs):
+            return _rollercoin_api_json({
+                "success": True,
+                "data": {"access_token": "new-access-2222222222"}})
+
+        client2 = server.RollerCoinClient(
+            emitted.append, session=FakeSession(handler2))
+        client2.refresh_token = "same-refresh-1234567890"
+        self.assertTrue(client2.refresh_access_token())
+        self.assertIn("refresh_token rotated: no", " ".join(emitted))
+        self.assertNotIn("same-refresh-1234567890", " ".join(emitted))
+
+    # -- game kalah tercatat jujur -----------------------------------------
+    def _fake_play_client(self, play_result, score, win_status,
+                          games_before=1000.0, games_after=2020.0):
+        class _FakeClient:
+            def __init__(self):
+                self.logged_in = True
+                self.last_games_power = games_before
+                self.last_miners_power = None
+                self.last_score = None
+                self.last_win_status = None
+                self.game_levels = {}
+                self._calls = 0
+
+            def fetch_power(self):
+                self._calls += 1
+                if self._calls == 1:
+                    self.last_games_power = games_before
+                    return (games_before, None)
+                self.last_games_power = games_after
+                return (games_after, None)
+
+            def play_game(self, game_id, stop_fn=None, score_pct=None,
+                          force_loss=False):
+                self.last_score = score
+                self.last_win_status = win_status
+                return play_result
+
+            def refresh_access_token(self):
+                return False
+
+        return _FakeClient()
+
+    def test_lost_game_recorded_as_lost_not_verified(self):
+        eng = server.RollerCoinEngine()
+        eng.client = self._fake_play_client(
+            ("ok", "Coin Click: hasil diterima"), 450, 1)
+        outcome = eng._play_one_game(1, force_loss=True)
+        self.assertEqual(outcome, "lost")
+        self.assertEqual(eng.total_lost_games, 1)
+        self.assertEqual(eng.total_verified_games, 0)
+        self.assertEqual(eng.total_failed, 0)
+        self.assertEqual(eng.consecutive_fails, 0)
+        info = eng.last_tasks["1"]
+        self.assertEqual(info["outcome"], "lost")
+        self.assertIn("KALAH", info["detail"])
+        self.assertIn("bukan VERIFIED", info["detail"])
+        self.assertEqual(info["score"], 450)
+
+    def test_lost_game_rejected_still_lost_no_backoff(self):
+        eng = server.RollerCoinEngine()
+        eng.client = self._fake_play_client(
+            ("error", "Coin Click: finish ditolak"), 450, 1)
+        outcome = eng._play_one_game(1, force_loss=True)
+        self.assertEqual(outcome, "lost")
+        self.assertEqual(eng.total_lost_games, 1)
+        self.assertEqual(eng.total_failed, 0)
+        self.assertEqual(eng.consecutive_fails, 0)
+
+    def test_win_game_verifies_against_adjusted_score(self):
+        # Skor yang dikirim 5100 (85% dari 6000) -> reward yang
+        # diharapkan 5100/5 = 1020, BUKAN 1200 (reward level penuh).
+        eng = server.RollerCoinEngine()
+        eng.score_pct = 85
+        eng.client = self._fake_play_client(
+            ("ok", "Coin Click: hasil diterima"), 5100, 3,
+            games_before=1000.0, games_after=2020.0)
+        outcome = eng._play_one_game(1)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(eng.total_verified_games, 1)
+        self.assertEqual(eng.total_verified_power, 1020)
+        self.assertEqual(eng.last_tasks["1"]["reported_power"], 1020)
 
 
 if __name__ == "__main__":

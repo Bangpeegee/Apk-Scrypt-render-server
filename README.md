@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.12, 9 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.13, 10 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -853,6 +853,41 @@ resmi (tidak ada API publik):**
     cadangan refresh token di APK (tetap jalan, tapi kalau APK
     di-uninstall / "Keluar" / "Hapus Sesi Web", cadangan ikut
     hilang dan user harus login ulang sekali).
+- **v4.5.13 — sesi Tab Web awet + anti-detect manual** (10 Des 2026,
+  perintah NealZz 06:06 WIB "Perbaiki, skalian masukan rencana kita
+  kmarin yaa" + ralat 06:07 WIB + tambahan 06:08 WIB).
+  Akar penyebab sesi Tab Web cepat habis TERBUKTI (screenshot 05:44
+  WIB = 2 menit setelah refresh engine 22:42:10 UTC): refresh token
+  dirotasi — engine dan WebView berebut satu pasang token; refresh
+  proaktif engine sebelum tiap game bikin token WebView basi -> API
+  401 -> clearTokens() -> logout. Perbaikan: (A) endpoint baru
+  `POST /rollercoin/control {"action": "get_session_tokens"}`
+  (dilindungi STATUS_TOKEN sama seperti action lain; token TIDAK
+  PERNAH masuk `GET /` snapshot) — APK tiap poll 10 dtk membaca
+  token engine dan menulis pasangan segar ke localStorage WebView +
+  salinan SecureStore kalau beda; (B) penjaga 404 di APK (judul
+  "404 | RollerCoin.com" / teks "PAGE NOT FOUND" + URL
+  `/rollercoin/web` -> `/rollercoin/web/game` kalau login, atau
+  `/sign-in`; muatan awal Tab Web langsung ke `/game` saat engine
+  login); (C) `refresh_access_token()` mencatat "refresh_token
+  rotated: yes/no" (tanpa nilai token). Anti-detect MANUAL: SATU
+  persentase skor yang diatur user di Pengaturan APK (50-100%,
+  default 85%) — dipakai SEMUA game, TIDAK ADA mode event/normal,
+  TIDAK ADA deteksi event otomatis (ralat NealZz 06:07 WIB); skor =
+  skor maks level x persentase (±2%); jeda antar game acak 10-60
+  dtk (rentang bisa diatur user); urutan 15 game di-shuffle tiap
+  loop (semua game ON tepat 1x); sebagian kecil game sengaja KALAH
+  (peluang bisa diatur user, 0-30%, default 15% — permintaan NealZz
+  06:08 WIB "Main game jgn win trus yaa, ada kalah ny juga"):
+  skor rendah 5-15% + win_status 1, dicatat "lost" (bukan VERIFIED,
+  tidak memicu backoff). Verifikasi power tetap delta power — reward
+  yang diharapkan ikut menyesuaikan persentase (skor/5).
+  **BATAS JUJUR: anti-detect ini hanya membuat pola lebih manusiawi,
+  BUKAN tidak bisa dideteksi — jangan klaim 100% aman.** Nilai
+  win_status kalah (1) BELUM terverifikasi dari bundle live (chunk
+  game dimuat lazy, tidak ada di bundle homepage). Test server
+  494/494 PASS (termasuk 16 test baru v4.5.13), test APK 159/159
+  PASS.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**
