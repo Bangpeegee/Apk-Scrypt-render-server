@@ -7583,6 +7583,93 @@ class TestRollerCoinClient(unittest.TestCase):
         self.assertEqual(kind, "error")
         self.assertIn("belum login", detail)
 
+    def test_play_game_cooldown_from_games_data_is_skip(self):
+        # v4.5.14: cool_down > 0 di games_data -> kind "cooldown"
+        # (3-tuple dengan sisa detik), BUKAN "error".
+        class FakeWS:
+            def __init__(self):
+                self.queue = [
+                    json.dumps({"cmd": "games_data_response",
+                                "cmdval": [{"game_number": 1,
+                                            "level": {"level": 1},
+                                            "cool_down": 120}]}),
+                ]
+
+            def send(self, raw):
+                pass
+
+            def recv(self):
+                return self.queue.pop(0)
+
+            def settimeout(self, _s):
+                pass
+
+            def close(self):
+                pass
+
+        def handler(method, url, **kwargs):
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"id": "12345", "name": "HENSON WALTER"}})
+            return _rollercoin_api_json(
+                {"success": True, "data": "enc-data-xyz"})
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.access_token = "tok-1234567890"
+        client._ws_game_connect = lambda timeout=20: FakeWS()
+        res = client.play_game(1)
+        self.assertEqual(res[0], "cooldown")
+        self.assertIn("cooling down", res[1])
+        self.assertEqual(res[2], 120)
+
+    def test_play_game_cooldown_from_start_response_is_skip(self):
+        # v4.5.14: cool_down > 0 di game_start_response -> kind
+        # "cooldown" juga (bukan "error").
+        class FakeWS:
+            def __init__(self):
+                self.queue = [
+                    json.dumps({"cmd": "games_data_response",
+                                "cmdval": [{"game_number": 1,
+                                            "level": {"level": 1},
+                                            "cool_down": 0}]}),
+                    json.dumps({"cmd": "game_start_response",
+                                "cmdval": {"user_game_id": 777,
+                                           "game_number": 1,
+                                           "level": {"level": 1},
+                                           "cool_down": 90}}),
+                ]
+
+            def send(self, raw):
+                pass
+
+            def recv(self):
+                return self.queue.pop(0)
+
+            def settimeout(self, _s):
+                pass
+
+            def close(self):
+                pass
+
+        def handler(method, url, **kwargs):
+            if "user-profile-data" in url:
+                return _rollercoin_api_json(
+                    {"success": True,
+                     "data": {"id": "12345", "name": "HENSON WALTER"}})
+            return _rollercoin_api_json(
+                {"success": True, "data": "enc-data-xyz"})
+
+        client = self._client(handler)
+        client.logged_in = True
+        client.access_token = "tok-1234567890"
+        client._ws_game_connect = lambda timeout=20: FakeWS()
+        res = client.play_game(1)
+        self.assertEqual(res[0], "cooldown")
+        self.assertIn("cooling down", res[1])
+        self.assertEqual(res[2], 90)
+
     def test_play_game_full_flow_mocked_ws_and_api(self):
         # Alur lengkap dengan WS + API di-mock: games_data ->
         # start (encode-start-game-data) -> tunggu durasi (di-0-kan
@@ -9069,6 +9156,98 @@ class TestRollerCoin4513AntiDetectAndSessionSync(unittest.TestCase):
         self.assertEqual(eng.score_pct, 70)
         self.assertEqual(eng.lose_pct, 15)
         self.assertEqual(eng.delay_min_s, 10.0)
+
+    # -- backoff v4.5.14 -------------------------------------------------
+    def test_rollercoin_backoff_ladder_defaults(self):
+        # Default baru base 5 / cap 15 -> [5, 10, 15, 15, ...].
+        self.assertEqual(
+            [server.rollercoin_backoff_delay_min(i) for i in range(5)],
+            [5.0, 10.0, 15.0, 15.0, 15.0])
+        # Tangga ganda dari base lain, dijepit cap.
+        self.assertEqual(
+            [server.rollercoin_backoff_delay_min(i, 2, 6)
+             for i in range(4)],
+            [2.0, 4.0, 6.0, 6.0])
+        # Jepit: base 0 -> 1; cap di bawah base -> base.
+        self.assertEqual(
+            server.rollercoin_backoff_delay_min(0, 0, 0), 1.0)
+        self.assertEqual(
+            server.rollercoin_backoff_delay_min(3, 60, 1), 60.0)
+
+    def test_set_anti_detect_backoff_params(self):
+        eng = server.RollerCoinEngine()
+        self.assertEqual(eng.backoff_base_min, 5.0)
+        self.assertEqual(eng.backoff_cap_min, 15.0)
+        ok, _msg = eng.set_anti_detect(backoff_base_min=3,
+                                       backoff_cap_min=9)
+        self.assertTrue(ok)
+        self.assertEqual(eng.backoff_base_min, 3.0)
+        self.assertEqual(eng.backoff_cap_min, 9.0)
+        # None = tidak diubah; nilai lain tetap.
+        eng.set_anti_detect(score_pct=90)
+        self.assertEqual(eng.backoff_base_min, 3.0)
+        self.assertEqual(eng.backoff_cap_min, 9.0)
+        # Jepit: base 200 -> 60; cap 1 dengan base 60 -> 60.
+        eng.set_anti_detect(backoff_base_min=200, backoff_cap_min=1)
+        self.assertEqual(eng.backoff_base_min, 60.0)
+        self.assertEqual(eng.backoff_cap_min, 60.0)
+
+    def test_snapshot_has_backoff_defaults(self):
+        eng = server.RollerCoinEngine()
+        snap = eng.snapshot()
+        ad = snap["anti_detect"]
+        self.assertEqual(ad["backoff_base_min"], 5.0)
+        self.assertEqual(ad["backoff_cap_min"], 15.0)
+
+    def test_control_set_anti_detect_backoff(self):
+        eng = server.RollerCoinEngine()
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control",
+                        json={"action": "set_anti_detect",
+                              "backoff_base_min": 2,
+                              "backoff_cap_min": 8})
+        self.assertEqual(r.status_code, 200)
+        snap = r.get_json()["rollercoin"]
+        self.assertEqual(snap["anti_detect"]["backoff_base_min"], 2.0)
+        self.assertEqual(snap["anti_detect"]["backoff_cap_min"], 8.0)
+        self.assertIn("backoff 2-8 mnt", r.get_json()["message"])
+
+    def test_play_one_game_cooldown_is_skip_not_fail(self):
+        # v4.5.14: game cooldown -> outcome "cooldown", TIDAK
+        # menambah total_failed / consecutive_fails, TIDAK memicu
+        # backoff (backoff_cycle tetap 0).
+        eng = server.RollerCoinEngine()
+
+        class _StubClient:
+            logged_in = True
+            access_token = "tok-1234567890"
+            refresh_token = "ref-1234567890"
+            csrf_token = "csrf-1"
+            last_games_power = 1000.0
+            last_miners_power = 500.0
+            last_score = None
+            last_win_status = None
+            game_levels = {}
+
+            def fetch_power(self):
+                return (1500.0, None)
+
+            def play_game(self, game_id, **kwargs):
+                return ("cooldown",
+                        "Coin Click: masih cooling down (120 dtk).",
+                        120)
+
+        eng.client = _StubClient()
+        eng.consecutive_fails = 2
+        outcome = eng._play_one_game(1)
+        self.assertEqual(outcome, "cooldown")
+        self.assertEqual(eng.consecutive_fails, 2)
+        self.assertEqual(eng.total_failed, 0)
+        self.assertEqual(eng.backoff_cycle, 0)
+        info = eng.last_tasks.get("1") or {}
+        self.assertEqual(info.get("outcome"), "cooldown")
+        self.assertEqual(info.get("cooldown_seconds"), 120)
 
     def test_snapshot_has_anti_detect_and_no_tokens(self):
         eng = server.RollerCoinEngine()

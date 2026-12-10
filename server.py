@@ -441,6 +441,22 @@ Python yang jalan di Render free tier:
     menyesuaikan persentase (skor/5). BATAS JUJUR: ini hanya membuat
     pola lebih manusiawi, BUKAN tidak bisa dideteksi — jangan klaim
     anti-detect 100% aman.
+  - v4.5.14 (10 Des 2026): backoff RollerCoin diperbaiki (perintah
+    NealZz 14:40 WIB — "backoff jgn lama, bisa diatur di apk").
+    Dua perbaikan: (A) game yang COOLDOWN = SKIP, bukan gagal —
+    dulu cool_down > 0 dari games_data / game_start_response
+    dikembalikan sebagai "error" sehingga menambah
+    consecutive_fails dan setelah 5x memicu backoff 10-60 menit;
+    sekarang play_game mengembalikan kind "cooldown" dan engine
+    mencatatnya "cooldown" (dilewati, tanpa menambah gagal,
+    tanpa memicu backoff); satu loop yang semua gamenya cooldown
+    tidur 60 dtk lalu ulang (tidak putar panas). (B) backoff
+    MAKSIMAL DIPER PENDEK + bisa diatur dari APK: ladder lama
+    [10, 20, 30, 60] diganti tangga ganda dari base yang diatur
+    lewat set_anti_detect (backoff_base_min / backoff_cap_min) —
+    default baru base 5 mnt / cap 15 mnt -> [5, 10, 15]; APK
+    mengirim nilai dari Pengaturan tiap poll, mode Lokal memakai
+    nilai yang sama dari EnginePrefs.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -5286,6 +5302,34 @@ def reread_balance_after(read_fn, balance_before, reported,
 def backoff_delay_min(cycle):
     """Jeda backoff (menit) untuk siklus ke-`cycle`: 10 -> 20 -> 30 -> 60."""
     return BACKOFF_DELAYS_MIN[min(cycle, len(BACKOFF_DELAYS_MIN) - 1)]
+
+
+# Backoff RollerCoin (v4.5.14, perintah NealZz 10 Des 2026 14:40 WIB:
+# "backoff jgn lama, bisa diatur di apk") — ladder lama [10, 20, 30,
+# 60] diganti tangga ganda dari base yang bisa diatur APK:
+# base, 2x base, ... dijepit cap. Default baru base 5 mnt / cap
+# 15 mnt -> [5, 10, 15, 15, ...]. Base dijepit 1-60, cap dijepit
+# base-120.
+ROLLERCOIN_BACKOFF_BASE_DEFAULT_MIN = 5.0
+ROLLERCOIN_BACKOFF_CAP_DEFAULT_MIN = 15.0
+
+
+def rollercoin_backoff_delay_min(cycle, base_min=None, cap_min=None):
+    """Jeda backoff RollerCoin (menit) siklus ke-`cycle` (v4.5.14):
+    base -> 2x base -> ... dijepit cap."""
+    try:
+        base = float(base_min) if base_min is not None \
+            else ROLLERCOIN_BACKOFF_BASE_DEFAULT_MIN
+    except (TypeError, ValueError):
+        base = ROLLERCOIN_BACKOFF_BASE_DEFAULT_MIN
+    try:
+        cap = float(cap_min) if cap_min is not None \
+            else ROLLERCOIN_BACKOFF_CAP_DEFAULT_MIN
+    except (TypeError, ValueError):
+        cap = ROLLERCOIN_BACKOFF_CAP_DEFAULT_MIN
+    base = max(1.0, min(60.0, base))
+    cap = max(base, min(120.0, cap))
+    return min(base * (2 ** max(0, int(cycle))), cap)
 
 
 # --------------------------------------------------------------------------
@@ -10593,8 +10637,12 @@ class RollerCoinClient:
         except (TypeError, ValueError):
             cool_down = 0
         if cool_down > 0:
-            return ("error", f"{name}: masih cooling down "
-                             f"({cool_down:.0f} dtk) — coba lagi nanti.")
+            # v4.5.14: cooldown = SKIP, bukan error — play_game
+            # meneruskannya sebagai kind "cooldown" (3-tuple dengan
+            # sisa detik) supaya engine tidak menghitungnya gagal.
+            return ("cooldown", f"{name}: masih cooling down "
+                               f"({cool_down:.0f} dtk) — coba lagi nanti.",
+                    cool_down)
         level = (val.get("level") or {}).get("level", 1)
         try:
             level = int(level or 1)
@@ -10643,7 +10691,11 @@ class RollerCoinClient:
         """Mainkan satu game penuh seperti client web:
         WS connect -> games_data (level + cool_down) -> start ->
         tunggu durasi game -> finish -> tunggu accepted.
-        -> ("ok", detail) | ("blocked", alasan) | ("error", alasan).
+        -> ("ok", detail) | ("blocked", alasan) | ("error", alasan)
+        | ("cooldown", alasan, sisa_detik) — v4.5.14: game yang
+        masih cooling down = SKIP (bukan error); engine mencatatnya
+        "cooldown" tanpa menambah consecutive_fails / memicu
+        backoff.
         "ok" di sini baru berarti submit DITERIMA RollerCoin;
         VERIFIED/UNVERIFIED diputuskan engine dari DELTA POWER
         (lihat _play_one_game) — KECUALI game yang sengaja kalah
@@ -10706,9 +10758,18 @@ class RollerCoinClient:
             except (TypeError, ValueError):
                 cool_down = 0
             if cool_down > 0:
-                return ("error", f"{name}: masih cooling down "
-                                 f"({cool_down:.0f} dtk).")
+                # v4.5.14: cooldown = SKIP (3-tuple dengan sisa
+                # detik), bukan "error" — dulu ini menambah
+                # consecutive_fails dan memicu backoff 10-60 mnt.
+                return ("cooldown", f"{name}: masih cooling down "
+                                    f"({cool_down:.0f} dtk).",
+                        cool_down)
             started = self._game_start(ws, uid, game_id)
+            if isinstance(started, tuple) and len(started) == 3 and \
+                    started[0] == "cooldown":
+                # v4.5.14: cooldown dari game_start_response —
+                # teruskan apa adanya (bukan error, bukan retry).
+                return started
             if isinstance(started, tuple) and len(started) == 2 and \
                     started[0] in ("error", "blocked"):
                 if started[0] == "error" and \
@@ -10919,6 +10980,11 @@ class RollerCoinEngine:
         self.lose_pct = ROLLERCOIN_LOSE_PCT_DEFAULT
         self.delay_min_s = ROLLERCOIN_DELAY_MIN_DEFAULT_S
         self.delay_max_s = ROLLERCOIN_DELAY_MAX_DEFAULT_S
+        # v4.5.14: backoff RollerCoin bisa diatur dari APK (awal +
+        # cap, menit) — default baru 5 / 15 (dulu ladder tetap
+        # [10, 20, 30, 60]).
+        self.backoff_base_min = ROLLERCOIN_BACKOFF_BASE_DEFAULT_MIN
+        self.backoff_cap_min = ROLLERCOIN_BACKOFF_CAP_DEFAULT_MIN
         # Urutan game loop yang sedang berjalan (di-shuffle tiap
         # loop) — tampil di snapshot + log supaya terlihat.
         self.loop_order = []
@@ -11274,7 +11340,8 @@ class RollerCoinEngine:
                       f"({len(self.enabled_games)}/15 aktif).")
 
     def set_anti_detect(self, score_pct=None, lose_pct=None,
-                        delay_min_s=None, delay_max_s=None):
+                        delay_min_s=None, delay_max_s=None,
+                        backoff_base_min=None, backoff_cap_min=None):
         """Atur anti-detect manual dari APK (v4.5.13,
         /rollercoin/control action=set_anti_detect).
         - score_pct: persentase skor manual user (50-100%, default
@@ -11284,6 +11351,10 @@ class RollerCoinEngine:
         - delay_min_s / delay_max_s: rentang jeda acak antar game
           (detik, default 10-60; min dijepit 1-300, max dijepit
           min-300). Nilai yang tidak diberikan (None) tidak diubah.
+        - backoff_base_min / backoff_cap_min (v4.5.14): awal +
+          cap backoff RollerCoin (menit, default 5 / 15; base
+          dijepit 1-60, cap dijepit base-120). Tangga backoff =
+          base, 2x base, ... dijepit cap.
         -> (ok, pesan). Disimpan di engine (in-memory); hilang saat
         redeploy — APK mengirim ulang pengaturannya tiap poll kalau
         berbeda (lihat MainActivity)."""
@@ -11307,9 +11378,28 @@ class RollerCoinEngine:
                 new_max = max(new_min, min(300.0, new_max))
                 self.delay_min_s = new_min
                 self.delay_max_s = new_max
+            if backoff_base_min is not None or backoff_cap_min is not None:
+                try:
+                    new_base = float(backoff_base_min) \
+                        if backoff_base_min is not None \
+                        else self.backoff_base_min
+                except (TypeError, ValueError):
+                    new_base = self.backoff_base_min
+                try:
+                    new_cap = float(backoff_cap_min) \
+                        if backoff_cap_min is not None \
+                        else self.backoff_cap_min
+                except (TypeError, ValueError):
+                    new_cap = self.backoff_cap_min
+                new_base = max(1.0, min(60.0, new_base))
+                new_cap = max(new_base, min(120.0, new_cap))
+                self.backoff_base_min = new_base
+                self.backoff_cap_min = new_cap
             msg = (f"Anti-detect: skor {self.score_pct}%, kalah "
                    f"{self.lose_pct}%, jeda {self.delay_min_s:.0f}-"
-                   f"{self.delay_max_s:.0f} dtk.")
+                   f"{self.delay_max_s:.0f} dtk, backoff "
+                   f"{self.backoff_base_min:.0f}-"
+                   f"{self.backoff_cap_min:.0f} mnt.")
         self.emit(f"RollerCoin: {msg}")
         return (True, msg)
 
@@ -11357,7 +11447,11 @@ class RollerCoinEngine:
         return not self.stop_event.is_set()
 
     def _enter_backoff(self, reason):
-        delay_min = backoff_delay_min(self.backoff_cycle)
+        # v4.5.14: tangga backoff dari base/cap yang diatur APK
+        # (default 5 -> 10 -> 15 mnt), bukan lagi [10, 20, 30, 60].
+        delay_min = rollercoin_backoff_delay_min(
+            self.backoff_cycle, self.backoff_base_min,
+            self.backoff_cap_min)
         self.backoff_cycle += 1
         self.consecutive_fails = 0
         self.backoff_until = time.time() + delay_min * 60
@@ -11442,7 +11536,10 @@ class RollerCoinEngine:
 
     def _play_one_game(self, game_id, force_loss=False):
         """Mainkan 1 game + verifikasi delta power.
-        -> "ok" | "unverified" | "failed" | "blocked" | "lost".
+        -> "ok" | "unverified" | "failed" | "blocked" | "lost" |
+        "cooldown" (v4.5.14: game masih cooling down = SKIP —
+        dicatat "cooldown", tanpa menambah consecutive_fails /
+        memicu backoff).
 
         Metrik verifikasi (v4.5.7): delta power GAMES dulu
         (last_games_power dari user-power-data — hanya berubah saat
@@ -11490,9 +11587,13 @@ class RollerCoinEngine:
         # dipakai untuk menghitung `reported`.
         client.last_score = None
         client.last_win_status = None
-        kind, detail = client.play_game(
+        kind, detail = None, None
+        cool_s = 0
+        _res = client.play_game(
             game_id, stop_fn=lambda: self.stop_event.is_set(),
             score_pct=self.score_pct, force_loss=force_loss)
+        kind, detail = _res[0], _res[1]
+        cool_s = _res[2] if len(_res) > 2 else 0
         _lvl = self._sync_game_level(game_id)
         if _lvl is not None:
             reported = rollercoin_reward_at_level(game_id, _lvl)
@@ -11514,11 +11615,13 @@ class RollerCoinEngine:
             if client.refresh_access_token():
                 client.fetch_power()
                 if client.logged_in:
-                    kind, detail = client.play_game(
+                    _res = client.play_game(
                         game_id,
                         stop_fn=lambda: self.stop_event.is_set(),
                         score_pct=self.score_pct,
                         force_loss=force_loss)
+                    kind, detail = _res[0], _res[1]
+                    cool_s = _res[2] if len(_res) > 2 else 0
                     _lvl = self._sync_game_level(game_id)
                     if _lvl is not None:
                         reported = rollercoin_reward_at_level(game_id, _lvl)
@@ -11528,6 +11631,17 @@ class RollerCoinEngine:
                     # yang dirotasi) disimpan supaya selamat dari
                     # restart engine dalam satu container.
                     self._save_session()
+        if kind == "cooldown":
+            # v4.5.14: game masih cooling down = SKIP — dicatat
+            # "cooldown", TIDAK menambah total_failed /
+            # consecutive_fails, TIDAK memicu backoff. (Dicek
+            # sebelum force_loss: game kalah yang sedang cooldown
+            # juga dilewati, bukan dicatat "lost".)
+            self._set_last_game(game_id, "cooldown", detail,
+                                {"cooldown_seconds": cool_s})
+            self.emit(f"RollerCoin: {detail} — dilewati (bukan "
+                      "gagal, tidak memicu backoff).")
+            return "cooldown"
         if kind == "blocked":
             self._set_last_game(game_id, "blocked", detail)
             self.blocked_reason = detail
@@ -11657,6 +11771,8 @@ class RollerCoinEngine:
                     self._enter_backoff("refresh sesi RollerCoin gagal")
                     continue
                 played = False
+                any_played = False  # v4.5.14: ada game yang
+                # benar-benar dimainkan (bukan semua cooldown).
                 blocked = False
                 # v4.5.13: urutan game di-SHUFFLE tiap loop (bukan
                 # 1-15 berurutan terus) — semua game ON tetap main
@@ -11691,6 +11807,8 @@ class RollerCoinEngine:
                     outcome = self._play_one_game(gid,
                                                   force_loss=force_loss)
                     played = True
+                    if outcome != "cooldown":
+                        any_played = True
                     if outcome == "blocked":
                         blocked = True
                         break
@@ -11719,6 +11837,13 @@ class RollerCoinEngine:
                                         "RollerCoin")
                     continue
                 if not played:
+                    self._sleep_interruptible(60)
+                elif not any_played:
+                    # v4.5.14: semua game masih cooldown — jangan
+                    # putar panas; tidur 60 dtk lalu ulang (loop
+                    # tidak dihitung selesai).
+                    self.emit("RollerCoin: semua game masih cooldown "
+                              "— jeda 60 dtk sebelum putaran berikut.")
                     self._sleep_interruptible(60)
                 else:
                     # Satu putaran penuh selesai tanpa blocked/backoff.
@@ -11820,6 +11945,10 @@ class RollerCoinEngine:
                     "lose_pct": self.lose_pct,
                     "delay_min_s": self.delay_min_s,
                     "delay_max_s": self.delay_max_s,
+                    # v4.5.14: awal + cap backoff (menit) yang
+                    # diatur APK — dibaca APK tiap poll.
+                    "backoff_base_min": self.backoff_base_min,
+                    "backoff_cap_min": self.backoff_cap_min,
                     "loop_order": list(self.loop_order),
                     "loop_order_names": [
                         ROLLERCOIN_GAME_NAMES.get(g, "?")
@@ -12164,7 +12293,8 @@ def rollercoin_control():
     token engine untuk disinkronkan APK ke localStorage WebView
     (arah sebaliknya: engine -> Web); {"action": "set_anti_detect",
     "score_pct": 85, "lose_pct": 15, "delay_min_s": 10,
-    "delay_max_s": 60} — atur anti-detect manual user.
+    "delay_max_s": 60, "backoff_base_min": 5, "backoff_cap_min": 15}
+    — atur anti-detect manual user + awal/cap backoff (v4.5.14).
     Token TIDAK PERNAH ditulis ke log. Dilindungi STATUS_TOKEN
     kalau di-set (header X-Status-Token atau ?token=<redacted> JSON
     -> JSON; form -> redirect kembali ke /status.
@@ -12186,6 +12316,8 @@ def rollercoin_control():
     lose_pct = None
     delay_min_s = None
     delay_max_s = None
+    backoff_base_min = None
+    backoff_cap_min = None
     if request.is_json:
         data = request.get_json(silent=True) or {}
         action = data.get("action")
@@ -12199,6 +12331,8 @@ def rollercoin_control():
         lose_pct = data.get("lose_pct")
         delay_min_s = data.get("delay_min_s")
         delay_max_s = data.get("delay_max_s")
+        backoff_base_min = data.get("backoff_base_min")
+        backoff_cap_min = data.get("backoff_cap_min")
     if not action:
         action = request.form.get("action")
     if not code:
@@ -12216,6 +12350,10 @@ def rollercoin_control():
         delay_min_s = request.form.get("delay_min_s")
     if delay_max_s is None:
         delay_max_s = request.form.get("delay_max_s")
+    if backoff_base_min is None:
+        backoff_base_min = request.form.get("backoff_base_min")
+    if backoff_cap_min is None:
+        backoff_cap_min = request.form.get("backoff_cap_min")
     session_tokens = None
     if action == "start":
         ok, msg = rollercoin_engine.request_start()
@@ -12253,7 +12391,9 @@ def rollercoin_control():
     elif action == "set_anti_detect":
         ok, msg = rollercoin_engine.set_anti_detect(
             score_pct=score_pct, lose_pct=lose_pct,
-            delay_min_s=delay_min_s, delay_max_s=delay_max_s)
+            delay_min_s=delay_min_s, delay_max_s=delay_max_s,
+            backoff_base_min=backoff_base_min,
+            backoff_cap_min=backoff_cap_min)
         status = 200 if ok else 400
     else:
         if request.is_json:

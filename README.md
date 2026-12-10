@@ -582,7 +582,7 @@ MENUNGGU CAPTCHA dengan alasan jelas.
   jadi BLOCKED (bukan ditebak) sampai kode disesuaikan dengan bentuk
   baru yang teramati.
 
-## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.13, 10 Des 2026
+## Engine RollerCoin — bot #6 (15 mini-game, power) — v4.5.14, 10 Des 2026
 
 Engine keenam di service yang sama (thread latar independen).
 Login **TANPA password**: email + kode sementara dari email.
@@ -887,6 +887,31 @@ resmi (tidak ada API publik):**
   win_status kalah (1) BELUM terverifikasi dari bundle live (chunk
   game dimuat lazy, tidak ada di bundle homepage). Test server
   494/494 PASS (termasuk 16 test baru v4.5.13), test APK 159/159
+- **v4.5.14 — backoff diperbaiki: cooldown=skip + backoff bisa diatur
+  dari APK** (10 Des 2026, perintah NealZz 14:40 WIB "Perbaiki back
+  off jgn lama. Buat bisa di atur di apk saja"). (A) Game yang
+  COOLDOWN = SKIP, bukan gagal: dulu `cool_down > 0` dari
+  `games_data` / `game_start_response` dikembalikan sebagai
+  "error" sehingga menambah `consecutive_fails` dan setelah 5x
+  memicu backoff 10-60 menit; sekarang `play_game` mengembalikan
+  kind `"cooldown"` (dengan sisa detik) dan engine mencatatnya
+  `"cooldown"` — dilewati, tanpa menambah gagal, tanpa memicu
+  backoff; satu loop yang semua gamenya cooldown tidur 60 dtk
+  lalu ulang (tidak putar panas, loop tidak dihitung selesai).
+  (B) Backoff MAKSIMAL DIPER PENDEK + bisa diatur dari APK:
+  ladder lama [10, 20, 30, 60] diganti tangga ganda dari base
+  yang diatur lewat `set_anti_detect` (`backoff_base_min` /
+  `backoff_cap_min`, menit) — default baru base 5 mnt / cap 15
+  mnt -> [5, 10, 15]; APK mengirim nilai dari Pengaturan
+  (awal + cap) tiap poll saat mode Server, dan memakai nilai
+  yang sama di mode Lokal. Nilai backoff tampil di snapshot
+  (`anti_detect.backoff_base_min` / `backoff_cap_min`).
+  **Konsekuensi deploy: redeploy membunuh loop yang sedang jalan
+  + menghapus state in-memory (sesi login server hilang); loop
+  harus di-Start ulang dari APK — sesi dipulihkan via cadangan
+  refresh token terenkripsi APK (max 1x/5 mnt) atau login ulang
+  via Tab Web bila perlu.** Test server 501/501 PASS (termasuk
+  7 test baru v4.5.14).
   PASS.
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**

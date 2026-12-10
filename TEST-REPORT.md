@@ -2300,3 +2300,21 @@ Perintah NealZz 06:06 WIB "Perbaiki, skalian masukan rencana kita kmarin yaa" (N
 
 ### Deploy — BELUM DI-DEPLOY (diisi setelah push)
 - (diisi setelah push via konektor GitHub + verifikasi live GET /)
+
+## v4.5.14 — Backoff diperbaiki: cooldown=skip + backoff bisa diatur dari APK (10 Des 2026)
+
+Perintah NealZz 14:40 WIB "Perbaiki back off jgn lama. Buat bisa di atur di apk saja" (NealZz menyetujui perbaikan + deploy ini).
+
+### Perbaikan server (`server.py`)
+- Akar masalah: game yang masih cooling down dikembalikan `play_game` sebagai `("error", ...)` sehingga `_play_one_game` menambah `consecutive_fails`; setelah 5x gagal beruntun `run_loop` memanggil `_enter_backoff` dengan ladder tetap [10, 20, 30, 60] menit — backoff cycle 5 teramati live 10 Des 2026 14:36 WIB.
+- Baru: `RollerCoinClient.play_game` mengembalikan kind `"cooldown"` (3-tuple dengan sisa detik) untuk `cool_down > 0` di `games_data` maupun `game_start_response`; `_play_one_game` mencatatnya `"cooldown"` (detail + `cooldown_seconds`) — TIDAK menambah `total_failed` / `consecutive_fails`, TIDAK memicu backoff; game kalah yang sedang cooldown juga dilewati (dicek sebelum cabang force_loss). `run_loop` melacak `any_played`: satu loop yang semua gamenya cooldown tidur 60 dtk lalu ulang (tidak putar panas, loop tidak dihitung selesai).
+- Baru: backoff RollerCoin bisa diatur dari APK — helper `rollercoin_backoff_delay_min(cycle, base, cap)` (tangga ganda base -> 2x base -> ... dijepit cap; base dijepit 1-60, cap dijepit base-120); `RollerCoinEngine` menyimpan `backoff_base_min` / `backoff_cap_min` (default baru 5 / 15 -> [5, 10, 15]); `set_anti_detect(backoff_base_min, backoff_cap_min)` + endpoint `POST /rollercoin/control {"action": "set_anti_detect", "backoff_base_min": 5, "backoff_cap_min": 15}` (JSON + form); snapshot `anti_detect` membawa kedua nilai itu. Engine lain (Satoshion/Aviso/Kronaz/dll) TIDAK berubah — tetap `BACKOFF_DELAYS_MIN` [10, 20, 30, 60].
+- Test baru v4.5.14 (7, total 501): `test_play_game_cooldown_from_games_data_is_skip`, `test_play_game_cooldown_from_start_response_is_skip`, `test_rollercoin_backoff_ladder_defaults`, `test_set_anti_detect_backoff_params`, `test_snapshot_has_backoff_defaults`, `test_control_set_anti_detect_backoff`, `test_play_one_game_cooldown_is_skip_not_fail`.
+- Verifikasi lokal: `.venv/bin/python -m unittest test_server` -> **501/501 PASS**.
+
+### Perbaikan APK (user v1.0.1 + admin v1.0.2 — dikerjakan paralel)
+- `ServerClient.setAntiDetect` mengirim `backoff_base_min` / `backoff_cap_min` dari Pengaturan saat mode Server; `RealEngineFacade.setAntiDetect` meneruskannya; `EnginePrefs` default baru awal 5 mnt / cap 15 mnt + migrasi satu kali (hanya bila nilai tersimpan masih persis default lama 10/60); mode Lokal memakai nilai yang sama di `LocalEngine` (tangga ganda + cap); cooldown lokal = skip (`PlayResult.Cooldown` + `GameOutcome.COOLDOWN`, tanpa fail/backoff; semua-cooldown tidur 60 dtk).
+- (Detail ukuran/SHA + hasil test APK diisi dari laporan agen APK.)
+
+### Deploy — BELUM DI-DEPLOY (diisi setelah push)
+- (diisi setelah push via konektor GitHub + verifikasi live GET / + loop di-Start ulang dari APK)
