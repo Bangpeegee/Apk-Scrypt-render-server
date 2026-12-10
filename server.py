@@ -477,6 +477,26 @@ Python yang jalan di Render free tier:
     dengan file sesi. (Catatan: string versi GET / selama ini
     "4.5.13" walau kode sudah v4.5.14 — diperbaiki ke "4.5.15"
     di sini.)
+  - v4.5.16 (10 Des 2026): solver captcha hamster RollerCoin via
+    Waryono (keputusan NealZz 20:49 WIB — "Pake waryono ajh").
+    Saat login kena captcha, engine mencoba solve otomatis lewat
+    method `rollercoin` Waryono (0,5 token/solve, key dipakai ulang
+    dari WARYONO_API_KEY yang sudah ada untuk Aviso) — kill-switch
+    env ROLLERCAPTCHA_ENABLED, default "0" = perilaku lama
+    (MENUNGGU CAPTCHA manual). Hasil solve: koordinat -> validate
+    sendiri lalu email-auth dengan challenge yang ter-solve;
+    solved/token -> request_code() biasa lagi. Challenge itu
+    single-use (panggilan captcha-status baru menghanguskan yang
+    lama), jadi challenge diteruskan lewat parameter, TIDAK diambil
+    ulang. Guard: cek saldo dulu, maks 2 challenge, maks 4x
+    validate gagal per challenge, jeda acak 2-5 dtk, throttle
+    5 menit antar percobaan solver (run_loop retry _ensure_login
+    tiap 30 dtk — tanpa throttle tiap retry = 1 submit baru);
+    gagal -> kembali ke MENUNGGU CAPTCHA manual, TIDAK PERNAH
+    infinite loop bakar saldo. PERINGATAN JUJUR: menyelesaikan
+    captcha lewat solver melanggar ToS RollerCoin — akun bisa
+    diblokir; solver HANYA menghilangkan langkah captcha, kode
+    email tetap manual (dikirim ke email akun, dibaca user).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -522,6 +542,14 @@ from urllib.parse import urljoin
 
 import requests
 from flask import Flask, Response, jsonify, redirect, request
+
+# Solver captcha hamster RollerCoin via Waryono (v4.5.16) — modul di
+# samping server.py. Import dijaga: kalau file tidak ikut deploy,
+# server tetap jalan dan engine fallback ke MENUNGGU CAPTCHA manual.
+try:
+    import waryono_rollercoin
+except Exception:  # noqa: BLE001 - modul opsional
+    waryono_rollercoin = None
 
 # --------------------------------------------------------------------------
 # Konstanta
@@ -871,6 +899,17 @@ class Config:
     # manual lewat POST /rollercoin/control atau tombol di /status).
     rollercoin_email = os.environ.get("ROLLERCOIN_EMAIL", "").strip()
     rollercoin_enabled = os.environ.get("ROLLERCOIN_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+    # Solver captcha hamster RollerCoin via Waryono (v4.5.16) —
+    # kill-switch. ROLLERCAPTCHA_ENABLED: "1" = solver aktif saat
+    # captcha muncul; default "0" = perilaku lama (MENUNGGU CAPTCHA
+    # manual). API key dipakai ulang dari WARYONO_API_KEY (sudah ada
+    # untuk Aviso) — BUKAN var baru. Peringatan jujur: menyelesaikan
+    # captcha lewat solver melanggar ToS RollerCoin — akun bisa
+    # diblokir; solver HANYA menghilangkan langkah captcha, kode
+    # email tetap manual.
+    rollercaptcha_enabled = os.environ.get(
+        "ROLLERCAPTCHA_ENABLED", "0").strip().lower() in (
         "1", "true", "yes", "on")
 
     @classmethod
@@ -10241,10 +10280,30 @@ class RollerCoinClient:
                     "diwajibkan RollerCoin dan tidak bisa di-solve "
                     "server — selesaikan captcha di Tab Web (proxy "
                     "server), lalu tekan 'Kirim Kode' lagi.")
+        return self._email_auth(email, None)
+
+    def request_code_with_challenge(self, email, challenge):
+        """Minta kode login dengan challenge captcha yang SUDAH
+        ter-solve (v4.5.16, dipakai setelah solver Waryono berhasil
+        validate koordinat) — TANPA memanggil captcha-status lagi.
+        PENTING: challenge itu single-use — panggilan captcha-status
+        baru menerbitkan challenge baru dan menghanguskan challenge
+        yang sedang di-solve (probe live 10 Des 2026: create-captcha
+        dengan challenge lama dibalas HTTP 400). Jadi challenge HARUS
+        diteruskan lewat parameter, bukan diambil ulang.
+        -> ("code_sent", pesan) | ("error", alasan)."""
+        challenge = (challenge or "").strip() or None
+        return self._email_auth(email, challenge)
+
+    def _email_auth(self, email, challenge):
+        """POST /api/auth/email-auth + parse respons.
+        challenge=None = tanpa captcha (alur normal request_code);
+        challenge=32 hex = challenge yang sudah ter-solve.
+        -> ("code_sent", pesan) | ("error", alasan)."""
         _status, payload = self._api("POST", "/api/auth/email-auth", {
             "mail": email,
             "registrationLanguage": "en",
-            "challenge": None,
+            "challenge": challenge,
             "action": "auth",
         })
         if not isinstance(payload, dict) or not payload.get("success"):
@@ -11004,6 +11063,13 @@ class RollerCoinEngine:
         # APK menampilkan Loop: 0 selamanya karena server tidak
         # mengirim hitungan loop — "data pada nol" 9 Des 2026 21:26)
         self.needs_captcha = False
+        # v4.5.16: throttle solver captcha Waryono — run_loop memanggil
+        # _ensure_login tiap 30 dtk saat waiting_captcha; tanpa throttle
+        # tiap retry = 1 submit baru ke Waryono (0,5 token/30 dtk).
+        # Solver dicoba maks 1x per 5 menit; gagal -> tunggu 5 menit
+        # lagi (atau selesaikan manual di Tab Web). Direset saat login
+        # berhasil (lihat _attempt_captcha_solver).
+        self._captcha_solver_next_retry_at = 0.0
         self.enabled_games = set(ROLLERCOIN_GAME_NAMES)
         self.task_counts = {}
         # v4.5.12: level ASLI tiap game (dari client.game_levels,
@@ -11344,6 +11410,15 @@ class RollerCoinEngine:
             kind, msg = client.resend_code()
         else:
             kind, msg = client.request_code(Config.rollercoin_email)
+        if kind == "needs_captcha":
+            # v4.5.16: coba solver Waryono dulu — DI LUAR self.lock
+            # (solve bisa makan waktu sampai 180 dtk polling; jangan
+            # tahan lock engine selama itu). Berhasil -> lanjut ke
+            # cabang code_sent di bawah.
+            solved, _info = self._attempt_captcha_solver(client)
+            if solved == "solved":
+                kind, msg = ("code_sent", "captcha ter-solve via "
+                             "Waryono — kode dikirim ke email.")
         with self.lock:
             if kind == "needs_captcha":
                 self.needs_captcha = True
@@ -11571,23 +11646,132 @@ class RollerCoinEngine:
         if not self.stop_event.is_set():
             self._set_phase("idle")
 
+    # -- solver captcha hamster via Waryono (v4.5.16) --------------------
+    ROLLERCAPTCHA_SOLVER_RETRY_S = 300.0  # throttle antar percobaan
+
+    def _attempt_captcha_solver(self, client):
+        """Coba selesaikan captcha hamster lewat Waryono (v4.5.16).
+        Dipanggil saat client.request_code mengembalikan
+        needs_captcha — dari _ensure_login (loop) maupun
+        request_send_code (tombol "Kirim Kode" manual).
+        -> ("solved", challenge) kalau captcha ter-solve DAN kode
+           email sudah dikirim (phase sudah waiting_code);
+           ("manual", alasan) kalau solver mati / key kosong /
+           throttle / gagal — pemanggil lanjut ke perilaku manual
+           lama (MENUNGGU CAPTCHA, selesaikan di Tab Web).
+        Guard: kill-switch Config.rollercaptcha_enabled, key
+        Config.waryono_key (dipakai ulang dari Aviso), throttle
+        5 menit antar percobaan (run_loop retry _ensure_login tiap
+        30 dtk — tanpa throttle tiap retry = 1 submit baru),
+        SOLVER_LOCK (satu solve dalam satu waktu). Key TIDAK PERNAH
+        ditulis ke log; hasil mentah res.php dicatat modul via
+        on_log (tanpa key, tanpa koordinat).
+        PERINGATAN JUJUR: menyelesaikan captcha lewat solver
+        melanggar ToS RollerCoin — akun bisa diblokir."""
+        with SOLVER_LOCK:
+            if not Config.rollercaptcha_enabled:
+                return ("manual", "solver captcha mati "
+                        "(ROLLERCAPTCHA_ENABLED bukan 1) — selesaikan "
+                        "captcha di Tab Web.")
+            if not Config.waryono_key:
+                return ("manual", "WARYONO_API_KEY kosong — isi di "
+                        "Railway Variables (jangan lewat chat), lalu "
+                        "selesaikan captcha di Tab Web.")
+            now = time.time()
+            if now < self._captcha_solver_next_retry_at:
+                wait = int(self._captcha_solver_next_retry_at - now)
+                return ("manual", "solver captcha sudah dicoba — "
+                        f"coba lagi dalam {wait} dtk, atau selesaikan "
+                        "captcha di Tab Web.")
+            if waryono_rollercoin is None:
+                return ("manual", "modul waryono_rollercoin tidak "
+                        "tersedia di server — selesaikan captcha di "
+                        "Tab Web.")
+            result = waryono_rollercoin.solve_rollercoin_captcha(
+                client.fingerprint, api_key=Config.waryono_key,
+                on_log=lambda m: self.emit(f"RollerCoin: {m}"))
+            # Percobaan sudah dilakukan (submit ke Waryono) — throttle
+            # 5 menit apapun hasilnya, supaya loop 30-detik tidak
+            # membakar saldo.
+            self._captcha_solver_next_retry_at = (
+                time.time() + self.ROLLERCAPTCHA_SOLVER_RETRY_S)
+            if not result.get("ok"):
+                err = result.get("error") or "solver gagal"
+                self.emit("RollerCoin: solver captcha Waryono gagal: "
+                          f"{err} — kembali ke MENUNGGU CAPTCHA manual.")
+                return ("manual", err)
+            kind = result.get("kind")
+            challenge = result.get("challenge")
+            if kind == "coordinates" and challenge:
+                # (a) koordinat + challenge: validate sudah dilakukan
+                # di dalam modul; challenge ter-solve -> email-auth
+                # LANGSUNG dengan challenge itu (TANPA captcha-status
+                # ulang — challenge single-use, panggilan baru
+                # menghanguskannya).
+                k2, m2 = client.request_code_with_challenge(
+                    Config.rollercoin_email, challenge)
+                if k2 == "code_sent":
+                    self._captcha_solver_next_retry_at = 0.0
+                    self.needs_captcha = False
+                    self.code_event.clear()
+                    if self.phase not in ("running",):
+                        self._set_phase("waiting_code")
+                    self.emit("RollerCoin: captcha hamster ter-solve "
+                              "via Waryono — kode login dikirim ke "
+                              "email, masukkan kode lewat APK.")
+                    return ("solved", challenge)
+                self.emit("RollerCoin: email-auth sesudah solve "
+                          f"gagal: {m2}")
+                return ("manual", m2)
+            if kind in ("solved", "token"):
+                # (b) Waryono menyelesaikan di sisinya — coba
+                # request_code() biasa: captcha-status ulang; kalau
+                # fingerprint sudah cleared -> code_sent.
+                k2, m2 = client.request_code(Config.rollercoin_email)
+                if k2 == "code_sent":
+                    self._captcha_solver_next_retry_at = 0.0
+                    self.needs_captcha = False
+                    self.code_event.clear()
+                    if self.phase not in ("running",):
+                        self._set_phase("waiting_code")
+                    self.emit("RollerCoin: captcha hamster ter-solve "
+                              "via Waryono — kode login dikirim ke "
+                              "email, masukkan kode lewat APK.")
+                    return ("solved", None)
+                return ("manual", m2)
+            return ("manual", "hasil Waryono tidak dikenal "
+                    f"(kind={kind}) — kembali ke MENUNGGU CAPTCHA "
+                    "manual (lihat 'raw' di log).")
+
     def _ensure_login(self):
         """Pastikan sesi login hidup. -> True kalau login, False kalau
         masih menunggu kode/captcha atau login gagal."""
         client = self._get_client()
         power, balance = client.fetch_power()
         if client.logged_in:
+            # Login hidup -> throttle solver direset (episode captcha
+            # berikutnya mulai bersih).
+            self._captcha_solver_next_retry_at = 0.0
             self._set_power(power, balance, client.last_games_power,
                             client.last_miners_power)
             return True
         kind, msg = client.request_code(Config.rollercoin_email)
         if kind == "needs_captcha":
-            self.needs_captcha = True
-            self._set_phase("waiting_captcha")
-            self.blocked_reason = msg
-            self.blocked_task = "rollercoin-login"
-            self.emit(f"RollerCoin: {msg}")
-            return False
+            # v4.5.16: coba solver Waryono dulu (kill-switch + key +
+            # throttle di dalam _attempt_captcha_solver). Berhasil ->
+            # kode sudah dikirim (phase waiting_code) -> lanjut ke
+            # blok tunggu-kode di bawah seperti jalur code_sent.
+            solved, _info = self._attempt_captcha_solver(client)
+            if solved == "solved":
+                kind, msg = ("code_sent", "captcha ter-solve via "
+                             "Waryono — kode dikirim ke email.")
+            else:
+                self.needs_captcha = True
+                self._set_phase("waiting_captcha")
+                self.blocked_reason = msg
+                self.blocked_task = "rollercoin-login"
+                self.emit(f"RollerCoin: {msg}")
+                return False
         if kind != "code_sent":
             self.blocked_reason = msg
             self.blocked_task = "rollercoin-login"
@@ -12168,7 +12352,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.15",
+        "version": "4.5.16",
         **snap,
     })
 

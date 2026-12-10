@@ -948,7 +948,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.15")
+        self.assertEqual(data["version"], "4.5.16")
 
 
 class TestHealth(unittest.TestCase):
@@ -2673,7 +2673,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.15")
+        self.assertEqual(data["version"], "4.5.16")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4398,7 +4398,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.15")
+        self.assertEqual(data["version"], "4.5.16")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5874,7 +5874,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.15")
+        self.assertEqual(data["version"], "4.5.16")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6935,7 +6935,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.15")
+        self.assertEqual(data["version"], "4.5.16")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -8456,7 +8456,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.15")
+        self.assertEqual(data["version"], "4.5.16")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -9558,6 +9558,324 @@ class TestRollerCoin4513AntiDetectAndSessionSync(unittest.TestCase):
         self.assertEqual(eng.total_verified_games, 1)
         self.assertEqual(eng.total_verified_power, 1020)
         self.assertEqual(eng.last_tasks["1"]["reported_power"], 1020)
+
+
+# ---------------------------------------------------------------------------
+# RollerCoin captcha solver via Waryono (v4.5.16)
+# ---------------------------------------------------------------------------
+
+_RC_CHALLENGE = "a" * 32  # 32 hex — challenge contoh
+_RC_EMAIL = "akhuncrypt005@gmail.com"
+
+
+class _StubRCClient:
+    """Client RollerCoin tiruan untuk tes solver: TIDAK ada HTTP."""
+
+    def __init__(self):
+        self.fingerprint = "11111111-2222-3333-4444-555555555555"
+        self.calls = []
+        self.logged_in = False
+        self.last_games_power = None
+        self.last_miners_power = None
+        # Atribut sesi (supaya _save_session engine tidak jatuh ke
+        # jalur best-effort saat tes _ensure_login).
+        self.user_id = None
+        self.code_id = None
+        self.access_token = None
+        self.refresh_token = None
+        self.csrf_token = None
+        self.session = None
+        self.request_code_result = ("code_sent", "kode dikirim")
+        self.with_challenge_result = ("code_sent", "kode dikirim")
+
+    def request_code(self, email):
+        self.calls.append(("request_code", email))
+        return self.request_code_result
+
+    def request_code_with_challenge(self, email, challenge):
+        self.calls.append(("with_challenge", email, challenge))
+        if self.with_challenge_result[0] == "code_sent":
+            self.logged_in = True  # kode diterima -> login (untuk tes)
+        return self.with_challenge_result
+
+    def fetch_power(self):
+        return (1000.0, 0.0)
+
+
+class TestRollerCoinWaryonoCaptcha(unittest.TestCase):
+    def setUp(self):
+        self._orig_enabled = server.Config.rollercaptcha_enabled
+        self._orig_key = server.Config.waryono_key
+        self._orig_email = server.Config.rollercoin_email
+        server.Config.rollercaptcha_enabled = True
+        server.Config.waryono_key = "TESTKEY"
+        server.Config.rollercoin_email = _RC_EMAIL
+
+    def tearDown(self):
+        server.Config.rollercaptcha_enabled = self._orig_enabled
+        server.Config.waryono_key = self._orig_key
+        server.Config.rollercoin_email = self._orig_email
+
+    # -- parser hasil res.php (11 kasus dari riset) ----------------------
+    def test_parse_coordinates_multi(self):
+        p = server.waryono_rollercoin.parse_result(
+            "x:173,y:26, x:125,y:172")
+        self.assertEqual(p["kind"], "coordinates")
+        self.assertEqual(p["points"], [(173, 26), (125, 172)])
+
+    def test_parse_coordinates_single(self):
+        p = server.waryono_rollercoin.parse_result("x:192, y:28")
+        self.assertEqual(p["kind"], "coordinates")
+        self.assertEqual(p["points"], [(192, 28)])
+
+    def test_parse_coordinate_equals_form(self):
+        p = server.waryono_rollercoin.parse_result(
+            "coordinate:x=170,y=35;x=60,y=140")
+        self.assertEqual(p["kind"], "coordinates")
+        self.assertEqual(p["points"], [(170, 35), (60, 140)])
+
+    def test_parse_coordinates_ncc(self):
+        p = server.waryono_rollercoin.parse_result(
+            "x:148.5, y:42, ncc:0.9821")
+        self.assertEqual(p["kind"], "coordinates")
+        # round(148.5) == 148 di Python (banker's rounding).
+        self.assertEqual(p["points"], [(148, 42)])
+        self.assertAlmostEqual(p["confidence"], 0.9821)
+
+    def test_parse_coordinates_with_challenge(self):
+        p = server.waryono_rollercoin.parse_result(
+            "x:170,y:35;x=60,y=140 " + _RC_CHALLENGE)
+        self.assertEqual(p["kind"], "coordinates")
+        self.assertEqual(p["challenge"], _RC_CHALLENGE)
+
+    def test_parse_solved_words(self):
+        for word in ("OK", "solved", "true", "done"):
+            p = server.waryono_rollercoin.parse_result(word)
+            self.assertEqual(p["kind"], "solved", word)
+
+    def test_parse_token(self):
+        p = server.waryono_rollercoin.parse_result(
+            "CAPTCHA_SOLUTION_TOKEN")
+        self.assertEqual(p["kind"], "token")
+
+    def test_parse_error_not_token(self):
+        p = server.waryono_rollercoin.parse_result(
+            "ERROR_CAPTCHA_UNSOLVABLE")
+        self.assertEqual(p["kind"], "unknown")
+
+    def test_parse_empty_and_garbage(self):
+        self.assertEqual(
+            server.waryono_rollercoin.parse_result("")["kind"],
+            "unknown")
+        self.assertEqual(
+            server.waryono_rollercoin.parse_result("!!!")["kind"],
+            "unknown")
+
+    def test_parse_short_string_not_token(self):
+        self.assertEqual(
+            server.waryono_rollercoin.parse_result("abc123")["kind"],
+            "unknown")
+
+    def test_parse_bare_challenge_hex(self):
+        p = server.waryono_rollercoin.parse_result(_RC_CHALLENGE)
+        self.assertEqual(p["challenge"], _RC_CHALLENGE)
+        self.assertEqual(p["kind"], "token")
+
+    # -- modul: kill-switch + 4x validate gagal berhenti -----------------
+    def test_module_kill_switch_off_returns_manual(self):
+        with mock.patch.dict(os.environ,
+                             {"ROLLERCAPTCHA_ENABLED": "0"}):
+            with mock.patch.object(
+                    server.waryono_rollercoin, "submit_rollercoin",
+                    side_effect=AssertionError("tidak boleh submit")):
+                res = server.waryono_rollercoin.solve_rollercoin_captcha(
+                    "fp-1", api_key="K")
+        self.assertFalse(res["ok"])
+        self.assertIn("kill-switch", res["error"])
+
+    def test_module_validate_fails_4x_then_stops(self):
+        calls = {"validate": 0}
+
+        def _validate(challenge, points, captcha_session=None,
+                      on_log=None):
+            calls["validate"] += 1
+            return (False, "is_valid=false")
+
+        raw = "x:170,y:35;x:60,y:140 " + _RC_CHALLENGE
+        with mock.patch.dict(os.environ,
+                             {"ROLLERCAPTCHA_ENABLED": "1"}):
+            with mock.patch.object(
+                    server.waryono_rollercoin, "get_balance",
+                    return_value=100.0):
+                with mock.patch.object(
+                        server.waryono_rollercoin, "submit_rollercoin",
+                        return_value=("req-1", None)):
+                    with mock.patch.object(
+                            server.waryono_rollercoin, "poll_result",
+                            return_value=(raw, None)):
+                        with mock.patch.object(
+                                server.waryono_rollercoin,
+                                "validate_points",
+                                side_effect=_validate):
+                            with mock.patch.object(
+                                    server.waryono_rollercoin.time,
+                                    "sleep", lambda _s: None):
+                                res = (server.waryono_rollercoin
+                                       .solve_rollercoin_captcha(
+                                           "fp-1", api_key="K",
+                                           max_challenges=1,
+                                           max_validate_fails=4))
+        self.assertFalse(res["ok"])
+        # Tepat 4x validate lalu BERHENTI — tidak infinite loop.
+        self.assertEqual(calls["validate"], 4)
+
+    # -- engine: kill-switch / key kosong -> manual, solver tak jalan ----
+    def test_engine_solver_disabled_kill_switch_manual(self):
+        server.Config.rollercaptcha_enabled = False
+        eng = server.RollerCoinEngine()
+        with mock.patch.object(
+                server.waryono_rollercoin, "solve_rollercoin_captcha",
+                side_effect=AssertionError("tidak boleh solve")):
+            kind, _msg = eng._attempt_captcha_solver(_StubRCClient())
+        self.assertEqual(kind, "manual")
+
+    def test_engine_solver_empty_key_manual(self):
+        server.Config.waryono_key = ""
+        eng = server.RollerCoinEngine()
+        with mock.patch.object(
+                server.waryono_rollercoin, "solve_rollercoin_captcha",
+                side_effect=AssertionError("tidak boleh solve")):
+            kind, _msg = eng._attempt_captcha_solver(_StubRCClient())
+        self.assertEqual(kind, "manual")
+
+    # -- engine: koordinat + challenge -> validate -> email-auth ---------
+    def test_engine_coordinates_with_challenge_solved(self):
+        eng = server.RollerCoinEngine()
+        stub = _StubRCClient()
+        solved = {"ok": True, "kind": "coordinates",
+                  "challenge": _RC_CHALLENGE,
+                  "points": [(170, 35), (60, 140)],
+                  "raw": "x:170,y:35;x:60,y:140 " + _RC_CHALLENGE}
+        with mock.patch.object(
+                server.waryono_rollercoin, "solve_rollercoin_captcha",
+                return_value=solved) as m:
+            kind, chal = eng._attempt_captcha_solver(stub)
+        self.assertEqual(kind, "solved")
+        self.assertEqual(chal, _RC_CHALLENGE)
+        m.assert_called_once()
+        self.assertEqual(m.call_args.kwargs["api_key"], "TESTKEY")
+        self.assertIn(("with_challenge", _RC_EMAIL, _RC_CHALLENGE),
+                      stub.calls)
+        self.assertFalse(any(c[0] == "request_code"
+                             for c in stub.calls))
+        self.assertEqual(eng.phase, "waiting_code")
+        self.assertFalse(eng.needs_captcha)
+
+    # -- engine: solved/token -> request_code() biasa --------------------
+    def test_engine_solved_token_uses_plain_request_code(self):
+        eng = server.RollerCoinEngine()
+        stub = _StubRCClient()
+        solved = {"ok": True, "kind": "solved", "challenge": None,
+                  "points": [], "raw": "OK"}
+        with mock.patch.object(
+                server.waryono_rollercoin, "solve_rollercoin_captcha",
+                return_value=solved):
+            kind, chal = eng._attempt_captcha_solver(stub)
+        self.assertEqual(kind, "solved")
+        self.assertIsNone(chal)
+        self.assertIn(("request_code", _RC_EMAIL), stub.calls)
+        self.assertFalse(any(c[0] == "with_challenge"
+                             for c in stub.calls))
+        self.assertEqual(eng.phase, "waiting_code")
+
+    # -- engine: koordinat TANPA challenge -> fallback manual + log -----
+    def test_engine_coordinates_without_challenge_manual(self):
+        eng = server.RollerCoinEngine()
+        stub = _StubRCClient()
+        failed = {"ok": False, "kind": "coordinates",
+                  "error": "Waryono mengembalikan koordinat TANPA "
+                           "challenge — tidak bisa validate.",
+                  "raw": "x:170,y:35", "points": [(170, 35)]}
+        with mock.patch.object(
+                server.waryono_rollercoin, "solve_rollercoin_captcha",
+                return_value=failed):
+            kind, _msg = eng._attempt_captcha_solver(stub)
+        self.assertEqual(kind, "manual")
+        self.assertFalse(any(c[0] == "with_challenge"
+                             for c in stub.calls))
+        self.assertNotEqual(eng.phase, "waiting_code")
+        self.assertTrue(any("TANPA challenge" in line
+                            for line in eng.log_lines))
+
+    # -- engine: throttle — percobaan ke-2 dalam 5 menit diblok ---------
+    def test_engine_solver_throttle_blocks_second_attempt(self):
+        eng = server.RollerCoinEngine()
+        stub = _StubRCClient()
+        failed = {"ok": False, "error": "boom"}
+        with mock.patch.object(
+                server.waryono_rollercoin, "solve_rollercoin_captcha",
+                return_value=failed) as m:
+            kind1, _ = eng._attempt_captcha_solver(stub)
+            kind2, msg2 = eng._attempt_captcha_solver(stub)
+        self.assertEqual(kind1, "manual")
+        self.assertEqual(kind2, "manual")
+        self.assertIn("coba lagi dalam", msg2)
+        m.assert_called_once()  # hanya 1 submit ke Waryono
+
+    # -- engine: _ensure_login penuh — solver sukses -> tunggu kode -----
+    def test_ensure_login_solver_success_waits_for_code(self):
+        eng = server.RollerCoinEngine()
+        stub = _StubRCClient()
+        calls = {"request_code": 0}
+
+        def _request_code_once(email):
+            calls["request_code"] += 1
+            if calls["request_code"] > 1:
+                raise AssertionError(
+                    "request_code() tidak boleh dipanggil lagi "
+                    "setelah solver sukses")
+            return ("needs_captcha", "captcha...")
+
+        stub.request_code = _request_code_once
+        solved = {"ok": True, "kind": "coordinates",
+                  "challenge": _RC_CHALLENGE,
+                  "points": [(170, 35), (60, 140)],
+                  "raw": "x:170,y:35 " + _RC_CHALLENGE}
+        eng.client = stub
+        with mock.patch.object(
+                server.waryono_rollercoin, "solve_rollercoin_captcha",
+                return_value=solved):
+            with mock.patch.object(eng.code_event, "wait",
+                                   return_value=True):
+                ok = eng._ensure_login()
+        self.assertTrue(ok)
+        self.assertEqual(eng.phase, "waiting_code")
+        self.assertIn(("with_challenge", _RC_EMAIL, _RC_CHALLENGE),
+                      stub.calls)
+
+    # -- client: request_code_with_challenge tanpa captcha-status --------
+    def test_request_code_with_challenge_skips_captcha_status(self):
+        seen = {}
+
+        def handler(method, url, **kwargs):
+            if "captcha-status" in url:
+                raise AssertionError(
+                    "captcha-status TIDAK BOLEH dipanggil di sini")
+            seen["body"] = kwargs.get("json")
+            return _rollercoin_api_json(ROLLERCOIN_EMAIL_AUTH_OK)
+
+        client = server.RollerCoinClient(
+            lambda m: None, session=FakeSession(handler))
+        kind, _msg = client.request_code_with_challenge(
+            _RC_EMAIL, _RC_CHALLENGE)
+        self.assertEqual(kind, "code_sent")
+        self.assertEqual(client.user_id, 123)
+        self.assertEqual(client.code_id, "cc-1")
+        self.assertEqual(seen["body"]["challenge"], _RC_CHALLENGE)
+        self.assertEqual(seen["body"]["mail"], _RC_EMAIL)
+        self.assertFalse(any("captcha-status" in u
+                             for _m, u in
+                             client.session.calls))
 
 
 if __name__ == "__main__":
