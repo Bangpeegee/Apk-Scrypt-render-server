@@ -948,7 +948,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.16")
+        self.assertEqual(data["version"], "4.5.17")
 
 
 class TestHealth(unittest.TestCase):
@@ -2673,7 +2673,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.16")
+        self.assertEqual(data["version"], "4.5.17")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4398,7 +4398,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.16")
+        self.assertEqual(data["version"], "4.5.17")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5874,7 +5874,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.16")
+        self.assertEqual(data["version"], "4.5.17")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6935,7 +6935,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.16")
+        self.assertEqual(data["version"], "4.5.17")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -7443,15 +7443,105 @@ class TestRollerCoinClient(unittest.TestCase):
     def test_import_web_session_rejected_token_not_stored(self):
         # Token kedaluwarsa/ditolak (401) -> error DAN token dibuang,
         # bukan disimpan lalu mengaku login.
+        # v4.5.17: token engine lama yang SEHAT harus DIPERTAHANKAN
+        # (bukan di-None-kan) — versi lama menimpa dulu lalu
+        # mengeset kedua token jadi None saat verifikasi gagal.
         client = self._client(
             lambda m, u, **k: _rollercoin_api_json(
                 {"success": False, "error": "unauthorized"},
                 status_code=401))
+        client.access_token = "h" * 30
+        client.refresh_token = "o" * 30
+        client.logged_in = True
         kind, msg = client.import_web_session("a" * 30, "r" * 30)
         self.assertEqual(kind, "error")
-        self.assertFalse(client.logged_in)
-        self.assertIsNone(client.access_token)
+        self.assertTrue(client.logged_in)
+        self.assertEqual(client.access_token, "h" * 30)
+        self.assertEqual(client.refresh_token, "o" * 30)
+        self.assertEqual(client.token_import_failed_count, 1)
+        self.assertIn("ditolak", client.last_token_death_reason)
         self.assertIn("login ulang", msg)
+
+    def test_import_web_session_ok_replaces_old_tokens(self):
+        # v4.5.17: token Web valid -> diadopsi, token engine lama
+        # diganti (bukan dipertahankan) — verifikasi lewat probe.
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                ROLLERCOIN_POWER_OK if "user-power-data" in u
+                else ROLLERCOIN_PROFILE_OK))
+        client.access_token = "h" * 30
+        client.refresh_token = "o" * 30
+        client.logged_in = True
+        kind, _msg = client.import_web_session(
+            "a" * 30, "r" * 30, "csrf-1")
+        self.assertEqual(kind, "ok")
+        self.assertTrue(client.logged_in)
+        self.assertEqual(client.access_token, "a" * 30)
+        self.assertEqual(client.refresh_token, "r" * 30)
+        self.assertEqual(client.csrf_token, "csrf-1")
+        self.assertEqual(client.token_import_failed_count, 0)
+
+    def test_import_web_session_ok_via_refresh_retry(self):
+        # v4.5.17: access token Web kedaluwarsa tapi refresh token
+        # valid -> probe me-refresh sekali (rotasi) lalu sukses ->
+        # token HASIL ROTASI yang diadopsi, bukan token Web mentah.
+        calls = {"power": 0}
+
+        def handler(method, url, **kwargs):
+            if "auth/refresh" in url:
+                return _rollercoin_api_json({
+                    "success": True,
+                    "data": {"access_token": "new-access-1234567890",
+                             "refresh_token": "new-refresh-1234567890"}})
+            if "user-power-data" in url:
+                calls["power"] += 1
+                if calls["power"] == 1:
+                    return _rollercoin_api_json(
+                        {"success": False, "error": "unauthorized"},
+                        status_code=401)
+                return _rollercoin_api_json(ROLLERCOIN_POWER_OK)
+            return _rollercoin_api_json(ROLLERCOIN_PROFILE_OK)
+
+        client = self._client(handler)
+        client.access_token = "h" * 30
+        client.refresh_token = "o" * 30
+        kind, _msg = client.import_web_session("a" * 30, "r" * 30)
+        self.assertEqual(kind, "ok")
+        self.assertTrue(client.logged_in)
+        self.assertEqual(client.access_token, "new-access-1234567890")
+        self.assertEqual(client.refresh_token, "new-refresh-1234567890")
+        self.assertEqual(calls["power"], 2)
+
+    def test_import_missing_token_counts_failure(self):
+        # v4.5.17: token kosong -> error + counter impor gagal naik.
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(ROLLERCOIN_POWER_OK))
+        kind, _msg = client.import_web_session("", "")
+        self.assertEqual(kind, "error")
+        self.assertEqual(client.token_import_failed_count, 1)
+        self.assertIsNotNone(client.last_token_death_reason)
+
+    def test_refresh_success_increments_counter(self):
+        # v4.5.17: refresh sukses -> token_refresh_count naik 1;
+        # refresh gagal -> counter tetap + death reason terisi.
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json({
+                "success": True,
+                "data": {"access_token": "new-access-1234567890",
+                         "refresh_token": "new-refresh-1234567890"}}))
+        client.refresh_token = "o" * 30
+        self.assertTrue(client.refresh_access_token())
+        self.assertEqual(client.token_refresh_count, 1)
+        self.assertIsNone(client.last_token_death_reason)
+
+        client2 = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": False, "error": "expired"},
+                status_code=401))
+        client2.refresh_token = "o" * 30
+        self.assertFalse(client2.refresh_access_token())
+        self.assertEqual(client2.token_refresh_count, 0)
+        self.assertIn("gagal", client2.last_token_death_reason)
 
     def test_import_web_session_missing_token(self):
         client = self._client(
@@ -8312,6 +8402,58 @@ class TestRollerCoinEngineControl(unittest.TestCase):
                         json={"action": "set_games", "games": []})
         self.assertEqual(r.status_code, 400)
 
+    def test_set_session_rejected_while_engine_logged_in(self):
+        # v4.5.17 (single-holder): engine masih login -> set_session
+        # DITOLAK mentah-mentah, token engine tidak disentuh.
+        # Mencegah token WebView basi mencabut token sehat (race
+        # rotating refresh token, SESSION-LIFETIME.md).
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    ROLLERCOIN_POWER_OK if "user-power-data" in u
+                    else ROLLERCOIN_PROFILE_OK)))
+        eng.client.access_token = "h" * 30
+        eng.client.refresh_token = "o" * 30
+        eng.client.logged_in = True
+        server.rollercoin_engine = eng
+        client = server.app.test_client()
+        r = client.post("/rollercoin/control", json={
+            "action": "set_session",
+            "access_token": "a" * 30, "refresh_token": "r" * 30})
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(r.get_json()["rollercoin"]["logged_in"])
+        self.assertEqual(eng.client.access_token, "h" * 30)
+        self.assertEqual(eng.client.refresh_token, "o" * 30)
+
+    def test_snapshot_has_token_diagnostics(self):
+        # v4.5.17: snapshot memuat counter umur sesi (tanpa token).
+        eng = server.RollerCoinEngine()
+        eng.client = server.RollerCoinClient(
+            lambda m: None,
+            session=FakeSession(
+                lambda m, u, **k: _rollercoin_api_json(
+                    ROLLERCOIN_POWER_OK if "user-power-data" in u
+                    else ROLLERCOIN_PROFILE_OK)))
+        eng.client.token_refresh_count = 3
+        eng.client.token_import_failed_count = 2
+        eng.client.last_token_death_reason = "refresh token gagal: x"
+        snap = eng.snapshot()
+        self.assertEqual(snap["token_refresh_count"], 3)
+        self.assertEqual(snap["token_import_failed_count"], 2)
+        self.assertEqual(snap["last_token_death_reason"],
+                         "refresh token gagal: x")
+
+    def test_snapshot_token_diagnostics_default_without_client(self):
+        # v4.5.17: tanpa client (belum pernah login) -> counter 0,
+        # death reason None — snapshot tidak boleh crash.
+        eng = server.RollerCoinEngine()
+        snap = eng.snapshot()
+        self.assertEqual(snap["token_refresh_count"], 0)
+        self.assertEqual(snap["token_import_failed_count"], 0)
+        self.assertIsNone(snap["last_token_death_reason"])
+
     def _engine_with_stub_client(self, reads):
         """Engine + client stub: reads = daftar (total, games) yang
         dikembalikan fetch_power() secara berurutan; play_game
@@ -8456,7 +8598,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.16")
+        self.assertEqual(data["version"], "4.5.17")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")

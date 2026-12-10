@@ -497,6 +497,21 @@ Python yang jalan di Render free tier:
     captcha lewat solver melanggar ToS RollerCoin — akun bisa
     diblokir; solver HANYA menghilangkan langkah captcha, kode
     email tetap manual (dikirim ke email akun, dibaca user).
+  - v4.5.17 (10 Des 2026): P0 umur sesi (SESSION-LIFETIME.md —
+    keputusan NealZz 21:00 WIB "Perbaiki sekarang"). Akar masalah
+    TERBUKTI: race rotating refresh token engine vs Tab Web; lubang
+    fatal `import_web_session` menimpa token engine dengan token
+    WebView basi lalu mengeset kedua token jadi None saat verifikasi
+    gagal — token sehat ikut musnah. Perbaikan: (1) impor sesi Web
+    diverifikasi dulu dengan client SEMENTARA sebelum token engine
+    disentuh; gagal -> token lama dipertahankan utuh, TIDAK PERNAH
+    di-None-kan. (2) `set_session` (tombol "Pakai Login Ini") hanya
+    diterima saat engine TIDAK login; saat engine masih login
+    ditolak mentah-mentah ("engine masih login — sesi tidak
+    diganti"). (3) Diagnostik umur sesi di snapshot:
+    token_refresh_count, token_import_failed_count,
+    last_token_death_reason (tanpa nilai token). Solver Waryono
+    TIDAK diubah (kill-switch default 0 tetap).
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -10172,6 +10187,15 @@ class RollerCoinClient:
         # hidup ~15 menit (bukti live 23:23 WIB: impor 15:16, mati
         # di game 8 jam 15:28).
         self.token_obtained_at = None
+        # v4.5.17: diagnostik umur sesi (tampil di snapshot engine) —
+        # dihitung di sumber kejadian, reset tiap restart proses.
+        # token_refresh_count = refresh token sukses (rotasi);
+        # token_import_failed_count = impor sesi Web gagal;
+        # last_token_death_reason = alasan kematian token terakhir
+        # (tanpa nilai token). Ringan, tidak mengubah perilaku.
+        self.token_refresh_count = 0
+        self.token_import_failed_count = 0
+        self.last_token_death_reason = None
         # Bacaan power terakhir (v4.5.7): total + games dipisah karena
         # verifikasi game memakai delta power GAMES (hanya berubah
         # saat main game), sedangkan total = games+miners+bonus.
@@ -10369,28 +10393,55 @@ class RollerCoinClient:
         engine — v4.5.5, laporan "Udah login di web tapi masih
         begitu gk ke save" 9 Des 2026 20:13 WIB.
         -> ("ok", pesan) | ("error", alasan). Token TIDAK PERNAH
-        ditulis ke log. Token DIVERIFIKASI dulu dengan
-        fetch_power() — token palsu/kedaluwarsa ditolak (401),
-        bukan disimpan lalu mengaku login."""
+        ditulis ke log.
+
+        v4.5.17 (BUG umur sesi, SESSION-LIFETIME.md): token Web
+        DIVERIFIKASI dulu dengan client SEMENTARA (fetch_power)
+        SEBELUM token engine disentuh. Kalau verifikasi gagal, token
+        engine lama DIPERTAHANKAN apa adanya — versi lama menimpa
+        dulu lalu mengeset kedua token jadi None saat verifikasi
+        gagal, sehingga satu dorongan token WebView basi dari Tab Web
+        memusnahkan token engine yang masih sehat (race rotating
+        refresh token: engine dan WebView berebut satu pasang token,
+        siapa refresh duluan menang). Hanya kalau verifikasi sukses
+        token Web diadopsi (termasuk hasil rotasi sekali-retry 401
+        di fetch_power)."""
         access_token = (access_token or "").strip()
         refresh_token = (refresh_token or "").strip()
         if len(access_token) < 20 or len(refresh_token) < 10:
+            self.token_import_failed_count += 1
+            self.last_token_death_reason = ("impor sesi Web: token "
+                                            "tidak terbaca")
             return ("error", "sesi Web tidak terbaca — login dulu di "
                              "Tab Web sampai kamar game tampil, lalu "
                              "tekan tombol ini lagi.")
-        self.access_token = access_token
-        self.refresh_token = refresh_token
+        # Verifikasi dengan client sementara — sesi yang sama (cookie
+        # ikut), fingerprint yang sama; token engine TIDAK disentuh
+        # sampai token Web terbukti bisa dipakai.
+        probe = RollerCoinClient(self.emit, session=self.session,
+                                 fingerprint=self.fingerprint)
+        probe.access_token = access_token
+        probe.refresh_token = refresh_token
         if csrf_token:
-            self.csrf_token = (csrf_token or "").strip() or None
-        self.token_obtained_at = time.time()
-        self.logged_in = False
-        power, _balance = self.fetch_power()
-        if not self.logged_in:
-            self.access_token = None
-            self.refresh_token = None
+            probe.csrf_token = (csrf_token or "").strip() or None
+        probe.token_obtained_at = time.time()
+        power, _balance = probe.fetch_power()
+        if not probe.logged_in:
+            self.token_import_failed_count += 1
+            self.last_token_death_reason = ("impor sesi Web ditolak: "
+                                            "token Web tidak bisa dipakai")
+            self.emit("RollerCoin: impor sesi Web ditolak — token lama "
+                      "dipertahankan (token Web tidak bisa dipakai).")
             return ("error", "token Web tidak bisa dipakai (sesi "
                              "kedaluwarsa / ditolak RollerCoin) — "
                              "login ulang di Tab Web, lalu coba lagi.")
+        # Terverifikasi — adopsi keadaan akhir probe (fetch_power
+        # mungkin sudah merotasi refresh token sekali lewat retry 401).
+        self.access_token = probe.access_token
+        self.refresh_token = probe.refresh_token
+        self.csrf_token = probe.csrf_token
+        self.token_obtained_at = probe.token_obtained_at
+        self.logged_in = True
         return ("ok", "sesi Web dipakai untuk bot — engine ikut login "
                       f"(power: {power if power is not None else '-'})")
 
@@ -10413,20 +10464,28 @@ class RollerCoinClient:
         -> True kalau token baru didapat. Gagalnya ditulis ke log
         (tanpa token) supaya tidak diam-diam lagi."""
         if not self.refresh_token:
+            self.last_token_death_reason = ("refresh token gagal: "
+                                            "tidak ada refresh token")
             return False
         _st, payload = self._api("POST", "/api/auth/refresh", {
             "refresh_token": self.refresh_token}, auth=False)
         if not isinstance(payload, dict) or not payload.get("success"):
+            self.last_token_death_reason = ("refresh token gagal: "
+                                            + self._api_error(payload))
             self.emit("RollerCoin: refresh token gagal: "
                       + self._api_error(payload))
             return False
         data = payload.get("data") or {}
         if not isinstance(data, dict):
+            self.last_token_death_reason = ("refresh token gagal: respons "
+                                            "refresh bukan dict")
             self.emit("RollerCoin: refresh token gagal: respons "
                       "refresh bukan dict.")
             return False
         new_access = data.get("access_token")
         if not new_access:
+            self.last_token_death_reason = ("refresh token gagal: respons "
+                                            "tidak membawa access_token baru")
             self.emit("RollerCoin: refresh token gagal: respons "
                       "tidak membawa access_token baru.")
             return False
@@ -10442,6 +10501,8 @@ class RollerCoinClient:
         self.emit("RollerCoin: refresh_token rotated: "
                   + ("yes" if rotated else "no"))
         self.token_obtained_at = time.time()
+        # v4.5.17: hitung rotasi sukses (diagnostik umur sesi).
+        self.token_refresh_count += 1
         return True
 
     def access_token_expires_in(self):
@@ -11470,8 +11531,25 @@ class RollerCoinEngine:
                            csrf_token=None):
         """Pakai sesi login Tab Web untuk engine (action
         /rollercoin/control "set_session", v4.5.5). Token TIDAK
-        PERNAH ditulis ke log. -> (ok, pesan)."""
+        PERNAH ditulis ke log. -> (ok, pesan).
+
+        v4.5.17 (single-holder, SESSION-LIFETIME.md): set_session
+        HANYA diterima saat engine sedang TIDAK login. Kalau engine
+        masih login, dorongan ditolak mentah-mentah supaya token
+        engine yang sehat tidak tercabut oleh token WebView basi
+        (race rotating refresh token). Tujuan asli set_session memang
+        hanya pemulihan saat engine logout — APK didorong token
+        hanya saat logout (perbaikan sisi APK menyusul); tombol
+        "Pakai Login Ini" dipakai hanya saat engine logout."""
         client = self._get_client()
+        with self.lock:
+            if getattr(client, "logged_in", False):
+                self.emit("RollerCoin: set_session ditolak — engine "
+                          "masih login, sesi tidak diganti.")
+                return (False, "Engine masih login — sesi tidak "
+                               "diganti. Tutup Tab Web dan biarkan bot "
+                               "jalan; pakai 'Pakai Login Ini' hanya "
+                               "saat engine logout.")
         kind, msg = client.import_web_session(
             access_token, refresh_token, csrf_token)
         with self.lock:
@@ -12267,6 +12345,19 @@ class RollerCoinEngine:
                 "blocked_task": self.blocked_task,
                 "needs_captcha": self.needs_captcha,
                 "waiting_code": self.phase == "waiting_code",
+                # v4.5.17: diagnostik umur sesi (counter ringan di
+                # client — reset tiap restart proses, TIDAK PERNAH
+                # berisi token).
+                "token_refresh_count": (
+                    int(getattr(self.client, "token_refresh_count", 0))
+                    if self.client is not None else 0),
+                "token_import_failed_count": (
+                    int(getattr(self.client,
+                                "token_import_failed_count", 0))
+                    if self.client is not None else 0),
+                "last_token_death_reason": (
+                    getattr(self.client, "last_token_death_reason", None)
+                    if self.client is not None else None),
             }
 
 # --------------------------------------------------------------------------
@@ -12352,7 +12443,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.16",
+        "version": "4.5.17",
         **snap,
     })
 
