@@ -2316,5 +2316,7 @@ Perintah NealZz 14:40 WIB "Perbaiki back off jgn lama. Buat bisa di atur di apk 
 - `ServerClient.setAntiDetect` mengirim `backoff_base_min` / `backoff_cap_min` dari Pengaturan saat mode Server; `RealEngineFacade.setAntiDetect` meneruskannya; `EnginePrefs` default baru awal 5 mnt / cap 15 mnt + migrasi satu kali (hanya bila nilai tersimpan masih persis default lama 10/60); mode Lokal memakai nilai yang sama di `LocalEngine` (tangga ganda + cap); cooldown lokal = skip (`PlayResult.Cooldown` + `GameOutcome.COOLDOWN`, tanpa fail/backoff; semua-cooldown tidur 60 dtk).
 - (Detail ukuran/SHA + hasil test APK diisi dari laporan agen APK.)
 
-### Deploy — BELUM DI-DEPLOY (diisi setelah push)
-- (diisi setelah push via konektor GitHub + verifikasi live GET / + loop di-Start ulang dari APK)
+### Deploy — LIVE v4.5.14 (10 Des 2026, ~14:47 WIB)
+- Push: commit `c469e4ec2a84038e247123405146d010d4b1f0eb` ("backoff: cooldown=skip, backoff adjustable from APK, shorter cap", 4 file: server.py, test_server.py, README.md, TEST-REPORT.md) via konektor GitHub; Railway redeploy otomatis.
+- Verifikasi live: `GET /` HTTP 200, snapshot RollerCoin membawa `anti_detect.backoff_base_min: 5.0` / `backoff_cap_min: 15.0` (bukti kode baru jalan); `backoff_cycle: 0`, `consecutive_fails: 0`.
+- Konsekuensi yang sudah diperingatkan TERJADI: redeploy membunuh loop — `running: False`, `logged_in: False`, `phase: stopped`. Loop TIDAK jalan lagi sendiri: APK tidak auto-start loop server dan tidak auto-restore sesi (restore hanya manual lewat "Pakai Login Ini" dari Tab Web). NealZz harus: buka APK Admin/user -> mode Server -> tekan START (bila sesi minta kode, login ulang via Tab Web lalu "Pakai Login Ini", atau minta kode baru ke email).
