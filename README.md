@@ -949,6 +949,20 @@ resmi (tidak ada API publik):**
   **Konsekuensi deploy: sama seperti biasa — redeploy membunuh loop +
   menghapus state in-memory; NealZz harus login ulang via Tab Web +
   "Pakai Login Ini" + START lagi.**
+- **v4.5.19 — statistik lifetime RollerCoin di snapshot** (11 Des 2026,
+  perintah NealZz 07:56 WIB "Ya, deploy sekarang"). Endpoint GET
+  /api/profile/games-played-count terbukti dari JS bundle publik
+  RollerCoin (chunk profile-stats) + probe tanpa auth 401 seperti
+  endpoint yang diketahui ada; respons {success, data: {won, lost,
+  total}} dengan nilai STRING. Baru:
+  `RollerCoinClient.fetch_lifetime_game_stats()` -> (won, lost, total)
+  int atau None kalau gagal (jaringan / 401 / success False / data
+  bukan angka); snapshot() membawa `games_won` / `games_lost` /
+  `games_played_total` hanya saat engine login dan fetch sukses, kalau
+  tidak key tidak ada dan APK memakai angka epoch. APK Admin v1.0.14 /
+  User v1.0.13 sudah bisa membaca field ini — habis deploy, tampilan
+  langsung jadi Won/Total asli tanpa update APK. Test server
+  555/555 PASS (termasuk 12 test baru v4.5.19).
 
 **BATAS JUJUR — baca sebelum mengira modul ini "sudah jalan":**
 - Endpoint login/power di atas **belum dites dengan akun nyata**

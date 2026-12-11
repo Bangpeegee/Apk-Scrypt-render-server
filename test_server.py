@@ -948,7 +948,7 @@ class TestEndpoints(unittest.TestCase):
         r = client.get("/")
         self.assertEqual(r.status_code, 200)
         data = r.get_json()
-        self.assertEqual(data["version"], "4.5.18")
+        self.assertEqual(data["version"], "4.5.19")
 
 
 class TestHealth(unittest.TestCase):
@@ -2673,7 +2673,7 @@ class TestAvisoEngineControl(unittest.TestCase):
     def test_health_json_has_aviso_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.18")
+        self.assertEqual(data["version"], "4.5.19")
         self.assertIn("aviso", data)
         self.assertFalse(data["aviso"]["enabled"])
         self.assertEqual(data["aviso"]["status"], "stopped")
@@ -4398,7 +4398,7 @@ class TestKronazEngineControl(unittest.TestCase):
     def test_health_json_has_kronaz_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.18")
+        self.assertEqual(data["version"], "4.5.19")
         self.assertIn("kronaz", data)
         self.assertFalse(data["kronaz"]["enabled"])
         self.assertEqual(data["kronaz"]["status"], "stopped")
@@ -5874,7 +5874,7 @@ class TestSeoFastEngineControl(unittest.TestCase):
     def test_health_json_has_seofast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.18")
+        self.assertEqual(data["version"], "4.5.19")
         self.assertIn("seofast", data)
         self.assertFalse(data["seofast"]["enabled"])
         self.assertEqual(data["seofast"]["status"], "stopped")
@@ -6935,7 +6935,7 @@ class TestWmrfastEngineControl(unittest.TestCase):
     def test_health_json_has_wmrfast_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.18")
+        self.assertEqual(data["version"], "4.5.19")
         self.assertIn("wmrfast", data)
         self.assertFalse(data["wmrfast"]["enabled"])
         self.assertEqual(data["wmrfast"]["status"], "stopped")
@@ -8598,7 +8598,7 @@ class TestRollerCoinEngineControl(unittest.TestCase):
     def test_health_json_has_rollercoin_and_version(self):
         client = server.app.test_client()
         data = client.get("/").get_json()
-        self.assertEqual(data["version"], "4.5.18")
+        self.assertEqual(data["version"], "4.5.19")
         self.assertIn("rollercoin", data)
         snap = data["rollercoin"]
         self.assertEqual(snap["module"], "rollercoin")
@@ -10188,6 +10188,139 @@ class TestRollerCoin4518CaptchaFlag(unittest.TestCase):
         self.assertEqual(kind, "ok")
         self.assertTrue(client.logged_in)
         self.assertIsNone(client.last_token_death_reason)
+
+
+class TestRollerCoin4519LifetimeStats(unittest.TestCase):
+    """v4.5.19 — statistik lifetime RollerCoin di snapshot (GET
+    /api/profile/games-played-count -> games_won/games_lost/
+    games_played_total; APK Admin v1.0.14 / User v1.0.13 sudah bisa
+    baca field ini)."""
+
+    _LIFETIME_OK = {"success": True,
+                    "data": {"won": "498", "lost": "14", "total": "512"}}
+
+    def _client(self, handler):
+        return server.RollerCoinClient(
+            lambda m: None, session=FakeSession(handler))
+
+    def test_fetch_parses_string_values(self):
+        # Bentuk respons asli: nilai STRING ("498"/"14"/"512").
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(self._LIFETIME_OK))
+        self.assertEqual(client.fetch_lifetime_game_stats(), (498, 14, 512))
+
+    def test_fetch_parses_numeric_values(self):
+        # Respons boleh angka (bukan string) — parse sama.
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": True,
+                 "data": {"won": 498, "lost": 14, "total": 512}}))
+        self.assertEqual(client.fetch_lifetime_game_stats(), (498, 14, 512))
+
+    def test_fetch_success_false_returns_none(self):
+        # 401 tanpa `data` HARUS None — kalau tidak terbaca (0, 0, 0)
+        # dan APK menampilkan 0.
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": False, "error": "unauthorized"},
+                status_code=401))
+        self.assertIsNone(client.fetch_lifetime_game_stats())
+
+    def test_fetch_network_error_returns_none(self):
+        def handler(method, url, **kwargs):
+            raise RuntimeError("jaringan putus")
+
+        client = self._client(handler)
+        self.assertIsNone(client.fetch_lifetime_game_stats())
+
+    def test_fetch_non_dict_returns_none(self):
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(["bukan", "dict"]))
+        self.assertIsNone(client.fetch_lifetime_game_stats())
+
+    def test_fetch_non_numeric_returns_none(self):
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": True,
+                 "data": {"won": "bukan-angka", "lost": "14",
+                          "total": "512"}}))
+        self.assertIsNone(client.fetch_lifetime_game_stats())
+
+    def test_fetch_negative_returns_none(self):
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json(
+                {"success": True,
+                 "data": {"won": "-1", "lost": "14", "total": "512"}}))
+        self.assertIsNone(client.fetch_lifetime_game_stats())
+
+    def test_fetch_missing_data_returns_zeros(self):
+        # Respons sukses tanpa `data` -> default 0 per key (akun
+        # baru / bentuk respons kosong) — BUKAN None.
+        client = self._client(
+            lambda m, u, **k: _rollercoin_api_json({"success": True}))
+        self.assertEqual(client.fetch_lifetime_game_stats(), (0, 0, 0))
+
+    class _LifetimeStub:
+        """Client stub: fetch_power + fetch_lifetime_game_stats
+        tanpa network."""
+
+        def __init__(self, stats, logged_in=True, raise_on_fetch=False):
+            self.logged_in = logged_in
+            self._stats = stats
+            self._raise = raise_on_fetch
+            self.lifetime_calls = 0
+            self.last_games_power = 56000.0
+            self.last_miners_power = 1357021044.0
+
+        def fetch_power(self):
+            return (1357081044.0, 0.12)
+
+        def fetch_lifetime_game_stats(self):
+            self.lifetime_calls += 1
+            if self._raise:
+                raise RuntimeError("API lambat")
+            return self._stats
+
+    def test_snapshot_carries_lifetime_keys_when_logged_in(self):
+        eng = server.RollerCoinEngine()
+        stub = self._LifetimeStub((498, 14, 512))
+        eng.client = stub
+        snap = eng.snapshot()
+        self.assertEqual(snap["games_won"], 498)
+        self.assertEqual(snap["games_lost"], 14)
+        self.assertEqual(snap["games_played_total"], 512)
+        self.assertEqual(stub.lifetime_calls, 1)
+
+    def test_snapshot_no_lifetime_keys_when_fetch_fails(self):
+        eng = server.RollerCoinEngine()
+        eng.client = self._LifetimeStub(None)
+        snap = eng.snapshot()
+        self.assertNotIn("games_won", snap)
+        self.assertNotIn("games_lost", snap)
+        self.assertNotIn("games_played_total", snap)
+
+    def test_snapshot_no_fetch_when_not_logged_in(self):
+        # Belum login: snapshot() TIDAK memanggil fetch (tidak ada
+        # sesi yang bisa dibaca) dan tidak crash.
+        class LoggedOutStub(self._LifetimeStub):
+            def fetch_lifetime_game_stats(self):
+                raise AssertionError(
+                    "fetch tidak boleh dipanggil saat belum login")
+
+        eng = server.RollerCoinEngine()
+        eng.client = LoggedOutStub((498, 14, 512), logged_in=False)
+        snap = eng.snapshot()
+        self.assertNotIn("games_won", snap)
+
+    def test_snapshot_survives_lifetime_fetch_failure(self):
+        # Fetch melempar: snapshot() tetap jalan dengan bacaan
+        # terakhir, bukan 500.
+        eng = server.RollerCoinEngine()
+        eng.client = self._LifetimeStub((498, 14, 512),
+                                        raise_on_fetch=True)
+        snap = eng.snapshot()
+        self.assertNotIn("games_won", snap)
+        self.assertEqual(snap["power_ghs"], 1357081044.0)
 
 
 if __name__ == "__main__":

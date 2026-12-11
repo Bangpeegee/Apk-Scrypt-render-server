@@ -538,6 +538,24 @@ Python yang jalan di Render free tier:
     high-water mark APK max(45, 6) = 45 — angka naik lagi begitu
     server melewati 45. Logika game / P0 / solver / license / APK
     TIDAK diubah.
+  - v4.5.19 (11 Des 2026): statistik lifetime RollerCoin di snapshot
+    (perintah NealZz 07:56 WIB "Ya, deploy sekarang"). Endpoint
+    GET /api/profile/games-played-count terbukti dari JS bundle
+    publik RollerCoin (chunk profile-stats) + probe tanpa auth 401
+    seperti endpoint yang diketahui ada; respons {success, data:
+    {won, lost, total}} dengan nilai STRING. Baru:
+    RollerCoinClient.fetch_lifetime_game_stats() -> (won, lost,
+    total) int atau None kalau gagal (jaringan / 401 / success
+    False / data bukan angka — success False HARUS None, kalau
+    tidak 401 tanpa `data` terbaca (0, 0, 0)); snapshot() membawa
+    games_won / games_lost / games_played_total HANYA saat engine
+    login dan fetch sukses, kalau tidak key tidak ada dan APK
+    memakai angka epoch. TIDAK PERNAH melempar ke pemanggil
+    snapshot(); tidak disimpan ke file (angka milik RollerCoin,
+    diambil live tiap snapshot). APK Admin v1.0.14 / User v1.0.13
+    sudah bisa membaca field ini — habis deploy, tampilan langsung
+    jadi Won/Total asli tanpa update APK. Logika game / P0 /
+    solver / license / APK TIDAK diubah.
   - TIDAK ADA kendali Telegram di paket ini (sesuai keputusan user 8 Des
     2026): kontrol hanya lewat dashboard Render (Suspend/Resume service)
     dan pemantauan lewat endpoint / dan /status.
@@ -10683,6 +10701,47 @@ class RollerCoinClient:
                     break
         return (power, balance)
 
+    def fetch_lifetime_game_stats(self):
+        """-> (won, lost, total) int dari GET
+        /api/profile/games-played-count, atau None kalau gagal.
+
+        v4.5.19: angka lifetime ASLI akun (sejak registrasi) — sumber
+        angka Won/Lost/Total Played di halaman /profile/profile-stats
+        (JS bundle publik RollerCoin; probe tanpa auth menjawab 401
+        seperti endpoint yang diketahui ada). Nilai respons STRING
+        ("498") — di-parse ke int. Gagal (jaringan / 401 / success
+        False / data bukan angka) -> None: snapshot tidak membawa
+        field-nya dan APK memakai angka epoch. success False HARUS
+        None — respons 401 tidak punya `data`, tanpanya akan terbaca
+        (0, 0, 0) dan APK menampilkan 0. Timeout pendek (10 dtk)
+        supaya snapshot() tidak tertahan lama kalau API RollerCoin
+        lambat. TIDAK PERNAH mengubah logged_in — fetch_power di
+        _refresh_power_for_snapshot sudah lebih dulu memverifikasi
+        sesi; kegagalan di sini bukan bukti sesi mati. TIDAK
+        disimpan ke file — angka milik RollerCoin, diambil live
+        tiap snapshot."""
+        try:
+            status, payload = self._api(
+                "GET", "/api/profile/games-played-count", timeout=10)
+        except Exception:
+            return None
+        if status is None or status in (401, 403):
+            return None
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return None
+        data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            return None
+        try:
+            won = int(str(data.get("won", "0")).strip() or "0")
+            lost = int(str(data.get("lost", "0")).strip() or "0")
+            total = int(str(data.get("total", "0")).strip() or "0")
+        except (TypeError, ValueError):
+            return None
+        if won < 0 or lost < 0 or total < 0:
+            return None
+        return (won, lost, total)
+
     def refresh_session(self):
         """Jaga sesi tetap hidup (buka ulang user-power-data).
         -> ("ok", pesan) | ("error", alasan)."""
@@ -12358,7 +12417,18 @@ class RollerCoinEngine:
             # sesi hidup).
             snap_logged_in = bool(
                 self.client is not None and self.client.logged_in)
-            return {
+            # v4.5.19: statistik lifetime ASLI akun (Won/Lost/Total
+            # Played sejak registrasi) dari GET
+            # /api/profile/games-played-count — hanya saat engine
+            # login; gagal -> key tidak ada (APK memakai epoch).
+            # TIDAK PERNAH melempar ke pemanggil snapshot().
+            lifetime_stats = None
+            if snap_logged_in:
+                try:
+                    lifetime_stats = self.client.fetch_lifetime_game_stats()
+                except Exception:
+                    lifetime_stats = None
+            snap = {
                 "module": "rollercoin",
                 "health": health,
                 "enabled": self.enabled,
@@ -12435,6 +12505,12 @@ class RollerCoinEngine:
                     getattr(self.client, "last_token_death_reason", None)
                     if self.client is not None else None),
             }
+            if lifetime_stats is not None:
+                won, lost, total = lifetime_stats
+                snap["games_won"] = won
+                snap["games_lost"] = lost
+                snap["games_played_total"] = total
+            return snap
 
 # --------------------------------------------------------------------------
 # Flask app — GET / (health JSON) dan GET /status (dashboard HTML)
@@ -12519,7 +12595,7 @@ def health():
     snap["rollercoin"] = rollercoin_snap
     return jsonify({
         "service": "satoshion-autoclaim-server",
-        "version": "4.5.18",
+        "version": "4.5.19",
         **snap,
     })
 
