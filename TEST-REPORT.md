@@ -2397,4 +2397,26 @@ Perintah NealZz 21:31 WIB: "Perbaiki semua yg masih eror".
 - Verifikasi lokal: `.venv/bin/python -m unittest test_server` -> **543/543 PASS**.
 
 ### Deploy
-- (diisi setelah push + verifikasi live)
+- Push GitHub (disetujui NealZz 21:31 WIB): commit `0baaf7f066dd64d654d68d9360d0e820bb449a3a` (main), 5 file (`server.py`, `test_server.py`, `README.md`, `TEST-REPORT.md`, `waryono_rollercoin.py`); head sebelum push diverifikasi `99557ab2…` (v4.5.17) — cocok dengan sync record. Railway redeploy otomatis.
+- Verifikasi live 10 Des 2026 ~21:41 WIB: `GET /` version `4.5.18`, uptime 10 dtk. Snapshot: `loop_count: 0`, `total_verified_games: 0` (angka, bukan None), `needs_captcha: False`, `blocked_reason: None`, `blocked_task: None`, `last_token_death_reason: None` (alasan basi hilang), `running: False`, `status: stopped`, `logged_in: False` — loop mati + sesi hilang karena redeploy (tanpa Volume `/data`), sesuai perkiraan; NealZz harus login ulang via Tab Web + "Pakai Login Ini" + START.
+
+## v4.5.19 — Statistik lifetime RollerCoin di snapshot (11 Des 2026)
+
+Perintah NealZz 07:56 WIB: "Ya, deploy sekarang" (menjawab permintaan persetujuan deploy patch lifetime stats).
+
+### Konteks
+- Widget 11 Des 00:03 WIB nunjukin 757 Terverifikasi / loop 158 — COMPOUNDING di CumulativeDisplay v1.0.13/v1.0.12; server live saat itu loop 10 / total_verified 41. Angka benar sepanjang masa dari screenshot Tab Web 00:04 WIB: Won 498 / Lost 14 / Total Played 512 (akun sejak registrasi 9 Des) — angka 45+41=86 hanya 2 epoch terakhir, BUKAN total asli.
+- Endpoint `GET /api/profile/games-played-count` ditemukan + terbukti dari JS bundle publik RollerCoin (chunk profile-stats `Dp5SOZgFpxOXGg6jXofSk.js`, halaman `/profile/profile-stats` merender `a.won`/`a.lost`/`a.total`) + probe tanpa auth 401 seperti endpoint yang diketahui ada (`user-profile-data`); endpoint palsu 404. Respons `{success, data: {won, lost, total}}` dengan nilai STRING.
+- APK Admin v1.0.14 / User v1.0.13 sudah siap memakai field `games_won`/`games_lost`/`games_played_total` (parse string ATAU angka) — tidak ada kerja APK di versi ini.
+
+### Perbaikan server (`server.py`)
+- Baru: `RollerCoinClient.fetch_lifetime_game_stats()` -> `(won, lost, total)` int atau None kalau gagal (jaringan / 401 / success False / data bukan angka / nilai negatif). success False HARUS None — respons 401 tidak punya `data`, tanpanya akan terbaca (0, 0, 0) dan APK menampilkan 0. Timeout pendek 10 dtk supaya snapshot() tidak tertahan kalau API RollerCoin lambat. TIDAK PERNAH mengubah `logged_in` (fetch_power sudah lebih dulu memverifikasi sesi); tidak disimpan ke file (angka milik RollerCoin, diambil live tiap snapshot).
+- `RollerCoinEngine.snapshot()`: membawa `games_won` / `games_lost` / `games_played_total` HANYA saat engine login dan fetch sukses; kalau tidak key tidak ada dan APK memakai angka epoch. TIDAK PERNAH melempar ke pemanggil snapshot().
+- String versi `GET /` diperbaiki `4.5.18` -> `4.5.19`. Logika game / P0 / solver Waryono / license / push guard / backoff / APK TIDAK diubah.
+- Test baru v4.5.19 (12, total 555): 8 fetch (`test_fetch_parses_string_values`, `test_fetch_parses_numeric_values`, `test_fetch_success_false_returns_none`, `test_fetch_network_error_returns_none`, `test_fetch_non_dict_returns_none`, `test_fetch_non_numeric_returns_none`, `test_fetch_negative_returns_none`, `test_fetch_missing_data_returns_zeros`) + 4 snapshot (`test_snapshot_carries_lifetime_keys_when_logged_in`, `test_snapshot_no_lifetime_keys_when_fetch_fails`, `test_snapshot_no_fetch_when_not_logged_in`, `test_snapshot_survives_lifetime_fetch_failure`).
+- Verifikasi lokal: `.venv/bin/python -m unittest test_server` -> **555/555 PASS**.
+
+### Deploy
+- Push GitHub (disetujui NealZz 07:56 WIB): commit `7ead8aeb5e9854235299db13a83914bc4d11b5cc` (main), 3 file (`server.py`, `test_server.py`, `README.md`); head sebelum push diverifikasi `0baaf7f0…` (v4.5.18) — cocok dengan sync record; remote README dikonfirmasi masih di base v4.5.18 (tanpa divergensi). Railway redeploy otomatis.
+- Verifikasi live 11 Des 2026 ~08:01 WIB: `GET /` version `4.5.19`, uptime 8 dtk (lalu 85 dtk). Snapshot: `loop_count: 72`, `total_verified_games: 194` — counter epoch SELAMAT dari redeploy (Volume `/data` bekerja; sebelum Volume reset ke 0). `running: False`, `status: stopped`, `logged_in: False` — loop mati seperti biasa sesudah redeploy; NealZz harus tekan START lagi.
+- **Tiga field lifetime BELUM terlihat live** — sesuai desain: fetch hanya jalan saat engine login, dan engine belum login sesudah redeploy (`_restore_saved_session` baru dipanggil di awal `run_loop`, yaitu saat START ditekan). Log: "sesi tersimpan dimuat dari file — mencoba pulihkan login tanpa kode baru" (file sesi di `/data` ada). Saat NealZz tekan START: (1) restore sesi tersimpan dicoba dulu — kalau refresh token masih sah, login pulih tanpa kode baru; kalau gagal, login ulang via Tab Web + "Pakai Login Ini"; (2) sesudah login, snapshot membawa `games_won`/`games_lost`/`games_played_total` dan APK langsung menampilkan Won/Total asli. Verifikasi field live menunggu START dari NealZz (agen TIDAK menekan START sendiri).
